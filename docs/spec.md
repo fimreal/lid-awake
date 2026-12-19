@@ -310,6 +310,7 @@ lid-awake run -- <cmd> [args...]
   },
   "actual": {
     "daemon_running": true,
+    "state_loaded": true,
     "sleep_disabled": true,
     "power_source": "ac",
     "battery_percent": 87,
@@ -334,24 +335,26 @@ lid-awake run -- <cmd> [args...]
   - `"expired"`：最近一次持久策略因 `--for` 到期已自动失效。
   - `"daemon-stopped"`：daemon 未运行或无法连接 UDS。
   - `"config-drift"`：系统 `SleepDisabled` 与期望态发生外部漂移（检测到时自动重施加；若重施加失败则持续标注）。
+- **`actual.state_loaded`**：布尔值；当 FileVault 登录前用户家目录尚未可读、daemon 暂按安全默认运行时为 `false`（文本输出同时明确提示该状态），用户登录后加载 `~/.lid-awake/state.json` 并对齐 `pmset` 后变为 `true`。
 - **`actual.power_source` 枚举**：`"ac"` | `"battery"` | `"unknown"`。
 - **`actual.lid_state` 枚举**：`"open"` | `"closed"` | `"unknown"`。
 - **`actual.thermal_pressure` 枚举（预留）**：`"nominal"` | `"moderate"` | `"heavy"` | `"trapping"` | `"sleeping"` | `"unknown"`。
 
 #### 3.3.6 `lid-awake install` 与 `lid-awake uninstall`
 
-- **权限要求**：均需 `root` 权限执行。非 root 调用时，不执行任何写入，输出可执行提示（`请使用管理员权限运行：sudo lid-awake install` / `sudo lid-awake uninstall`），返回退出码 `3`。
+- **权限要求**：均需管理员权限（`sudo`）执行。
 - **`lid-awake install` 流程**：
   1. 校验运行平台为 macOS Apple Silicon（`runtime.GOOS == "darwin"` 且 `runtime.GOARCH == "arm64"`），不满足时返回退出码 `3` 并说明原因。
-  2. 确保 `/Library/Application Support/lid-awake` 目录存在，属主 `root:admin`，权限 `0775`。
-  3. 确定当前可执行文件绝对路径，写入 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`（权限 `0644`，属主 `root:wheel`）。
-  4. 若服务已加载，先 `launchctl bootout system/com.lid-awake.daemon`（忽略未加载错误），再执行 `launchctl bootstrap system /Library/LaunchDaemons/com.lid-awake.daemon.plist`。
-  5. 轮询等待 `/var/run/lid-awake.sock` 就绪并通过 `ping` 健康检查（超时如 5s 失败则返回退出码 `1` 并提示查看日志）。
-  6. 安装默认处于 `enabled=false`（不自动开启防睡）。
+  2. **解析并传递用户家目录与 UID**：安装时由非特权 CLI 解析当前执行安装的管理员用户家目录、UID/GID，得到目标状态文件绝对路径 `~/.lid-awake/state.json`（若直接通过 `sudo lid-awake install` 调用，则由 `SUDO_UID` 经 passwd 解析原管理员用户，禁止解析为 root 家目录），并将该绝对路径与 UID/GID 交给 daemon，由 daemon 持久化到 root 私有引导配置中（供开机启动后定位状态文件）。若缺少提权权限，输出可执行提示（`请使用管理员权限运行：sudo lid-awake install`）并返回退出码 `3`。
+  3. 确保 `~/.lid-awake` 目录存在，归该管理员用户所有（`uid:gid`），权限 `0700`。
+  4. 确定当前可执行文件绝对路径，写入 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`（权限 `0644`，属主 `root:wheel`）。
+  5. 若服务已加载，先 `launchctl bootout system/com.lid-awake.daemon`（忽略未加载错误），再执行 `launchctl bootstrap system /Library/LaunchDaemons/com.lid-awake.daemon.plist`。
+  6. 轮询等待 `/var/run/lid-awake.sock` 就绪并通过 `ping` 健康检查（超时如 5s 失败则返回退出码 `1` 并提示查看日志）。
+  7. 安装默认处于 `enabled=false`（不自动开启防睡）。
 - **`lid-awake uninstall` 流程（顺序强制写死，严禁颠倒）**：
   1. **强制执行 `pmset -a disablesleep 0`**，确保无论 daemon 状态如何，系统先恢复默认合盖睡眠。
   2. 执行 `launchctl bootout system/com.lid-awake.daemon` 停止并卸载后台服务（若未加载则继续）。
-  3. 删除 `/Library/Application Support/lid-awake/state.json`（及空目录 `/Library/Application Support/lid-awake`）、`/Library/LaunchDaemons/com.lid-awake.daemon.plist` 与 `/var/run/lid-awake.sock`。
+  3. 删除 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`、`/var/run/lid-awake.sock`、daemon 的 root 私有引导配置，以及该管理员用户家目录下的 `~/.lid-awake/state.json`（及空目录 `~/.lid-awake`）。
   4. 输出卸载完成确认；若第 1 步 `pmset` 失败，必须向 stderr 报错并给出手动恢复命令 `sudo pmset -a disablesleep 0`，返回退出码 `1`。
 
 #### 3.3.7 `lid-awake version` 与 `lid-awake upgrade`
@@ -412,7 +415,7 @@ want_awake        = demand_awake && guardrails_pass
 ### 4.3 对账（Reconcile）与漂移自愈（`config-drift`）
 
 **触发时机**：
-1. daemon 启动完成并加载 `state.json` 后立即执行一次。
+1. daemon 启动完成并加载 `state.json` 后立即执行一次（若 FileVault 登录前用户家目录尚不可用，则先按安全默认运行，待目录可读后立即加载并再次 reconcile）。
 2. 收到 CLI 变更请求（`enable`、`disable`、`config set`）后。
 3. `run` 租约申请或释放（含 UDS EOF 断连）时。
 4. `expires_at` 定时器触发时。
@@ -445,21 +448,25 @@ want_awake        = demand_awake && guardrails_pass
 
 ### 5.1 存储路径与权限
 
-- **路径**：`/Library/Application Support/lid-awake/state.json`。
+- **路径**：`~/.lid-awake/state.json`（其中 `~` 为执行 `install` 的管理员用户的家目录，例如 `/Users/<admin>/.lid-awake/state.json`）。
+  - **不是** root 家目录（`/var/root/`），也**不是** `/Library/Application Support/`。
 - **属主与权限**：
-  - 目录 `/Library/Application Support/lid-awake`：属主 `root:admin`，权限 `0775`。
-  - 文件 `/Library/Application Support/lid-awake/state.json`：属主 `root:admin`，权限 `0664`。
-- **设计理由**：
-  - 由 root LaunchDaemon 负责写入，开机阶段即可读取，不依赖用户登录或 FileVault 解锁。
-  - `admin` 组管理员用户可直接编辑和备份该文件，其他本地用户可读（文件不含任何密钥或敏感凭据）。
-  - **绝不放到 root 家目录下**（如 `/var/root/`），避免普通管理员用户无法直接编辑与备份。
+  - 目录 `~/.lid-awake`：归该管理员用户所有（`uid:gid`），权限 `0700`。
+  - 文件 `~/.lid-awake/state.json`：归该管理员用户所有（`uid:gid`），权限 `0600`。
+- **设计理由与实现约束**：
+  - 文件归该管理员用户所有，用户可直接编辑和备份；root daemon 具备系统级读写权限。
+  - **路径发现机制**：`install` 时由非特权 CLI 解析当前管理员用户的 home，将 `state.json` 绝对路径与该用户 UID/GID 交给 daemon；daemon 将其记录在 root 私有引导配置中（如 `/var/db/lid-awake/daemon.json`，属主 `root:wheel`，权限 `0600`），供开机启动后读取，不依赖 `$HOME`。
+  - **FileVault 登录前降级与恢复**：在开启 FileVault 的 Mac 上，开机后用户登录前该用户的家目录可能尚未解锁/不可读。此时 daemon 不应崩溃，而应：
+    1. 按**安全默认**（`enabled: false`，`on: "ac"`，即仅接电源、默认不阻止睡眠）运行，并标记 `state_loaded = false`；
+    2. 在用户登录后（通过登录/目录可读性检测或周期性巡检发现家目录就绪）立即读取 `~/.lid-awake/state.json`、置 `state_loaded = true`，并触发一次 `Reconcile` 对齐 `pmset`；
+    3. `status`（文本与 `--json` 的 `actual.state_loaded`）必须能清晰说明「用户目录尚未就绪，暂按安全默认运行，登录后自动加载对齐」这一状态。
 
 ### 5.2 原子写入协议
 
-每次更新 `state.json` 必须遵循以下顺序，防止断电或崩溃导致半写损坏，并确保属主与权限不漂移：
-1. 在同目录 `/Library/Application Support/lid-awake/` 下创建临时文件（如 `state.json.tmp.<rand>`）。
+每次更新 `state.json` 必须遵循以下顺序，防止断电或崩溃导致半写损坏，并确保属主与权限始终归属于该管理员用户：
+1. 在同目录 `~/.lid-awake/` 下创建临时文件（如 `state.json.tmp.<rand>`）。
 2. 写入格式化后的 JSON 内容。
-3. 显式设置临时文件属主为 `root:admin`、权限为 `0664`（避免受 daemon 进程 `umask` 影响）。
+3. 显式设置临时文件属主为记录的管理员用户 `uid:gid`、权限为 `0600`（避免 root daemon 写入后将文件属主变成 `root` 导致用户无法编辑）。
 4. 对临时文件执行 `fsync()`。
 5. 关闭文件描述符后，执行 `os.Rename(tmpPath, statePath)` 原子替换。
 6. 对父目录执行 `fsync()`（尽力而为）。
@@ -572,7 +579,7 @@ type ProcessRunner interface {
      - 低电量滞回边界：默认 20%/25% 下测试 `21% → 20% → 19%（停）→ 20%（仍停）→ 24%（仍停）→ 25%（恢复）`；自定义阈值 `min_battery = 95` 时验证恢复阈值封顶 `100%`；插电后立即解除低电量暂停。
      - 漂移检测与自愈：`want_awake=true` 且 mock `GetSleepDisabled()` 返回 `false` 时，验证自动重新调用 `SetSleepDisabled(true)` 并标记 `config-drift`。
    - UDS 租约生命周期测试：多客户端并发申请/释放、模拟客户端强行断连（EOF）验证租约立即回收与状态重算。
-   - `StateStore` 测试：原子写入、权限校验（目录 `0775` / 文件 `0664`）、缺失初始化、损坏 JSON 备份与安全降级。
+   - `StateStore` 测试：原子写入、属主（目标用户 `uid:gid`）与权限校验（目录 `0700` / 文件 `0600`）、缺失初始化、损坏 JSON 备份与安全降级，以及 FileVault 场景模拟（用户目录暂不可读时按安全默认运行且 `state_loaded=false`，目录恢复可读后加载 `state.json` 并对齐 `pmset`）。
    - CLI 参数解析与输出测试：退出码 `0/1/2/3`、拒绝 `--duration`/`--on-battery`、`run` 误带 `--for`/`--on` 返回 `2`、help 三句必含文案检查、`status --json` schema 校验。
    - `uninstall` 顺序断言测试：通过 mock 记录调用序列，断言 `SetSleepDisabled(false)` 严格先于 `bootout` 与文件删除。
 2. **解析器 Fixture 测试（Linux CI 可运行）**：
