@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
 - **状态**：实现前基线（MVP）
-- **关联议题**：QEST-205 / QEST-209
+- **关联议题**：QEST-205 / QEST-209 / QEST-210
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -29,7 +29,7 @@
 **MVP 包含**：
 - 核心命令：`enable`、`disable`、`run`、`status`、`config get`、`config set min-battery`、`install`、`uninstall`、`help`、`version`。
 - 架构：单二进制双角色（root LaunchDaemon + 非特权 CLI，经 UDS 通信），运行期免密。
-- 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配）；`enable --for` 绝对到期时间；`run` 租约基于 UDS EOF 防崩溃残留。
+- 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配）；`enable --for` 绝对到期时间；`run` 租约仅存内存不干扰持久策略、基于 UDS EOF 防崩溃残留，并支持 `--detach` 脱离终端后台运行（SSH 断开不丢失租约）。
 - 分发：Homebrew tap 为主，`go install` 作为开发者构建方式。
 
 **MVP 明确不做（Out of Scope）**：
@@ -80,7 +80,7 @@
 ### 2.3 安全边界
 
 1. **调用方鉴权**：daemon 监听 `/var/run/lid-awake.sock`（socket 权限 `0666` 或同组可写，由 daemon 启动时创建并清理陈旧 socket 文件），每次连接通过 `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` 获取并校验调用方有效 UID/GID，记录对端 PID（通过 `LOCAL_PEERPID`）用于租约追踪与审计。仅接受本地有效用户（UID `0` 或系统常规登录用户，拒绝匿名/无效凭证）。
-2. **禁止提权执行任意命令**：daemon **绝不**接受或执行客户端发来的任意命令字符串。`lid-awake run -- <cmd>` 的子进程必须由非特权 CLI 进程直接启动，完全继承当前用户的 UID、环境变量与工作目录。
+2. **禁止提权执行任意命令**：daemon **绝不**接受或执行客户端发来的任意命令字符串。无论是前台 `lid-awake run -- <cmd>` 还是后台 `lid-awake run --detach -- <cmd>`，子进程均必须由非特权 CLI 进程（`--detach` 时为 CLI 经 double-fork + setsid 脱离终端后的后台 wrapper 进程）直接启动，完全继承当前用户的 UID、环境变量与工作目录。
 3. **最小化 `sudo` 暴露**：仅 `install` 与 `uninstall` 需要一次 `sudo`。日常 `enable` / `disable` / `run` / `status` / `config` 全部免密执行，无需配置 `sudoers`。
 
 ---
@@ -92,7 +92,7 @@
 ```text
 lid-awake enable [--on ac|battery] [--for <duration>]
 lid-awake disable
-lid-awake run -- <cmd> [args...]
+lid-awake run [--detach] -- <cmd> [args...]
 lid-awake status [--json]
 lid-awake config get
 lid-awake config set min-battery <pct>
@@ -147,16 +147,23 @@ Flags:
 #### `lid-awake run --help` 规范示例
 
 ```text
-lid-awake run -- <cmd> [args...]
+lid-awake run [--detach] -- <cmd> [args...]
 
   在指定命令运行期间保持合盖不睡眠，命令结束或异常终止后自动释放保活。
-  子进程以当前用户身份运行，透传标准输入输出与退出码。
+  子进程以当前用户身份运行；默认前台执行，传 --detach 可脱离终端后台运行。
+
+Flags:
+  --detach      后台模式：脱离控制终端（SSH 注销/终端关闭不中断任务与保活），
+                stdout/stderr 写入 ~/.lid-awake/logs/run-<lease_id>.log
+  -h, --help    显示帮助信息
 
 示例:
   lid-awake run -- make -j8
   lid-awake run -- rsync -av ./data remote:/backup
+  lid-awake run --detach -- rsync -av ./data remote:/backup
 
 说明:
+  - run 仅申请内存临时租约，不修改已 enable 的持久策略。
   - run 不能带 --for 或 --on（误带返回退出码 2）；受当前全局供电/电量护栏约束。
   - 当前版本不含温度保护。
 ```
@@ -203,25 +210,57 @@ lid-awake run -- <cmd> [args...]
   - `<pct>` 必须为整数，允许范围 **`5..95`**（闭区间），默认值 `20`。非整数或越界返回退出码 `2`。
   - 仅更新持久化配置中的 `min_battery`，不改变 `enabled`、`on`、`expires_at` 及活跃 `run` 租约；写入后 daemon 执行 reconcile，按新阈值重新评估低电量护栏。
 
-#### 3.3.4 `lid-awake run -- <cmd> [args...]`
+#### 3.3.4 `lid-awake run [--detach] -- <cmd> [args...]`
 
 - **作用**：在子进程运行期间向 daemon 申请临时防睡租约（lease），子进程结束后自动释放。
+- **与 `enable` 持久策略的隔离**：
+  - `run`（无论前台还是 `--detach`）只向 daemon 申请一个**仅存内存、不落盘**的临时租约，**绝不修改** `enable` 写入的持久策略（`state.Enabled`、`state.On`、`state.ExpiresAt`、`state.MinBattery`）。
+  - 在状态求值 `want_awake = (policy_active || has_active_leases) && guardrails_pass` 中，持久策略与 `run` 租约是独立的逻辑或关系。
+  - 租约释放后，既有持久策略原样保留：未传 `--for` 的策略继续一直生效直到显式 `disable`；传了 `--for` 的策略继续按原 `expires_at` 生效直至到期。
+  - `status` 同时展示持久策略状态与活跃租约数/详情。
 - **参数校验**：
-  - 不接受 `--on`、`--for` 或任何其他业务 flag；在 `--` 之前出现 `--on` / `--for` 或未知 flag 时，返回退出码 `2` 并给出提示。
+  - 在 `--` 之前仅接受 `--detach`（及 `-h` / `--help`）；**不接受** `--on`、`--for` 或任何其他业务 flag，误带返回退出码 `2` 并给出明确提示。
   - 必须提供 `--` 及至少一个可执行命令参数；缺少命令时返回退出码 `2`。
-- **执行流程**：
-  1. CLI 与 daemon 建立 UDS 长连接，发送 `acquire_lease` 请求（附带客户端 PID 与命令摘要）。
-  2. daemon 校验 peer 凭证后登记该 lease（仅存内存，不落盘），触发 reconcile，返回 `lease_acquired`（含当前是否受护栏限制的状态信息；若当前因 `on-battery`/`low-battery` 暂未生效，CLI 向 stderr 打印一行非阻塞警告，仍继续执行子进程）。
+- **前台默认模式（未传 `--detach`）与 `SIGHUP` 语义**：
+  1. CLI 与 daemon 建立 UDS 长连接，发送 `acquire_lease` 请求（附带客户端 PID、命令摘要、`detached: false`）。
+  2. daemon 校验 peer 凭证后登记该 lease（仅存内存，不落盘），触发 reconcile，返回 `lease_acquired`（含 `lease_id` 及当前是否受护栏限制的状态信息；若当前因 `on-battery`/`low-battery` 暂未生效，CLI 向 stderr 打印一行非阻塞警告，仍继续执行子进程）。
   3. CLI 以当前用户身份启动 `<cmd> [args...]`，直连当前进程的 `stdin`/`stdout`/`stderr`。
-  4. CLI 捕获 `SIGINT`、`SIGTERM` 并转发给子进程，等待子进程退出。
+  4. 信号处理：CLI 捕获 `SIGINT`、`SIGTERM` 并转发给子进程，等待子进程退出。**前台模式不忽略 `SIGHUP`**：当终端关闭或 SSH 会话注销时，前台 CLI 收到 `SIGHUP` 终止（并结束前台会话），UDS 连接随之断开（EOF），daemon 立即回收该 lease 并执行 reconcile；此时若无持久策略或其他活跃租约，合盖将恢复睡眠。需要跨 SSH 注销/断网保活的场景必须显式使用 `--detach`。
   5. 子进程退出后，CLI 主动关闭 UDS 连接释放租约，并退出：
      - 子进程正常退出：透传其退出码（`0..255`）。
      - 子进程被信号 `S` 终止：按 POSIX 约定返回 `128 + S`。
+- **`--detach` 后台模式规格**：
+  - **进程脱离与安全边界**：
+    - CLI 层通过 **double-fork + `setsid()`** 脱离控制终端（忽略 `SIGHUP`，将 `stdin` 重定向至 `/dev/null`），生成常驻后台的非特权 CLI wrapper 进程，由该 wrapper 保持与 daemon 的 UDS 长连接与 lease，并在本地以当前用户身份拉起并等待 `<cmd> [args...]`。
+    - **安全边界不变**：daemon **绝不**替客户端执行任意命令；子进程仍完全由非特权 CLI 进程以当前用户的 UID、环境变量与工作目录启动。
+    - （Go 实现说明：由于 Go 运行时为多线程模型，double-fork + setsid 应通过重新 exec 自身内部入口配合 `SysProcAttr{Setsid: true}` 实现，避免多线程进程直接裸调 `fork()` 引发死锁，对外保持与标准 double-fork + setsid 等价的脱离控制终端语义。）
+  - **日志重定向**：
+    - 后台子进程的 `stdout` 与 `stderr` 统一重定向至日志文件，默认路径：`~/.lid-awake/logs/run-<lease_id>.log`（其中 `~` 为当前执行用户家目录；目录 `~/.lid-awake/logs` 权限 `0700`，日志文件权限 `0600`）。
+    - 日志首行写入本次任务元数据（`lease_id`、`wrapper_pid`、`child_pid`、`command`、`started_at`），随后记录子进程完整输出。
+  - **PID / Lease 标识记录与启动返回**：
+    - 后台 wrapper 建立 UDS 长连接并完成 `acquire_lease`（`detached: true`）取得 `lease_id` 后，打开日志文件、以当前用户身份启动 `<cmd> [args...]`，随后通过同一 UDS 连接发送 `update_lease` 上报 `child_pid` 与 `log_path`。
+    - 全部就绪后，原前台 CLI 向 stdout 输出启动摘要（包含 `lease_id`、wrapper PID、子进程 PID、日志路径及查看/停止命令），并立即以退出码 `0` 返回。
+    - PID 与 lease 标识由 daemon 内存中的活跃租约表实时维护（不落盘，避免跨重启残留过期记录），伴随 UDS 连接生命周期自动清理。
+  - **查看与停止方式**：
+    - 查看活跃任务（含 `lease_id`、wrapper PID、子进程 PID、命令与日志路径）：
+      ```text
+      lid-awake status
+      lid-awake status --json
+      ```
+    - 实时查看任务日志：
+      ```text
+      tail -f ~/.lid-awake/logs/run-<lease_id>.log
+      ```
+    - 停止后台任务并释放租约（向 wrapper PID 发送 `SIGTERM`，wrapper 转发信号给子进程、待其退出后关闭 UDS 释放租约）：
+      ```text
+      kill <wrapper_pid>
+      ```
+      若子进程无响应，可执行 `kill -9 <wrapper_pid> <child_pid>`；内核关闭 wrapper 的 UDS 连接后，daemon 立即通过 EOF 回收租约并 reconcile。
 - **异常与防残留保证**：
-  - 若 CLI 被 `SIGKILL` 强杀、终端窗口异常关闭或进程崩溃，操作系统内核会立即关闭该 UDS 连接。
+  - UDS EOF 回收兜底对前台与 `--detach` 模式同样生效：若前台 CLI 或 `--detach` wrapper 被 `SIGKILL` 强杀、终端窗口异常关闭或进程崩溃，操作系统内核会立即关闭该 UDS 连接。
   - daemon 读到连接 EOF 后立即移除对应 lease 并执行 reconcile，若无其他生效策略或租约，立即置 `pmset -a disablesleep 0`。
-- **并发**：支持同时运行多个 `lid-awake run`，每个进程持有独立 lease；所有 lease 均释放且持久策略未生效时才恢复睡眠。
-- **前置错误**：若 daemon 未就绪返回退出码 `3`（不启动子进程）；若 `<cmd>` 不存在或无法启动，先释放 lease 再返回退出码 `1`。
+- **并发**：支持同时运行多个 `lid-awake run`（前台与 `--detach` 可任意混跑），每个进程持有独立 UDS 连接与独立 lease；所有 lease 均释放且持久策略未生效时才恢复睡眠。
+- **前置错误**：若 daemon 未就绪返回退出码 `3`（不启动子进程）；若 `<cmd>` 不存在、无法启动或日志目录创建失败，先释放 lease 再返回退出码 `1`。
 
 #### 3.3.5 `lid-awake status [--json]`
 
@@ -231,8 +270,8 @@ lid-awake run -- <cmd> [args...]
   - 随后依次展示：
     - 原因与下一步（仅在策略/租约期望保活但当前会睡眠，或 daemon 未运行、发生漂移时展示；给出可直接复制的下一步命令）
     - 电源与电量（`AC 供电` / `电池供电`、电量百分比、盒盖开合状态）
-    - 生效条件与定时（`--on ac` / `--on battery`、电量下限及滞回恢复值、剩余时长与到期时刻）
-    - 活跃保活任务（`run` 租约数量及 PID/命令摘要，无则显示 `无`）
+    - 持久策略与生效条件（已开启/未开启、`--on ac` / `--on battery`、电量下限及滞回恢复值、剩余时长与到期时刻）
+    - 活跃保活任务（`run` 租约数量及逐条明细：`lease_id`、前台/后台模式标记、PID、命令摘要；`--detach` 租约额外展示日志路径与 `kill <wrapper_pid>` 停止命令，无则显示 `无`）
     - 温度保护声明（固定行：`温度保护：不含（MVP 不提供）`）
 
 ##### 文本输出样例
@@ -277,6 +316,17 @@ lid-awake run -- <cmd> [args...]
 温度保护：不含（MVP 不提供）
 ```
 
+**样例 E：持久策略与 `--detach` 后台任务并存**
+```text
+合盖后：不会睡眠（持久策略：已开启；活跃保活任务：1 个）
+电源：AC 供电 · 电量 92% · 盒盖：打开
+生效条件：仅接电源（--on ac，一直生效直到 disable）
+保活任务（1 个）：
+  - lease-2 [后台] PID 51024 (wrapper 51020) · rsync -av ./data remote:/backup
+    日志：~/.lid-awake/logs/run-lease-2.log · 停止：kill 51020
+温度保护：不含（MVP 不提供）
+```
+
 > 当 daemon 不可达时，`status` 仍应直接读取本机只读系统状态（`pmset -g`、`pmset -g batt`、`ioreg`），以 `daemon-stopped` 呈现，并返回退出码 `3`（或 `--json` 输出有效 JSON 后返回退出码 `3`，方便脚本判断服务不可用同时拿到诊断信息）。
 
 ##### JSON 输出规范（`lid-awake status --json`）
@@ -303,8 +353,20 @@ lid-awake run -- <cmd> [args...]
       {
         "id": "lease-1",
         "pid": 48210,
+        "child_pid": 48211,
         "command": "make -j8",
+        "detached": false,
+        "log_path": null,
         "started_at": "2026-12-19T12:10:00Z"
+      },
+      {
+        "id": "lease-2",
+        "pid": 51020,
+        "child_pid": 51024,
+        "command": "rsync -av ./data remote:/backup",
+        "detached": true,
+        "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log",
+        "started_at": "2026-12-19T12:15:00Z"
       }
     ]
   },
@@ -329,6 +391,14 @@ lid-awake run -- <cmd> [args...]
 }
 ```
 
+- **`desired.active_leases[]` 字段说明**：
+  - `id`：daemon 分配的唯一租约标识（如 `lease-1`）。
+  - `pid`：持有 UDS 连接的 CLI 进程 PID（`--detach` 模式下为后台 wrapper PID，用于 `kill <pid>` 停止任务）。
+  - `child_pid`：实际执行 `<cmd>` 的子进程 PID（子进程启动并上报前可为 `null`）。
+  - `command`：命令摘要。
+  - `detached`：布尔值，`true` 表示 `--detach` 后台模式，`false` 表示前台模式。
+  - `log_path`：字符串或 `null`；`--detach` 模式下为日志绝对路径（默认 `~/.lid-awake/logs/run-<lease_id>.log`），前台模式为 `null`。
+  - `started_at`：租约建立时间（RFC3339 UTC）。
 - **`effective.reason` 枚举值**（生效且无异常时为 `null`；策略关闭且无租约且 daemon 正常时为 `null`）：
   - `"on-battery"`：策略为 `--on ac`，当前为电池供电，暂不生效。
   - `"low-battery"`：策略为 `--on battery`，当前触发低电量暂停（未达恢复阈值）。
@@ -377,6 +447,11 @@ demand_awake      = policy_active || has_active_leases
 guardrails_pass   = evalPowerAndBatteryGuardrail(state, probe, runtimeFlags) && evalThermalGuardrail(probe)
 want_awake        = demand_awake && guardrails_pass
 ```
+
+**持久策略与临时租约的正交隔离**：
+- `policy_active` 由 `enable` / `disable` 维护并持久化至 `~/.lid-awake/state.json`；`has_active_leases` 由 `run`（前台或 `--detach`）申请、**仅存 daemon 内存、不落盘**。
+- 两者在 `want_awake = (policy_active || has_active_leases) && guardrails_pass` 中是独立的或关系：`run` 的申请与释放**绝不修改**持久策略字段（`state.Enabled`、`state.On`、`state.ExpiresAt`、`state.MinBattery`）。
+- 当 `run` 租约释放后，持久策略原样保留：未传 `--for` 时继续一直生效到显式 `disable`；传了 `--for` 时继续按原 `expires_at` 生效直至到期。`status` 同时展示持久策略状态与活跃租约数。
 
 ### 4.2 安全护栏细则
 
@@ -500,11 +575,12 @@ want_awake        = demand_awake && guardrails_pass
 - **单次请求-响应模式**：用于 `ping`、`enable`、`disable`、`status`、`config_get`、`config_set`：
   - 请求：`{"op": "<op>", "payload": {...}}`
   - 响应：`{"ok": true, "data": {...}}` 或 `{"ok": false, "code": "<error_code>", "message": "..."}`
-- **长连接租约模式**：用于 `run`：
-  1. 客户端发送 `{"op": "acquire_lease", "payload": {"pid": 48210, "command": "make -j8"}}`。
-  2. 服务端校验 `LOCAL_PEERCRED` 后创建租约并 reconcile，返回 `{"ok": true, "data": {"lease_id": "...", "awake": true, "reason": null}}`。
-  3. 连接保持打开状态；客户端进程正常退出前关闭连接，或异常崩溃/被 `SIGKILL` 时由内核关闭连接。
-  4. 服务端阻塞读该连接，一旦收到 EOF 或读错误，立即注销该 `lease_id` 并触发 reconcile。
+- **长连接租约模式**：用于 `run`（前台与 `--detach` 共用）：
+  1. 客户端发送 `{"op": "acquire_lease", "payload": {"pid": 51020, "command": "rsync -av ./data remote:/backup", "detached": true}}`（前台模式 `detached: false`）。
+  2. 服务端校验 `LOCAL_PEERCRED` 与 `LOCAL_PEERPID` 后创建内存租约并 reconcile，返回 `{"ok": true, "data": {"lease_id": "lease-2", "awake": true, "reason": null}}`。
+  3. 子进程启动后（`--detach` 模式必发，前台模式可选），客户端在同一 UDS 连接上发送 `{"op": "update_lease", "payload": {"lease_id": "lease-2", "child_pid": 51024, "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log"}}`，更新内存租约元数据供 `status` 展示；服务端返回 `{"ok": true}`。
+  4. 连接保持打开状态；客户端进程（或 `--detach` wrapper）在子进程退出后主动关闭连接，或异常崩溃/被 `SIGKILL` 时由内核关闭连接。
+  5. 服务端阻塞读该连接，一旦收到 EOF 或读错误，立即注销该 `lease_id` 并触发 reconcile（不修改持久策略状态）。
 
 ---
 
@@ -514,11 +590,11 @@ want_awake        = demand_awake && guardrails_pass
 
 | 退出码 | 含义 | 典型场景 |
 |---|---|---|
-| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效） |
-| `1` | 运行时错误 | `pmset` 执行失败、文件 I/O 异常、daemon 内部错误、`run` 子进程启动失败、`upgrade` 暂未开放 |
+| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效，以及 `run --detach` 后台拉起成功立即返回） |
+| `1` | 运行时错误 | `pmset` 执行失败、文件 I/O 异常、daemon 内部错误、`run` 子进程启动或脱离失败、`upgrade` 暂未开放 |
 | `2` | 参数或冲突错误 | 非法 `--on` 值、非法或 `<=0` 的 `--for`、`min-battery` 超出 `5..95`、`run` 误带 `--on`/`--for`、`run` 缺少命令、传入已废弃别名（如 `--duration`/`--on-battery`） |
 | `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`、daemon 未安装或未运行（UDS 不可达）、非 macOS/Apple Silicon 平台 |
-| 子进程退出码 / `128+sig` | `run` 透传 | `lid-awake run -- <cmd>` 成功启动子进程后，严格透传子进程退出码；子进程被信号终止返回 `128 + signal` |
+| 子进程退出码 / `128+sig` | 前台 `run` 透传 | 前台 `lid-awake run -- <cmd>` 成功启动子进程后，严格透传子进程退出码；子进程被信号终止返回 `128 + signal`（`--detach` 模式不等待子进程，启动成功后直接返回 `0`） |
 
 ### 7.2 可执行错误信息规范
 
@@ -578,9 +654,13 @@ type ProcessRunner interface {
      - `enabled` × `on (ac/battery)` × `power_source (ac/battery)` × `active_leases (0/1/N)` × `expires_at (nil/未过期/已过期)`。
      - 低电量滞回边界：默认 20%/25% 下测试 `21% → 20% → 19%（停）→ 20%（仍停）→ 24%（仍停）→ 25%（恢复）`；自定义阈值 `min_battery = 95` 时验证恢复阈值封顶 `100%`；插电后立即解除低电量暂停。
      - 漂移检测与自愈：`want_awake=true` 且 mock `GetSleepDisabled()` 返回 `false` 时，验证自动重新调用 `SetSleepDisabled(true)` 并标记 `config-drift`。
-   - UDS 租约生命周期测试：多客户端并发申请/释放、模拟客户端强行断连（EOF）验证租约立即回收与状态重算。
+     - `run` 不干扰持久策略测试：在已 `enable`（无 `--for` 与带 `--for` 两种场景）状态下申请并释放一个或多个 `run` 租约，断言 `state.json` 的 `enabled` / `on` / `expires_at` / `min_battery` 均未被修改，且租约释放后持久策略仍按原状态生效。
+   - UDS 租约与 `--detach` 生命周期测试：
+     - 多客户端并发（含前台与 `--detach` 混跑）申请/释放，验证各自持有独立 lease；
+     - `acquire_lease` + `update_lease` 上报 `detached`、`child_pid`、`log_path`，验证 `status` 文本与 `--json` 正确展示 detached lease；
+     - 模拟客户端或 `--detach` wrapper 强行断连（UDS EOF），验证租约立即回收与状态重算。
    - `StateStore` 测试：原子写入、属主（目标用户 `uid:gid`）与权限校验（目录 `0700` / 文件 `0600`）、缺失初始化、损坏 JSON 备份与安全降级，以及 FileVault 场景模拟（用户目录暂不可读时按安全默认运行且 `state_loaded=false`，目录恢复可读后加载 `state.json` 并对齐 `pmset`）。
-   - CLI 参数解析与输出测试：退出码 `0/1/2/3`、拒绝 `--duration`/`--on-battery`、`run` 误带 `--for`/`--on` 返回 `2`、help 三句必含文案检查、`status --json` schema 校验。
+   - CLI 参数解析与输出测试：退出码 `0/1/2/3`、拒绝 `--duration`/`--on-battery`、`run`（含 `run --detach`）误带 `--for`/`--on` 返回 `2`、help 三句必含文案检查、`status --json` schema（含 `active_leases[].detached` / `child_pid` / `log_path`）校验。
    - `uninstall` 顺序断言测试：通过 mock 记录调用序列，断言 `SetSleepDisabled(false)` 严格先于 `bootout` 与文件删除。
 2. **解析器 Fixture 测试（Linux CI 可运行）**：
    - 在 `testdata/` 中保存真实 Apple Silicon macOS 的 `pmset -g`、`pmset -g batt`、`ioreg -r -k AppleClamshellState` 输出样本（覆盖 AC、电池、充电中、合盖、开盖、异常格式等场景），对解析函数做全覆盖单测。
@@ -588,6 +668,7 @@ type ProcessRunner interface {
    - 使用 build tag 隔离，在真实 Apple Silicon macOS 环境手动或专用 runner 执行：
      - `pmset -a disablesleep 1/0` 实际读写与还原。
      - UDS `LOCAL_PEERCRED` 真实鉴权校验。
+     - `run` 前台 `SIGHUP` 与 `--detach` 脱离控制终端集成测试：验证前台模式收到 `SIGHUP` 终止后 UDS EOF 触发租约回收；验证 `run --detach` 经 double-fork + setsid 脱离控制终端后，发送 `SIGHUP`/关闭控制终端不中断子进程与租约、输出正常写入 `~/.lid-awake/logs/run-<lease_id>.log`、`status` 可见该 detached 租约，且 `kill <wrapper_pid>` 后子进程退出、租约立即回收。
      - LaunchDaemon `install` → `enable` / `run` / `status` → `uninstall` 端到端闭环，验证卸载后 `SleepDisabled == 0` 且无残留 plist / state.json / socket。
 
 ---
