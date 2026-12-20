@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	SocketPerm = 0o666
-	maxMsgSize = 1024 * 1024 // 1 MiB
+	SocketPerm        = 0o666
+	maxMsgSize        = 1024 * 1024 // 1 MiB
+	defaultReqTimeout = 10 * time.Second
 )
 
 // PeerAuthFunc validates peer credentials on every incoming UDS connection.
@@ -167,13 +168,25 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	ownedLeases := make(map[string]struct{})
 	defer func() {
 		// Release all leases bound to this connection on EOF / close / crash (spec section 6).
-		for leaseID := range ownedLeases {
-			s.logf("releasing lease %s on connection close", leaseID)
-			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if _, err := s.engine.ReleaseLease(releaseCtx, leaseID); err != nil {
-				s.logf("release lease %s error: %v", leaseID, err)
+		// During daemon shutdown (Close/ctx cancelled), only drop leases from memory so
+		// shutdown/uninstall never triggers a reconcile that re-writes pmset.
+		s.mu.Lock()
+		shuttingDown := s.closed
+		s.mu.Unlock()
+		if shuttingDown || ctx.Err() != nil {
+			for leaseID := range ownedLeases {
+				s.logf("dropping lease %s in memory during shutdown", leaseID)
+				s.engine.DropLease(leaseID)
 			}
-			cancel()
+		} else {
+			for leaseID := range ownedLeases {
+				s.logf("releasing lease %s on connection close", leaseID)
+				releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if _, err := s.engine.ReleaseLease(releaseCtx, leaseID); err != nil {
+					s.logf("release lease %s error: %v", leaseID, err)
+				}
+				cancel()
+			}
 		}
 		_ = conn.Close()
 		s.mu.Lock()
@@ -222,7 +235,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			continue
 		}
 
-		resp := s.dispatch(ctx, req, cred, ownedLeases)
+		reqCtx, cancel := context.WithTimeout(ctx, defaultReqTimeout)
+		resp := s.dispatch(reqCtx, req, cred, ownedLeases)
+		cancel()
 		if err := writeResponse(conn, resp); err != nil {
 			return
 		}
@@ -354,6 +369,17 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, owned
 			return errResponse(ErrCodeUnauthorized, fmt.Sprintf("lease %q is not owned by this connection", p.LeaseID))
 		}
 		if err := s.engine.UpdateLease(p.LeaseID, p.ChildPID, p.LogPath); err != nil {
+			return mapEngineError(err)
+		}
+		return Response{OK: true}
+
+	case OpPrepareUninstall:
+		// Only root (in production LaunchDaemon) or the daemon's own effective UID (in tests)
+		// is allowed to suspend daemon system writes for uninstall.
+		if cred.UID != 0 && cred.UID != uint32(os.Geteuid()) {
+			return errResponse(ErrCodeUnauthorized, "prepare_uninstall requires root privileges")
+		}
+		if err := s.engine.SuspendSystemWrites(ctx); err != nil {
 			return mapEngineError(err)
 		}
 		return Response{OK: true}

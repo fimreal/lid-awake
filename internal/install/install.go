@@ -52,6 +52,39 @@ type Launchctl interface {
 	Bootstrap(ctx context.Context, domainTarget, plistPath string) error
 }
 
+// ErrServiceNotLoaded indicates launchctl confirmed the LaunchDaemon service is not loaded.
+var ErrServiceNotLoaded = errors.New("launchctl service not loaded")
+
+// IsServiceNotLoaded reports whether err is a confirmed "service not loaded" launchctl error.
+func IsServiceNotLoaded(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrServiceNotLoaded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"could not find service",
+		"could not find specified service",
+		"no such process",
+		"service is not loaded",
+		"not loaded",
+		"boot-out failed: 3:",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// UninstallResult reports what Uninstall actually restored.
+type UninstallResult struct {
+	DisplaySleepRestored bool
+	RestoredProfile      *core.DisplaySleepProfile
+}
+
 // ExecLaunchctl runs the real macOS launchctl binary.
 type ExecLaunchctl struct {
 	Runner sys.CommandRunner
@@ -62,8 +95,16 @@ func (l ExecLaunchctl) Bootout(ctx context.Context, serviceTarget string) error 
 	if r == nil {
 		r = sys.ExecRunner{}
 	}
-	_, err := r.Output(ctx, "launchctl", "bootout", serviceTarget)
-	return err
+	out, err := r.Output(ctx, "launchctl", "bootout", serviceTarget)
+	if err == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(string(out))
+	wrapped := fmt.Errorf("launchctl bootout %s failed: %w (output: %s)", serviceTarget, err, trimmed)
+	if IsServiceNotLoaded(wrapped) {
+		return fmt.Errorf("%w: %v", ErrServiceNotLoaded, wrapped)
+	}
+	return wrapped
 }
 
 func (l ExecLaunchctl) Bootstrap(ctx context.Context, domainTarget, plistPath string) error {
@@ -93,6 +134,7 @@ type Deps struct {
 	BinaryPath    func() (string, error)
 	ResolveAdmin  func() (AdminUser, error)
 	PingDaemon    func(ctx context.Context) error
+	PauseDaemon   func(ctx context.Context) error
 	Chown         func(path string, uid, gid int) error
 	Remove        func(path string) error
 	WriteFile     func(path string, data []byte, perm os.FileMode) error
@@ -143,6 +185,23 @@ func (d *Deps) fillDefaults() {
 		client := ipc.NewClient(d.SocketPath)
 		d.PingDaemon = func(ctx context.Context) error {
 			_, err := client.Ping(ctx)
+			return err
+		}
+	}
+	if d.PauseDaemon == nil {
+		client := ipc.NewClient(d.SocketPath)
+		d.PauseDaemon = func(ctx context.Context) error {
+			pauseCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			err := client.PrepareUninstall(pauseCtx)
+			if err == nil || ipc.IsDaemonUnavailable(err) {
+				return nil
+			}
+			var remErr *ipc.RemoteError
+			if errors.As(err, &remErr) && remErr.Code == ipc.ErrCodeUnknownOp {
+				// Older daemon version without prepare_uninstall; post-stop verification still protects final values.
+				return nil
+			}
 			return err
 		}
 	}
@@ -294,21 +353,25 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	statePath := filepath.Join(stateDir, store.StateFileName)
 
 	// 4. Capture pre-install displaysleep snapshot with reinstall protection (spec section 3.3.6).
+	// Independently preserve original_display_sleep and any in-progress override state (active / pre_override),
+	// and NEVER sample current pmset as original_display_sleep while an override is active.
 	var (
 		origDisplaySleep  *core.CapturedDisplaySleepProfile
 		overrideActive    bool
 		preOverrideBackup *core.DisplaySleepProfile
 	)
-	if existing, loadErr := store.LoadBootstrap(deps.BootstrapPath); loadErr == nil && existing.OriginalDisplaySleep != nil {
-		// Reinstall protection: preserve original_display_sleep and any in-progress override state.
-		origCopy := *existing.OriginalDisplaySleep
-		origDisplaySleep = &origCopy
+	if existing, loadErr := store.LoadBootstrap(deps.BootstrapPath); loadErr == nil {
+		if existing.OriginalDisplaySleep != nil {
+			origCopy := *existing.OriginalDisplaySleep
+			origDisplaySleep = &origCopy
+		}
 		overrideActive = existing.DisplaySleepOverrideActive
 		if existing.PreOverrideDisplaySleep != nil {
 			p := *existing.PreOverrideDisplaySleep
 			preOverrideBackup = &p
 		}
-	} else if deps.Display != nil {
+	}
+	if origDisplaySleep == nil && !overrideActive && deps.Display != nil {
 		if prof, pErr := deps.Display.GetDisplaySleepProfile(ctx); pErr == nil {
 			now := deps.Now().UTC()
 			origDisplaySleep = &core.CapturedDisplaySleepProfile{
@@ -319,6 +382,8 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 		} else {
 			_, _ = fmt.Fprintf(deps.Stderr, "警告：读取安装前 displaysleep 失败（%v），将继续安装；卸载时请按需手动调整 displaysleep。\n", pErr)
 		}
+	} else if origDisplaySleep == nil && overrideActive {
+		_, _ = fmt.Fprintln(deps.Stderr, "警告：当前处于 displaysleep 覆写中，已保留进行中的覆写前快照，未从当前覆写值补采安装原值。")
 	}
 
 	// 5. Ensure ~/.lid-awake exists with 0700 owned by admin uid:gid.
@@ -394,23 +459,34 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 }
 
 // Uninstall performs spec section 3.3.6 `lid-awake uninstall` in strict mandatory order:
+//  0. Pause running daemon system writes & wait for in-flight operations (best-effort if running)
 //  1. pmset -a disablesleep 0 (MUST succeed first)
 //  2. Restore pre-install displaysleep from daemon.json (MUST succeed if snapshot exists)
-//  3. launchctl bootout system/com.lid-awake.daemon
+//  3. launchctl bootout system/com.lid-awake.daemon (ignore ONLY confirmed not-loaded errors)
+//     + verify final disablesleep/displaysleep values after daemon stops
 //  4. Remove plist, socket, bootstrap config, ~/.lid-awake/state.json (and empty ~/.lid-awake)
-func Uninstall(ctx context.Context, deps Deps) error {
+func Uninstall(ctx context.Context, deps Deps) (UninstallResult, error) {
 	deps.fillDefaults()
+	var res UninstallResult
 
 	if deps.EUID() != 0 {
-		return &ExitError{
+		return res, &ExitError{
 			Code: 3,
 			Err:  fmt.Errorf("权限不足：卸载后台服务需要管理员权限。请运行：sudo lid-awake uninstall"),
 		}
 	}
 
+	// Step 0: Synchronously suspend daemon system writes before touching pmset so the
+	// running daemon (timers, watchers, or closing lease connections) cannot undo restoration.
+	if deps.PauseDaemon != nil {
+		if err := deps.PauseDaemon(ctx); err != nil {
+			_, _ = fmt.Fprintf(deps.Stderr, "警告：暂停后台服务系统写入失败（%v），将继续卸载并在停止服务后核验系统设置。\n", err)
+		}
+	}
+
 	// Step 1 (MANDATORY FIRST): Force pmset -a disablesleep 0.
 	if err := deps.Power.SetSleepDisabled(ctx, false); err != nil {
-		return &ExitError{
+		return res, &ExitError{
 			Code: 1,
 			Err:  fmt.Errorf("恢复默认合盖睡眠失败（pmset -a disablesleep 0）：%w\n请手动执行：sudo pmset -a disablesleep 0", err),
 		}
@@ -435,17 +511,47 @@ func Uninstall(ctx context.Context, deps Deps) error {
 	if origDisp != nil {
 		if err := deps.Display.RestoreDisplaySleepProfile(ctx, *origDisp); err != nil {
 			manualCmd := formatManualDisplayRestoreCmd(*origDisp)
-			return &ExitError{
+			return res, &ExitError{
 				Code: 1,
 				Err:  fmt.Errorf("恢复安装前显示睡眠设置失败：%w。请手动执行：%s", err, manualCmd),
 			}
 		}
+		p := *origDisp
+		res.DisplaySleepRestored = true
+		res.RestoredProfile = &p
 	} else {
 		_, _ = fmt.Fprintln(deps.Stderr, "提示：未记录安装前 displaysleep 快照，已跳过自动还原；如需调整可手动执行：sudo pmset -a displaysleep <分钟>")
 	}
 
-	// Step 3: Stop and unload LaunchDaemon (ignore not-loaded errors).
-	_ = deps.Launchctl.Bootout(ctx, "system/"+DaemonLabel)
+	// Step 3 (MANDATORY THIRD): Stop and unload LaunchDaemon.
+	// Only ignore confirmed not-loaded errors; on any other error preserve files and ask user to retry.
+	if err := deps.Launchctl.Bootout(ctx, "system/"+DaemonLabel); err != nil && !IsServiceNotLoaded(err) {
+		return res, &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("停止后台服务失败（launchctl bootout）：%w；已保留相关文件，请稍后重试：sudo lid-awake uninstall", err),
+		}
+	}
+
+	// Post-stop verification: confirm final system values after daemon has exited.
+	if disabled, err := deps.Power.GetSleepDisabled(ctx); err == nil && disabled {
+		if setErr := deps.Power.SetSleepDisabled(ctx, false); setErr != nil {
+			return res, &ExitError{
+				Code: 1,
+				Err:  fmt.Errorf("停止后台服务后核验 disablesleep 仍为 1，重新恢复失败：%w\n请手动执行：sudo pmset -a disablesleep 0", setErr),
+			}
+		}
+	}
+	if origDisp != nil {
+		if curProf, err := deps.Display.GetDisplaySleepProfile(ctx); err == nil && curProf != *origDisp {
+			if restoreErr := deps.Display.RestoreDisplaySleepProfile(ctx, *origDisp); restoreErr != nil {
+				manualCmd := formatManualDisplayRestoreCmd(*origDisp)
+				return res, &ExitError{
+					Code: 1,
+					Err:  fmt.Errorf("停止后台服务后核验 displaysleep 未恢复，重新恢复失败：%w。请手动执行：%s", restoreErr, manualCmd),
+				}
+			}
+		}
+	}
 
 	// Step 4: Remove plist, socket, bootstrap config, and state.json (plus empty ~/.lid-awake).
 	removeIgnoreNotExist := func(path string) error {
@@ -480,9 +586,9 @@ func Uninstall(ctx context.Context, deps Deps) error {
 	}
 
 	if len(errs) > 0 {
-		return &ExitError{Code: 1, Err: fmt.Errorf("%s", strings.Join(errs, "; "))}
+		return res, &ExitError{Code: 1, Err: fmt.Errorf("%s", strings.Join(errs, "; "))}
 	}
-	return nil
+	return res, nil
 }
 
 func formatManualDisplayRestoreCmd(p core.DisplaySleepProfile) string {

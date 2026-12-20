@@ -13,6 +13,7 @@ import (
 
 	"git.epurs.com/multica_agents/lid-awake/internal/core"
 	"git.epurs.com/multica_agents/lid-awake/internal/daemon"
+	"git.epurs.com/multica_agents/lid-awake/internal/install"
 	"git.epurs.com/multica_agents/lid-awake/internal/store"
 )
 
@@ -489,4 +490,118 @@ func TestCLIRunForegroundExitCodesAndLeaseRelease(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+type noopLaunchctl struct{}
+
+func (noopLaunchctl) Bootout(_ context.Context, _ string) error      { return nil }
+func (noopLaunchctl) Bootstrap(_ context.Context, _, _ string) error { return nil }
+
+type stubDisplay struct {
+	mu      sync.Mutex
+	profile core.DisplaySleepProfile
+}
+
+func (s *stubDisplay) GetDisplaySleep(_ context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.profile.AC, nil
+}
+func (s *stubDisplay) GetDisplaySleepProfile(_ context.Context) (core.DisplaySleepProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.profile, nil
+}
+func (s *stubDisplay) SetDisplaySleepAll(_ context.Context, m int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.profile = core.DisplaySleepProfile{AC: m, Battery: m}
+	return nil
+}
+func (s *stubDisplay) RestoreDisplaySleepProfile(_ context.Context, p core.DisplaySleepProfile) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.profile = p
+	return nil
+}
+func (s *stubDisplay) DisplaySleepNow(_ context.Context) error { return nil }
+
+func TestCLIUninstallOutputMatchesActualRestoreResult(t *testing.T) {
+	t.Run("with_snapshot_outputs_restored", func(t *testing.T) {
+		tmp := t.TempDir()
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		statePath := filepath.Join(tmp, ".lid-awake", "state.json")
+		_ = os.MkdirAll(filepath.Dir(statePath), 0o700)
+		_ = os.WriteFile(statePath, []byte(`{}`), 0o600)
+		_ = store.SaveBootstrap(bootPath, core.BootstrapConfig{
+			SchemaVersion: 1,
+			StatePath:     statePath,
+			OwnerUID:      501,
+			OwnerGID:      20,
+			OwnerHome:     tmp,
+			OwnerUser:     "alice",
+			OriginalDisplaySleep: &core.CapturedDisplaySleepProfile{
+				AC:      10,
+				Battery: 5,
+			},
+		})
+
+		var stderrBuf bytes.Buffer
+		app := &App{
+			InstallDeps: &install.Deps{
+				EUID:          func() int { return 0 },
+				Power:         &stubPower{},
+				Display:       &stubDisplay{profile: core.DisplaySleepProfile{AC: 1, Battery: 1}},
+				Launchctl:     noopLaunchctl{},
+				PlistPath:     filepath.Join(tmp, "plist"),
+				SocketPath:    filepath.Join(tmp, "missing.sock"),
+				BootstrapPath: bootPath,
+				Stderr:        &stderrBuf,
+			},
+		}
+		code, stdout, _ := runCLI(app, "uninstall")
+		if code != ExitOK {
+			t.Fatalf("uninstall exit=%d stderr=%s", code, stderrBuf.String())
+		}
+		if !strings.Contains(stdout, "已还原") || strings.Contains(stdout, "无快照，已跳过") {
+			t.Fatalf("expected stdout to report restored, got: %q", stdout)
+		}
+	})
+
+	t.Run("without_snapshot_outputs_skipped", func(t *testing.T) {
+		tmp := t.TempDir()
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		statePath := filepath.Join(tmp, ".lid-awake", "state.json")
+		_ = os.MkdirAll(filepath.Dir(statePath), 0o700)
+		_ = os.WriteFile(statePath, []byte(`{}`), 0o600)
+		_ = store.SaveBootstrap(bootPath, core.BootstrapConfig{
+			SchemaVersion: 1,
+			StatePath:     statePath,
+			OwnerUID:      501,
+			OwnerGID:      20,
+			OwnerHome:     tmp,
+			OwnerUser:     "alice",
+		})
+
+		var stderrBuf bytes.Buffer
+		app := &App{
+			InstallDeps: &install.Deps{
+				EUID:          func() int { return 0 },
+				Power:         &stubPower{},
+				Display:       &stubDisplay{},
+				Launchctl:     noopLaunchctl{},
+				PlistPath:     filepath.Join(tmp, "plist"),
+				SocketPath:    filepath.Join(tmp, "missing.sock"),
+				BootstrapPath: bootPath,
+				Stderr:        &stderrBuf,
+			},
+		}
+		code, stdout, _ := runCLI(app, "uninstall")
+		if code != ExitOK {
+			t.Fatalf("uninstall exit=%d stderr=%s", code, stderrBuf.String())
+		}
+		if !strings.Contains(stdout, "无快照，已跳过") || strings.Contains(stdout, "已还原") {
+			t.Fatalf("expected stdout to report skipped without snapshot, got: %q", stdout)
+		}
+	})
 }

@@ -113,7 +113,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() {
+		// Suspend daemon system writes and wait for in-flight operations BEFORE closing
+		// active UDS connections, so shutdown/uninstall never re-writes pmset.
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = d.engine.SuspendSystemWrites(shutCtx)
+		cancel()
 		_ = d.server.Close()
+		d.engine.Close()
 	}()
 
 	// 3. Start power and lid event watchers (IOKit on macOS).
@@ -170,16 +176,33 @@ func (d *Daemon) Run(ctx context.Context) error {
 	armExpiry(d.engine.NextExpiry())
 
 	// 7. Dynamic lid-close debounce timer (1.5s settling window, spec section 4.5.2).
-	var debounceCh <-chan time.Time
+	// Each deadline is consumed at most once: if probe returns unknown at expiry,
+	// we do NOT re-arm a 1ms retry loop and instead let 1.5s lidPoll / lidWatcher retry.
+	var (
+		debounceCh        <-chan time.Time
+		armedDebounce     *time.Time
+		consumedDebounce  *time.Time
+	)
 	armDebounce := func(deadline *time.Time) {
 		if deadline == nil {
 			debounceCh = nil
+			armedDebounce = nil
 			return
 		}
-		wait := deadline.Sub(d.clock.Now().UTC())
+		dl := deadline.UTC()
+		if consumedDebounce != nil && consumedDebounce.Equal(dl) {
+			debounceCh = nil
+			armedDebounce = nil
+			return
+		}
+		if armedDebounce != nil && armedDebounce.Equal(dl) && debounceCh != nil {
+			return
+		}
+		wait := dl.Sub(d.clock.Now().UTC())
 		if wait <= 0 {
 			wait = time.Millisecond
 		}
+		armedDebounce = &dl
 		debounceCh = d.clock.After(wait)
 	}
 	armDebounce(d.engine.NextLidDebounce())
@@ -212,7 +235,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 			reconcileAndSyncTimers("expiry")
 
 		case <-debounceCh:
+			if armedDebounce != nil {
+				dl := *armedDebounce
+				consumedDebounce = &dl
+			}
 			debounceCh = nil
+			armedDebounce = nil
 			reconcileAndSyncTimers("lid debounce")
 
 		case _, ok := <-powerCh:

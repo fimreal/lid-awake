@@ -575,7 +575,8 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 		}
 	}
 
-	if err := install.Uninstall(ctx, deps); err != nil {
+	res, err := install.Uninstall(ctx, deps)
+	if err != nil {
 		_, _ = fmt.Fprintln(a.Stderr, err.Error())
 		var exitErr *install.ExitError
 		if errors.As(err, &exitErr) {
@@ -584,7 +585,11 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 		return ExitRuntime
 	}
 
-	_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠与安装前显示睡眠（displaysleep）设置，并清理后台服务与状态文件。")
+	if res.DisplaySleepRestored {
+		_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）已还原，并清理后台服务与状态文件。")
+	} else {
+		_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）无快照，已跳过，并清理后台服务与状态文件。")
+	}
 	return ExitOK
 }
 
@@ -738,7 +743,9 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 	}
 	probe := a.Probe
 	if probe == nil {
-		probe = sys.NewMacSystemProbe(nil)
+		probe = sys.NewMacSystemProbeWithOptions(nil, sys.SystemProbeOptions{
+			ExtDisplayTTL: sys.DefaultExternalDisplayTTL,
+		})
 	}
 	display := a.Display
 	if display == nil {

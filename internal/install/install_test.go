@@ -16,12 +16,13 @@ import (
 )
 
 type spyPower struct {
-	events *[]string
-	setErr error
+	events   *[]string
+	disabled bool
+	setErr   error
 }
 
 func (s *spyPower) GetSleepDisabled(_ context.Context) (bool, error) {
-	return false, nil
+	return s.disabled, nil
 }
 
 func (s *spyPower) SetSleepDisabled(_ context.Context, disabled bool) error {
@@ -30,7 +31,11 @@ func (s *spyPower) SetSleepDisabled(_ context.Context, disabled bool) error {
 	} else {
 		*s.events = append(*s.events, "pmset:0")
 	}
-	return s.setErr
+	if s.setErr != nil {
+		return s.setErr
+	}
+	s.disabled = disabled
+	return nil
 }
 
 type spyDisplay struct {
@@ -45,9 +50,6 @@ func (s *spyDisplay) GetDisplaySleep(_ context.Context) (int, error) {
 }
 
 func (s *spyDisplay) GetDisplaySleepProfile(_ context.Context) (core.DisplaySleepProfile, error) {
-	if s.events != nil {
-		*s.events = append(*s.events, "display:get_profile")
-	}
 	if s.profileErr != nil {
 		return core.DisplaySleepProfile{}, s.profileErr
 	}
@@ -58,6 +60,7 @@ func (s *spyDisplay) SetDisplaySleepAll(_ context.Context, minutes int) error {
 	if s.events != nil {
 		*s.events = append(*s.events, fmt.Sprintf("display:set:%d", minutes))
 	}
+	s.profile = core.DisplaySleepProfile{AC: minutes, Battery: minutes}
 	return nil
 }
 
@@ -65,7 +68,11 @@ func (s *spyDisplay) RestoreDisplaySleepProfile(_ context.Context, profile core.
 	if s.events != nil {
 		*s.events = append(*s.events, fmt.Sprintf("display:restore:%d/%d", profile.AC, profile.Battery))
 	}
-	return s.restoreErr
+	if s.restoreErr != nil {
+		return s.restoreErr
+	}
+	s.profile = profile
+	return nil
 }
 
 func (s *spyDisplay) DisplaySleepNow(_ context.Context) error {
@@ -74,12 +81,17 @@ func (s *spyDisplay) DisplaySleepNow(_ context.Context) error {
 
 type spyLaunchctl struct {
 	events       *[]string
+	bootoutErr   error
 	bootstrapErr error
+	onBootout    func()
 }
 
 func (s *spyLaunchctl) Bootout(_ context.Context, target string) error {
 	*s.events = append(*s.events, "bootout:"+target)
-	return nil
+	if s.onBootout != nil {
+		s.onBootout()
+	}
+	return s.bootoutErr
 }
 
 func (s *spyLaunchctl) Bootstrap(_ context.Context, domain, plist string) error {
@@ -127,10 +139,12 @@ func TestUninstallStrictOrderWithDisplayRestore(t *testing.T) {
 
 	var events []string
 	var stderr bytes.Buffer
+	pwr := &spyPower{events: &events, disabled: true}
+	disp := &spyDisplay{events: &events, profile: core.DisplaySleepProfile{AC: 1, Battery: 1}}
 	deps := Deps{
 		EUID:          func() int { return 0 },
-		Power:         &spyPower{events: &events},
-		Display:       &spyDisplay{events: &events},
+		Power:         pwr,
+		Display:       disp,
 		Launchctl:     &spyLaunchctl{events: &events},
 		PlistPath:     plistPath,
 		SocketPath:    sockPath,
@@ -142,8 +156,18 @@ func TestUninstallStrictOrderWithDisplayRestore(t *testing.T) {
 		},
 	}
 
-	if err := Uninstall(context.Background(), deps); err != nil {
+	res, err := Uninstall(context.Background(), deps)
+	if err != nil {
 		t.Fatalf("Uninstall error: %v", err)
+	}
+	if !res.DisplaySleepRestored {
+		t.Fatalf("expected DisplaySleepRestored=true")
+	}
+	if pwr.disabled {
+		t.Fatalf("expected final SleepDisabled=false")
+	}
+	if disp.profile != (core.DisplaySleepProfile{AC: 15, Battery: 5}) {
+		t.Fatalf("expected final displaysleep profile {15, 5}, got %+v", disp.profile)
 	}
 
 	// Spec section 3.3.6 & 9.2:
@@ -212,8 +236,12 @@ func TestUninstallMissingOriginalDisplaySleepDegradesGracefully(t *testing.T) {
 		},
 	}
 
-	if err := Uninstall(context.Background(), deps); err != nil {
+	res, err := Uninstall(context.Background(), deps)
+	if err != nil {
 		t.Fatalf("Uninstall without original_display_sleep should succeed, got: %v", err)
+	}
+	if res.DisplaySleepRestored {
+		t.Fatalf("expected DisplaySleepRestored=false when snapshot missing")
 	}
 	if !strings.Contains(stderr.String(), "未记录安装前 displaysleep") {
 		t.Fatalf("expected non-blocking hint on stderr, got: %q", stderr.String())
@@ -248,7 +276,7 @@ func TestUninstallFailsWhenDisplayRestoreFails(t *testing.T) {
 		BootstrapPath: bootPath,
 	}
 
-	err := Uninstall(context.Background(), deps)
+	_, err := Uninstall(context.Background(), deps)
 	if err == nil {
 		t.Fatalf("expected error when display restore fails")
 	}
@@ -273,7 +301,7 @@ func TestUninstallFailsFastWhenPMSetFails(t *testing.T) {
 		Launchctl: &spyLaunchctl{events: &events},
 	}
 
-	err := Uninstall(context.Background(), deps)
+	_, err := Uninstall(context.Background(), deps)
 	if err == nil {
 		t.Fatalf("expected error when pmset fails")
 	}
@@ -393,4 +421,273 @@ func TestInstallValidationSnapshotAndReinstallProtection(t *testing.T) {
 			t.Fatalf("reinstall lost in-progress override state: %+v", bootAfter)
 		}
 	})
+
+	t.Run("reinstall_with_null_original_and_active_override_never_samples_override_value", func(t *testing.T) {
+		tmp := t.TempDir()
+		adminHome := filepath.Join(tmp, "Users", "alice")
+		if err := os.MkdirAll(adminHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		plistPath := filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist")
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		statePath := filepath.Join(adminHome, ".lid-awake", "state.json")
+
+		// First install failed to capture original_display_sleep (nil), then daemon
+		// applied override=1 while recording pre_override={10, 5}.
+		if err := store.SaveBootstrap(bootPath, core.BootstrapConfig{
+			SchemaVersion:              1,
+			StatePath:                  statePath,
+			OwnerUID:                   501,
+			OwnerGID:                   20,
+			OwnerHome:                  adminHome,
+			OwnerUser:                  "alice",
+			OriginalDisplaySleep:       nil,
+			DisplaySleepOverrideActive: true,
+			PreOverrideDisplaySleep:    &core.DisplaySleepProfile{AC: 10, Battery: 5},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var events []string
+		var stderr bytes.Buffer
+		disp := &spyDisplay{
+			events:  &events,
+			profile: core.DisplaySleepProfile{AC: 1, Battery: 1}, // currently overridden!
+		}
+		deps := Deps{
+			GOOS:          "darwin",
+			GOARCH:        "arm64",
+			EUID:          func() int { return 0 },
+			Display:       disp,
+			Launchctl:     &spyLaunchctl{events: &events},
+			PlistPath:     plistPath,
+			BootstrapPath: bootPath,
+			LogPath:       "/var/log/lid-awake.log",
+			Stderr:        &stderr,
+			BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+			ResolveAdmin: func() (AdminUser, error) {
+				return AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
+			},
+			PingDaemon:   func(_ context.Context) error { return nil },
+			Chown:        func(_ string, _, _ int) error { return nil },
+			ReadyTimeout: time.Second,
+			PollInterval: 10 * time.Millisecond,
+		}
+
+		if _, err := Install(context.Background(), deps); err != nil {
+			t.Fatalf("Reinstall error: %v", err)
+		}
+		bootAfter, err := store.LoadBootstrap(bootPath)
+		if err != nil {
+			t.Fatalf("LoadBootstrap after reinstall: %v", err)
+		}
+		if bootAfter.OriginalDisplaySleep != nil {
+			t.Fatalf("reinstall during active override must NOT capture current 1 as original_display_sleep: %+v", bootAfter.OriginalDisplaySleep)
+		}
+		if !bootAfter.DisplaySleepOverrideActive {
+			t.Fatalf("reinstall lost DisplaySleepOverrideActive=true")
+		}
+		if bootAfter.PreOverrideDisplaySleep == nil || *bootAfter.PreOverrideDisplaySleep != (core.DisplaySleepProfile{AC: 10, Battery: 5}) {
+			t.Fatalf("reinstall lost PreOverrideDisplaySleep={10,5}: %+v", bootAfter.PreOverrideDisplaySleep)
+		}
+
+		// Once override ends (active=false), a later reinstall MAY backfill original_display_sleep.
+		bootAfter.DisplaySleepOverrideActive = false
+		bootAfter.PreOverrideDisplaySleep = nil
+		if err := store.SaveBootstrap(bootPath, bootAfter); err != nil {
+			t.Fatal(err)
+		}
+		disp.profile = core.DisplaySleepProfile{AC: 10, Battery: 5}
+		if _, err := Install(context.Background(), deps); err != nil {
+			t.Fatalf("Reinstall after override cleared error: %v", err)
+		}
+		bootFinal, err := store.LoadBootstrap(bootPath)
+		if err != nil {
+			t.Fatalf("LoadBootstrap final: %v", err)
+		}
+		if bootFinal.OriginalDisplaySleep == nil || bootFinal.OriginalDisplaySleep.AC != 10 || bootFinal.OriginalDisplaySleep.Battery != 5 {
+			t.Fatalf("expected backfill original_display_sleep={10,5} when not overriding, got %+v", bootFinal.OriginalDisplaySleep)
+		}
+	})
+}
+
+func TestUninstallBootoutErrorsAndPostStopVerification(t *testing.T) {
+	t.Run("ignores_confirmed_not_loaded_error", func(t *testing.T) {
+		tmp := t.TempDir()
+		plistPath := filepath.Join(tmp, "com.lid-awake.daemon.plist")
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		statePath := filepath.Join(tmp, ".lid-awake", "state.json")
+		_ = os.MkdirAll(filepath.Dir(statePath), 0o700)
+		_ = os.WriteFile(statePath, []byte(`{}`), 0o600)
+		_ = os.WriteFile(plistPath, []byte(`<plist/>`), 0o644)
+		_ = store.SaveBootstrap(bootPath, core.BootstrapConfig{
+			SchemaVersion: 1,
+			StatePath:     statePath,
+			OwnerUID:      501,
+			OwnerGID:      20,
+			OwnerHome:     tmp,
+			OwnerUser:     "alice",
+		})
+
+		var events []string
+		var stderr bytes.Buffer
+		deps := Deps{
+			EUID:          func() int { return 0 },
+			Power:         &spyPower{events: &events},
+			Display:       &spyDisplay{events: &events},
+			Launchctl:     &spyLaunchctl{events: &events, bootoutErr: fmt.Errorf("%w: Boot-out failed: 3: No such process", ErrServiceNotLoaded)},
+			PlistPath:     plistPath,
+			SocketPath:    filepath.Join(tmp, "missing.sock"),
+			BootstrapPath: bootPath,
+			Stderr:        &stderr,
+		}
+		if _, err := Uninstall(context.Background(), deps); err != nil {
+			t.Fatalf("confirmed not-loaded bootout error must be ignored, got: %v", err)
+		}
+		if _, err := os.Stat(plistPath); !os.IsNotExist(err) {
+			t.Fatalf("expected plist removed when service was not loaded")
+		}
+	})
+
+	t.Run("preserves_files_and_exits_1_on_real_bootout_error", func(t *testing.T) {
+		tmp := t.TempDir()
+		plistPath := filepath.Join(tmp, "com.lid-awake.daemon.plist")
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		statePath := filepath.Join(tmp, ".lid-awake", "state.json")
+		_ = os.MkdirAll(filepath.Dir(statePath), 0o700)
+		_ = os.WriteFile(statePath, []byte(`{}`), 0o600)
+		_ = os.WriteFile(plistPath, []byte(`<plist/>`), 0o644)
+		_ = store.SaveBootstrap(bootPath, core.BootstrapConfig{
+			SchemaVersion: 1,
+			StatePath:     statePath,
+			OwnerUID:      501,
+			OwnerGID:      20,
+			OwnerHome:     tmp,
+			OwnerUser:     "alice",
+		})
+
+		var events []string
+		var stderr bytes.Buffer
+		deps := Deps{
+			EUID:          func() int { return 0 },
+			Power:         &spyPower{events: &events},
+			Display:       &spyDisplay{events: &events},
+			Launchctl:     &spyLaunchctl{events: &events, bootoutErr: errors.New("Boot-out failed: 1: Operation not permitted")},
+			PlistPath:     plistPath,
+			SocketPath:    filepath.Join(tmp, "missing.sock"),
+			BootstrapPath: bootPath,
+			Stderr:        &stderr,
+		}
+		_, err := Uninstall(context.Background(), deps)
+		if err == nil {
+			t.Fatalf("expected error on real bootout failure")
+		}
+		var exitErr *ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Fatalf("expected exit code 1, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "重试") {
+			t.Fatalf("expected retry hint, got: %s", err.Error())
+		}
+		// All files must be preserved on real bootout failure!
+		for _, p := range []string{plistPath, bootPath, statePath} {
+			if _, statErr := os.Stat(p); statErr != nil {
+				t.Fatalf("expected %s preserved when bootout fails, stat err: %v", p, statErr)
+			}
+		}
+	})
+
+	t.Run("post_stop_verification_heals_if_daemon_reapplied_during_bootout", func(t *testing.T) {
+		tmp := t.TempDir()
+		plistPath := filepath.Join(tmp, "com.lid-awake.daemon.plist")
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		statePath := filepath.Join(tmp, ".lid-awake", "state.json")
+		_ = os.MkdirAll(filepath.Dir(statePath), 0o700)
+		_ = os.WriteFile(statePath, []byte(`{}`), 0o600)
+		_ = os.WriteFile(plistPath, []byte(`<plist/>`), 0o644)
+		_ = store.SaveBootstrap(bootPath, core.BootstrapConfig{
+			SchemaVersion: 1,
+			StatePath:     statePath,
+			OwnerUID:      501,
+			OwnerGID:      20,
+			OwnerHome:     tmp,
+			OwnerUser:     "alice",
+			OriginalDisplaySleep: &core.CapturedDisplaySleepProfile{
+				AC:      15,
+				Battery: 5,
+			},
+		})
+
+		var events []string
+		pwr := &spyPower{events: &events, disabled: true}
+		disp := &spyDisplay{events: &events, profile: core.DisplaySleepProfile{AC: 1, Battery: 1}}
+		lc := &spyLaunchctl{
+			events: &events,
+			onBootout: func() {
+				// Simulate an older daemon rewriting pmset while stopping!
+				pwr.disabled = true
+				disp.profile = core.DisplaySleepProfile{AC: 1, Battery: 1}
+			},
+		}
+		deps := Deps{
+			EUID:          func() int { return 0 },
+			Power:         pwr,
+			Display:       disp,
+			Launchctl:     lc,
+			PlistPath:     plistPath,
+			SocketPath:    filepath.Join(tmp, "missing.sock"),
+			BootstrapPath: bootPath,
+			PauseDaemon:   func(_ context.Context) error { return nil },
+		}
+
+		res, err := Uninstall(context.Background(), deps)
+		if err != nil {
+			t.Fatalf("Uninstall error: %v", err)
+		}
+		if !res.DisplaySleepRestored {
+			t.Fatalf("expected DisplaySleepRestored=true")
+		}
+		if pwr.disabled {
+			t.Fatalf("post-stop verification must ensure SleepDisabled=false")
+		}
+		if disp.profile != (core.DisplaySleepProfile{AC: 15, Battery: 5}) {
+			t.Fatalf("post-stop verification must ensure displaysleep={15,5}, got %+v", disp.profile)
+		}
+	})
+
+	t.Run("exec_launchctl_bootout_classifies_not_loaded_vs_other_errors", func(t *testing.T) {
+		notLoadedRunner := stubCmdRunner{
+			out: []byte("Boot-out failed: 3: No such process\n"),
+			err: errors.New("exit status 3"),
+		}
+		err := ExecLaunchctl{Runner: notLoadedRunner}.Bootout(context.Background(), "system/"+DaemonLabel)
+		if !IsServiceNotLoaded(err) {
+			t.Fatalf("expected IsServiceNotLoaded=true for exit 3 / No such process, got: %v", err)
+		}
+
+		permRunner := stubCmdRunner{
+			out: []byte("Boot-out failed: 1: Operation not permitted\n"),
+			err: errors.New("exit status 1"),
+		}
+		err = ExecLaunchctl{Runner: permRunner}.Bootout(context.Background(), "system/"+DaemonLabel)
+		if err == nil || IsServiceNotLoaded(err) {
+			t.Fatalf("expected non-not-loaded error for permission failure, got: %v", err)
+		}
+	})
+}
+
+type stubCmdRunner struct {
+	out []byte
+	err error
+}
+
+func (s stubCmdRunner) Run(_ context.Context, _ string, _ []string) (int, error) {
+	if s.err != nil {
+		return 1, s.err
+	}
+	return 0, nil
+}
+
+func (s stubCmdRunner) Output(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	return s.out, s.err
 }

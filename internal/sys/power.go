@@ -5,11 +5,36 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
 	"git.epurs.com/multica_agents/lid-awake/internal/core"
 )
+
+const (
+	// DefaultProbeCmdTimeout bounds individual read-only system probes so a hanging
+	// OS command (such as system_profiler or sysadminctl) never blocks indefinitely.
+	DefaultProbeCmdTimeout = 2 * time.Second
+	// DefaultPowerCmdTimeout bounds pmset read/write commands.
+	DefaultPowerCmdTimeout = 5 * time.Second
+	// DefaultExternalDisplayTTL is the recommended short cache TTL for system_profiler
+	// in daemon mode (spec section 4.5.5).
+	DefaultExternalDisplayTTL = 5 * time.Second
+	// DefaultExternalDisplayWait is the max time a cached Snapshot waits when no fresh
+	// external-display sample is available before degrading fail-safe to nil.
+	DefaultExternalDisplayWait = 500 * time.Millisecond
+)
+
+func withBoundedTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if limit <= 0 {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= limit {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, limit)
+}
 
 // CommandRunner runs OS commands and optionally captures combined output.
 type CommandRunner interface {
@@ -54,18 +79,31 @@ func (RealClock) After(d time.Duration) <-chan time.Time { return time.After(d) 
 
 // PMSetPowerController drives macOS sleep disabling via `pmset -a disablesleep 0/1`.
 type PMSetPowerController struct {
-	runner CommandRunner
+	runner  CommandRunner
+	timeout time.Duration
 }
 
 func NewPMSetPowerController(runner CommandRunner) *PMSetPowerController {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	return &PMSetPowerController{runner: runner}
+	return &PMSetPowerController{
+		runner:  runner,
+		timeout: DefaultPowerCmdTimeout,
+	}
+}
+
+func (p *PMSetPowerController) cmdTimeout() time.Duration {
+	if p.timeout > 0 {
+		return p.timeout
+	}
+	return DefaultPowerCmdTimeout
 }
 
 func (p *PMSetPowerController) GetSleepDisabled(ctx context.Context) (bool, error) {
-	out, err := p.runner.Output(ctx, "pmset", "-g")
+	cmdCtx, cancel := withBoundedTimeout(ctx, p.cmdTimeout())
+	defer cancel()
+	out, err := p.runner.Output(cmdCtx, "pmset", "-g")
 	if err != nil {
 		return false, fmt.Errorf("pmset -g failed: %w (output: %s)", err, string(out))
 	}
@@ -81,24 +119,158 @@ func (p *PMSetPowerController) SetSleepDisabled(ctx context.Context, disabled bo
 	if disabled {
 		val = "1"
 	}
-	out, err := p.runner.Output(ctx, "pmset", "-a", "disablesleep", val)
+	cmdCtx, cancel := withBoundedTimeout(ctx, p.cmdTimeout())
+	defer cancel()
+	out, err := p.runner.Output(cmdCtx, "pmset", "-a", "disablesleep", val)
 	if err != nil {
 		return fmt.Errorf("pmset -a disablesleep %s failed: %w (output: %s)", val, err, string(out))
 	}
 	return nil
 }
 
+// SystemProbeOptions configures timeouts and optional external display caching on MacSystemProbe.
+type SystemProbeOptions struct {
+	CmdTimeout        time.Duration
+	ExtDisplayTimeout time.Duration
+	ExtDisplayTTL     time.Duration
+	ExtDisplayWait    time.Duration
+	Now               func() time.Time
+}
+
 // MacSystemProbe queries `pmset -g batt`, `ioreg -r -k AppleClamshellState`,
 // and `system_profiler SPDisplaysDataType -json`.
 type MacSystemProbe struct {
-	runner CommandRunner
+	runner            CommandRunner
+	cmdTimeout        time.Duration
+	extDisplayTimeout time.Duration
+	extDisplayTTL     time.Duration
+	extDisplayWait    time.Duration
+	nowFn             func() time.Time
+
+	extMu          sync.Mutex
+	extCached      *bool
+	extCachedAt    time.Time
+	extHasEntry    bool
+	extInFlight    bool
+	extRefreshDone chan struct{}
 }
 
 func NewMacSystemProbe(runner CommandRunner) *MacSystemProbe {
+	return NewMacSystemProbeWithOptions(runner, SystemProbeOptions{})
+}
+
+func NewMacSystemProbeWithOptions(runner CommandRunner, opts SystemProbeOptions) *MacSystemProbe {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	return &MacSystemProbe{runner: runner}
+	cmdTimeout := opts.CmdTimeout
+	if cmdTimeout <= 0 {
+		cmdTimeout = DefaultProbeCmdTimeout
+	}
+	extTimeout := opts.ExtDisplayTimeout
+	if extTimeout <= 0 {
+		extTimeout = cmdTimeout
+	}
+	extWait := opts.ExtDisplayWait
+	if extWait <= 0 {
+		extWait = DefaultExternalDisplayWait
+	}
+	if extWait > extTimeout {
+		extWait = extTimeout
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &MacSystemProbe{
+		runner:            runner,
+		cmdTimeout:        cmdTimeout,
+		extDisplayTimeout: extTimeout,
+		extDisplayTTL:     opts.ExtDisplayTTL,
+		extDisplayWait:    extWait,
+		nowFn:             nowFn,
+	}
+}
+
+func (p *MacSystemProbe) probeExternalDisplaySync(ctx context.Context) *bool {
+	extCtx, cancel := withBoundedTimeout(ctx, p.extDisplayTimeout)
+	defer cancel()
+	out, err := p.runner.Output(extCtx, "system_profiler", "SPDisplaysDataType", "-json")
+	if err != nil || extCtx.Err() != nil {
+		return nil
+	}
+	hasExt, dErr := ParseSystemProfilerDisplays(string(out))
+	if dErr != nil {
+		return nil
+	}
+	v := hasExt
+	return &v
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func (p *MacSystemProbe) probeExternalDisplayCached(ctx context.Context) *bool {
+	now := p.nowFn()
+	maxAge := 2 * p.extDisplayTTL
+
+	p.extMu.Lock()
+	if p.extHasEntry && now.Sub(p.extCachedAt) < p.extDisplayTTL {
+		res := cloneBoolPtr(p.extCached)
+		p.extMu.Unlock()
+		return res
+	}
+
+	// Start a single-flight background refresh bounded by extDisplayTimeout.
+	if !p.extInFlight {
+		p.extInFlight = true
+		done := make(chan struct{})
+		p.extRefreshDone = done
+		go func() {
+			refCtx, cancel := context.WithTimeout(context.Background(), p.extDisplayTimeout)
+			defer cancel()
+			val := p.probeExternalDisplaySync(refCtx)
+			fetchedAt := p.nowFn()
+
+			p.extMu.Lock()
+			p.extCached = val
+			p.extCachedAt = fetchedAt
+			p.extHasEntry = true
+			p.extInFlight = false
+			close(done)
+			p.extMu.Unlock()
+		}()
+	}
+
+	// If we still have a recent cached value within maxAge, return it immediately
+	// without blocking on system_profiler.
+	if p.extHasEntry && now.Sub(p.extCachedAt) < maxAge {
+		res := cloneBoolPtr(p.extCached)
+		p.extMu.Unlock()
+		return res
+	}
+	done := p.extRefreshDone
+	p.extMu.Unlock()
+
+	// No fresh cache yet: wait briefly up to extDisplayWait, otherwise fail-safe to nil.
+	timer := time.NewTimer(p.extDisplayWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		p.extMu.Lock()
+		res := cloneBoolPtr(p.extCached)
+		p.extMu.Unlock()
+		return res
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func (p *MacSystemProbe) Snapshot(ctx context.Context) (core.SystemSnapshot, error) {
@@ -111,33 +283,45 @@ func (p *MacSystemProbe) Snapshot(ctx context.Context) (core.SystemSnapshot, err
 	}
 
 	var battErr, lidErr error
-	if out, err := p.runner.Output(ctx, "pmset", "-g", "batt"); err == nil {
+	battCtx, battCancel := withBoundedTimeout(ctx, p.cmdTimeout)
+	out, err := p.runner.Output(battCtx, "pmset", "-g", "batt")
+	battCtxErr := battCtx.Err()
+	battCancel()
+	if err == nil && battCtxErr == nil {
 		if src, pct, pErr := ParsePMSetBatt(string(out)); pErr == nil {
 			snap.PowerSource = src
 			snap.BatteryPercent = pct
 		} else {
 			battErr = pErr
 		}
-	} else {
+	} else if err != nil {
 		battErr = err
+	} else {
+		battErr = battCtxErr
 	}
 
-	if out, err := p.runner.Output(ctx, "ioreg", "-r", "-k", "AppleClamshellState"); err == nil {
+	lidCtx, lidCancel := withBoundedTimeout(ctx, p.cmdTimeout)
+	out, err = p.runner.Output(lidCtx, "ioreg", "-r", "-k", "AppleClamshellState")
+	lidCtxErr := lidCtx.Err()
+	lidCancel()
+	if err == nil && lidCtxErr == nil {
 		if lid, lErr := ParseIORegClamshell(string(out)); lErr == nil {
 			snap.LidState = lid
 		} else {
 			lidErr = lErr
 		}
-	} else {
+	} else if err != nil {
 		lidErr = err
+	} else {
+		lidErr = lidCtxErr
 	}
 
-	// External display probe is best-effort; on failure ExternalDisplay remains nil (fail-safe in engine).
-	if out, err := p.runner.Output(ctx, "system_profiler", "SPDisplaysDataType", "-json"); err == nil {
-		if hasExt, dErr := ParseSystemProfilerDisplays(string(out)); dErr == nil {
-			v := hasExt
-			snap.ExternalDisplay = &v
-		}
+	// External display probe is best-effort with independent short timeout (and optional TTL cache);
+	// on failure or timeout ExternalDisplay remains nil (fail-safe in engine, spec section 4.5.5).
+	if p.extDisplayTTL > 0 {
+		snap.ExternalDisplay = p.probeExternalDisplayCached(ctx)
+	} else {
+		snap.ExternalDisplay = p.probeExternalDisplaySync(ctx)
 	}
 
 	if battErr != nil && lidErr != nil {

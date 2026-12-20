@@ -15,6 +15,8 @@ var (
 	ErrInvalidArg = errors.New("invalid argument")
 	// ErrLeaseNotFound indicates a lease ID does not exist.
 	ErrLeaseNotFound = errors.New("lease not found")
+	// ErrWritesSuspended indicates daemon system writes are suspended (e.g. during uninstall/shutdown).
+	ErrWritesSuspended = errors.New("daemon system writes suspended")
 )
 
 // PowerController abstracts `pmset -g` / `pmset -a disablesleep 0/1` (spec section 9.1).

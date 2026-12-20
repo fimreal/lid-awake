@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"git.epurs.com/multica_agents/lid-awake/internal/core"
 )
@@ -192,4 +193,133 @@ func TestMacSystemProbeExternalDisplayFailSafe(t *testing.T) {
 	if snap.PowerSource != core.PowerAC || snap.LidState != core.LidOpen {
 		t.Fatalf("unexpected snap: %+v", snap)
 	}
+}
+
+type ctxMockRunner struct {
+	handler func(ctx context.Context, name string, args []string) ([]byte, error)
+}
+
+func (m *ctxMockRunner) Run(ctx context.Context, name string, args []string) (int, error) {
+	if _, err := m.Output(ctx, name, args...); err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
+func (m *ctxMockRunner) Output(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return m.handler(ctx, name, args)
+}
+
+func TestMacScreenLockPolicyProbeChecksErrorAndTimeoutFirst(t *testing.T) {
+	t.Run("nonzero_exit_with_immediate_output_returns_unknown", func(t *testing.T) {
+		r := &ctxMockRunner{
+			handler: func(_ context.Context, _ string, _ []string) ([]byte, error) {
+				// Command outputs "screenLock delay is immediate" but exits non-zero!
+				return []byte(readFixture(t, "sysadminctl_immediate.txt")), errors.New("exit status 1")
+			},
+		}
+		probe := NewMacScreenLockPolicyProbe(r)
+		policy, err := probe.GetScreenLockPolicy(context.Background(), nil)
+		if err == nil {
+			t.Fatalf("expected error on non-zero exit")
+		}
+		if policy.Mode != core.ScreenLockUnknown || policy.DelaySeconds != 0 {
+			t.Fatalf("expected ScreenLockUnknown on command error, got %+v", policy)
+		}
+	})
+
+	t.Run("hanging_command_times_out_and_returns_unknown", func(t *testing.T) {
+		r := &ctxMockRunner{
+			handler: func(ctx context.Context, _ string, _ []string) ([]byte, error) {
+				<-ctx.Done()
+				return []byte(readFixture(t, "sysadminctl_immediate.txt")), ctx.Err()
+			},
+		}
+		probe := NewMacScreenLockPolicyProbe(r)
+		probe.timeout = 40 * time.Millisecond
+		start := time.Now()
+		policy, err := probe.GetScreenLockPolicy(context.Background(), nil)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected short timeout, took %s", elapsed)
+		}
+		if err == nil || policy.Mode != core.ScreenLockUnknown {
+			t.Fatalf("expected timeout error & unknown policy, got (%+v, %v)", policy, err)
+		}
+	})
+}
+
+func TestMacSystemProbeShortTimeoutAndTTL(t *testing.T) {
+	t.Run("hanging_system_profiler_times_out_without_blocking_pmset_or_ioreg", func(t *testing.T) {
+		r := &ctxMockRunner{
+			handler: func(ctx context.Context, name string, args []string) ([]byte, error) {
+				switch name {
+				case "pmset":
+					return []byte(readFixture(t, "pmset_batt_ac_not_charging.txt")), nil
+				case "ioreg":
+					return []byte(readFixture(t, "ioreg_clamshell_closed.txt")), nil
+				case "system_profiler":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return nil, nil
+			},
+		}
+		probe := NewMacSystemProbeWithOptions(r, SystemProbeOptions{
+			CmdTimeout:        200 * time.Millisecond,
+			ExtDisplayTimeout: 50 * time.Millisecond,
+		})
+		start := time.Now()
+		snap, err := probe.Snapshot(context.Background())
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Snapshot took too long: %s", elapsed)
+		}
+		if err != nil {
+			t.Fatalf("Snapshot error: %v", err)
+		}
+		if snap.PowerSource != core.PowerAC || snap.LidState != core.LidClosed {
+			t.Fatalf("unexpected snap: %+v", snap)
+		}
+		if snap.ExternalDisplay != nil {
+			t.Fatalf("expected ExternalDisplay=nil on system_profiler timeout, got %v", *snap.ExternalDisplay)
+		}
+	})
+
+	t.Run("cached_external_display_ttl_and_nonblocking_refresh", func(t *testing.T) {
+		var spCalls int
+		r := &ctxMockRunner{
+			handler: func(ctx context.Context, name string, args []string) ([]byte, error) {
+				switch name {
+				case "pmset":
+					return []byte(readFixture(t, "pmset_batt_ac_not_charging.txt")), nil
+				case "ioreg":
+					return []byte(readFixture(t, "ioreg_clamshell_open.txt")), nil
+				case "system_profiler":
+					spCalls++
+					return []byte(readFixture(t, "system_profiler_with_external.json")), nil
+				}
+				return nil, nil
+			},
+		}
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		probe := NewMacSystemProbeWithOptions(r, SystemProbeOptions{
+			CmdTimeout:        200 * time.Millisecond,
+			ExtDisplayTimeout: 200 * time.Millisecond,
+			ExtDisplayTTL:     5 * time.Second,
+			ExtDisplayWait:    150 * time.Millisecond,
+			Now:               func() time.Time { return now },
+		})
+
+		snap1, err := probe.Snapshot(context.Background())
+		if err != nil || snap1.ExternalDisplay == nil || !*snap1.ExternalDisplay {
+			t.Fatalf("snap1 = (%+v, %v), want ExternalDisplay=true", snap1, err)
+		}
+		// Second call within TTL hits cache without calling system_profiler again.
+		snap2, err := probe.Snapshot(context.Background())
+		if err != nil || snap2.ExternalDisplay == nil || !*snap2.ExternalDisplay {
+			t.Fatalf("snap2 = (%+v, %v), want ExternalDisplay=true", snap2, err)
+		}
+		if spCalls != 1 {
+			t.Fatalf("expected 1 system_profiler call within TTL, got %d", spCalls)
+		}
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,8 @@ const (
 
 type pendingLockTask struct {
 	triggeredAt time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 type lockActionResult struct {
@@ -72,6 +75,40 @@ func WithLockCooldown(d time.Duration) EngineOption {
 	}
 }
 
+func WithProbeTimeout(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		if d > 0 {
+			e.probeTimeout = d
+		}
+	}
+}
+
+func WithPolicyProbeTimeout(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		if d > 0 {
+			e.policyProbeTimeout = d
+		}
+	}
+}
+
+func WithScreenLockPolicyTTL(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		if d >= 0 {
+			e.policyTTL = d
+		}
+	}
+}
+
+func withBoundedTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if limit <= 0 {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= limit {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
 // Engine implements the pure Go lid-awake state machine, guardrail evaluator,
 // lease manager, display sleep / screen lock controller, and reconciliation loop (spec section 4).
 type Engine struct {
@@ -87,8 +124,18 @@ type Engine struct {
 	overrideStore DisplayOverrideStore
 	logger        *log.Logger
 
-	lidCloseDebounce time.Duration
-	lockCooldown     time.Duration
+	lidCloseDebounce   time.Duration
+	lockCooldown       time.Duration
+	probeTimeout       time.Duration
+	policyProbeTimeout time.Duration
+	policyTTL          time.Duration
+
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
+	writesSuspended bool
+	inFlightLockWG  sync.WaitGroup
+	lockCancel      context.CancelFunc
+	bgProbeWG       sync.WaitGroup
 
 	state       PersistedState
 	stateLoaded bool
@@ -104,34 +151,45 @@ type Engine struct {
 	lastDriftErr       error
 	lastExpiredAt      *time.Time
 
-	lastSnapshot      SystemSnapshot
-	lastSleepDisabled bool
+	probeSeq            atomic.Uint64
+	lastAppliedProbeSeq uint64
+	lastSnapshot        SystemSnapshot
+	lastSleepDisabled   bool
 
 	// Lid / external display state machine (spec section 4.5).
-	lidPhase            lidPhase
-	debounceDeadline    *time.Time
-	lastExternalDisplay bool
+	lidPhase              lidPhase
+	lidProbeInterrupted   bool
+	debounceDeadline      *time.Time
+	debounceTimerFired    bool
+	lastExternalDisplay   bool
+	pendingExternalUnplug bool
 
 	// Display sleep override & crash-recovery tracking (spec section 4.5.3).
-	overrideLoaded          bool
-	displayOverrideActive   bool
-	displayManaged          bool
-	displayAppliedMinutes   int
-	displayDriftDetected    bool
-	displayLastErr          error
-	originalDisplaySleep    *DisplaySleepProfile
-	preOverrideDisplaySleep *DisplaySleepProfile
-	lastDisplaySleepMinutes *int
+	overrideLoaded              bool
+	overrideLoadErr             error
+	displayOverrideActive       bool
+	displayRestoredPendingClear bool
+	displayManaged              bool
+	displayAppliedMinutes       int
+	displayDriftDetected        bool
+	displayLastErr              error
+	originalDisplaySleep        *DisplaySleepProfile
+	preOverrideDisplaySleep     *DisplaySleepProfile
+	lastDisplaySleepMinutes     *int
 
 	// Screen lock tracking (spec section 4.5.4).
-	lockInFlight         bool
-	lastLockAttemptAt    *time.Time
-	lastLockTriggeredAt  *time.Time
-	lastLockMethod       *LockMethod
-	lastLockOutcome      *LockOutcome
-	lastLockError        *string
-	lastFallbackWarning  *string
-	lastScreenLockPolicy ScreenLockPolicy
+	lockInFlight          bool
+	lastLockAttemptAt     *time.Time
+	lastLockTriggeredAt   *time.Time
+	lastLockMethod        *LockMethod
+	lastLockOutcome       *LockOutcome
+	lastLockError         *string
+	lastFallbackWarning   *string
+	lastScreenLockPolicy  ScreenLockPolicy
+	screenLockPolicyAt    time.Time
+	screenLockPolicyValid bool
+	policyRefreshInFlight bool
+	policyRefreshDone     chan struct{}
 
 	onExpiresChange     func(*time.Time)
 	onLidDebounceChange func(*time.Time)
@@ -142,16 +200,22 @@ type Engine struct {
 // NewEngine creates an Engine with injected dependencies.
 func NewEngine(power PowerController, probe SystemProbe, clock Clock, store StateStore, logger *log.Logger, opts ...EngineOption) *Engine {
 	now := clock.Now().UTC()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	e := &Engine{
-		power:            power,
-		probe:            probe,
-		clock:            clock,
-		store:            store,
-		logger:           logger,
-		lidCloseDebounce: DefaultLidCloseDebounce,
-		lockCooldown:     DefaultLockCooldown,
-		state:            DefaultState(now),
-		leases:           make(map[string]*Lease),
+		power:              power,
+		probe:              probe,
+		clock:              clock,
+		store:              store,
+		logger:             logger,
+		lidCloseDebounce:   DefaultLidCloseDebounce,
+		lockCooldown:       DefaultLockCooldown,
+		probeTimeout:       DefaultProbeTimeout,
+		policyProbeTimeout: DefaultPolicyProbeTimeout,
+		policyTTL:          DefaultPolicyProbeTTL,
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+		state:              DefaultState(now),
+		leases:             make(map[string]*Lease),
 		lastSnapshot: SystemSnapshot{
 			PowerSource:     PowerUnknown,
 			LidState:        LidUnknown,
@@ -200,15 +264,51 @@ func (e *Engine) logf(format string, args ...any) {
 	}
 }
 
+// SuspendSystemWrites halts all future system writes (pmset / displaysleep / lock / persistence)
+// and waits for any in-flight reconcile or out-of-lock screen-lock operation to finish.
+// Used prior to uninstall restoration and during clean daemon shutdown.
+func (e *Engine) SuspendSystemWrites(ctx context.Context) error {
+	e.mu.Lock()
+	e.writesSuspended = true
+	lockCancel := e.lockCancel
+	e.mu.Unlock()
+
+	if lockCancel != nil {
+		lockCancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.inFlightLockWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close suspends system writes, cancels background probe goroutines, and waits for them to exit.
+func (e *Engine) Close() {
+	_ = e.SuspendSystemWrites(context.Background())
+	e.bgCancel()
+	e.bgProbeWG.Wait()
+}
+
 // Init loads persisted state and display override baseline if available
 // (handling FileVault pre-login gracefully) and runs the initial Reconcile.
 func (e *Engine) Init(ctx context.Context) (StatusReport, error) {
+	snap, seq := e.sampleSnapshot(ctx)
+
 	e.mu.Lock()
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
-	report, pendingLock, err := e.reconcileLocked(ctx)
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
 	e.mu.Unlock()
-	return e.finishPendingLock(ctx, report, pendingLock, err)
+	return e.finishPendingLock(report, pendingLock, err)
 }
 
 func (e *Engine) tryLoadOverrideLocked() {
@@ -218,9 +318,11 @@ func (e *Engine) tryLoadOverrideLocked() {
 	active, orig, pre, err := e.overrideStore.LoadDisplayOverride()
 	if err != nil {
 		e.logf("warning: failed to load display override baseline: %v", err)
-		e.overrideLoaded = true
+		e.overrideLoadErr = err
+		// Do NOT mark overrideLoaded=true on failure so subsequent reconciles retry.
 		return
 	}
+	e.overrideLoadErr = nil
 	e.displayOverrideActive = active
 	e.originalDisplaySleep = cloneDisplayProfile(orig)
 	e.preOverrideDisplaySleep = cloneDisplayProfile(pre)
@@ -290,7 +392,7 @@ func (e *Engine) notifyLidDebounceLocked() {
 		return
 	}
 	var deadline *time.Time
-	if e.lidPhase == lidPhaseClosingDebounce && e.debounceDeadline != nil {
+	if e.lidPhase == lidPhaseClosingDebounce && e.debounceDeadline != nil && !e.debounceTimerFired {
 		t := e.debounceDeadline.UTC()
 		deadline = &t
 	}
@@ -320,15 +422,54 @@ func (e *Engine) NeedsLidPoll() bool {
 	return e.needsLidPollLocked()
 }
 
-// NextLidDebounce returns the pending lid-close debounce deadline, if any.
+// NextLidDebounce returns the pending lid-close debounce deadline if it has not yet fired.
 func (e *Engine) NextLidDebounce() *time.Time {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.lidPhase == lidPhaseClosingDebounce && e.debounceDeadline != nil {
+	if e.lidPhase == lidPhaseClosingDebounce && e.debounceDeadline != nil && !e.debounceTimerFired {
 		t := e.debounceDeadline.UTC()
 		return &t
 	}
 	return nil
+}
+
+// sampleSnapshot runs SystemProbe outside e.mu with an independent short timeout
+// so a slow or hung probe never blocks mutex-guarded control requests.
+func (e *Engine) sampleSnapshot(ctx context.Context) (SystemSnapshot, uint64) {
+	seq := e.probeSeq.Add(1)
+	snap := SystemSnapshot{
+		PowerSource:     PowerUnknown,
+		BatteryPercent:  0,
+		LidState:        LidUnknown,
+		ThermalPressure: ThermalNominal,
+	}
+	if e.probe == nil {
+		return snap, seq
+	}
+
+	probeCtx, cancel := withBoundedTimeout(ctx, e.probeTimeout)
+	defer cancel()
+
+	s, err := e.probe.Snapshot(probeCtx)
+	if err != nil {
+		e.logf("warning: system probe failed: %v", err)
+		return snap, seq
+	}
+	if probeCtx.Err() != nil {
+		e.logf("warning: system probe timed out/cancelled: %v", probeCtx.Err())
+		return snap, seq
+	}
+	snap = s
+	if snap.PowerSource == "" {
+		snap.PowerSource = PowerUnknown
+	}
+	if snap.LidState == "" {
+		snap.LidState = LidUnknown
+	}
+	if snap.ThermalPressure == "" {
+		snap.ThermalPressure = ThermalNominal
+	}
+	return snap, seq
 }
 
 // Enable updates the persistent policy and reconciles immediately (spec section 3.3.1).
@@ -342,6 +483,10 @@ func (e *Engine) Enable(ctx context.Context, on OnPolicy, forDuration *time.Dura
 	}
 
 	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return StatusReport{}, ErrWritesSuspended
+	}
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
 
@@ -371,16 +516,24 @@ func (e *Engine) Enable(ctx context.Context, on OnPolicy, forDuration *time.Dura
 	e.driftDetected = false
 	e.lastDriftErr = nil
 	e.notifyExpiresLocked()
-
-	report, pendingLock, err := e.reconcileLocked(ctx)
 	e.mu.Unlock()
-	return e.finishPendingLock(ctx, report, pendingLock, err)
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+	e.mu.Unlock()
+	return e.finishPendingLock(report, pendingLock, err)
 }
 
 // Disable turns off the persistent policy, clearing expires_at while preserving
 // on, min_battery, display_sleep, and lock_on_lid_close (spec section 3.3.2).
 func (e *Engine) Disable(ctx context.Context) (StatusReport, error) {
 	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return StatusReport{}, ErrWritesSuspended
+	}
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
 
@@ -405,9 +558,21 @@ func (e *Engine) Disable(ctx context.Context) (StatusReport, error) {
 	e.lastDriftErr = nil
 	e.notifyExpiresLocked()
 
-	report, pendingLock, err := e.reconcileLocked(ctx)
+	// Fast path: when no active leases remain, demand_awake is guaranteed false, so
+	// turn off disablesleep and restore displaysleep immediately without waiting on probes.
+	if len(e.leases) == 0 {
+		report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, SystemSnapshot{}, 0, false)
+		e.mu.Unlock()
+		return e.finishPendingLock(report, pendingLock, err)
+	}
 	e.mu.Unlock()
-	return e.finishPendingLock(ctx, report, pendingLock, err)
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+	e.mu.Unlock()
+	return e.finishPendingLock(report, pendingLock, err)
 }
 
 func (e *Engine) configViewLocked() ConfigView {
@@ -444,6 +609,10 @@ func (e *Engine) ConfigSetMinBattery(ctx context.Context, pct int) (ConfigView, 
 	}
 
 	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return ConfigView{}, ErrWritesSuspended
+	}
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
 
@@ -462,10 +631,15 @@ func (e *Engine) ConfigSetMinBattery(ctx context.Context, pct int) (ConfigView, 
 	}
 
 	e.state = next
-	report, pendingLock, err := e.reconcileLocked(ctx)
+	e.mu.Unlock()
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
 	view := e.configViewLocked()
 	e.mu.Unlock()
-	_, _ = e.finishPendingLock(ctx, report, pendingLock, err)
+	_, _ = e.finishPendingLock(report, pendingLock, err)
 	return view, nil
 }
 
@@ -476,6 +650,10 @@ func (e *Engine) ConfigSetDisplaySleep(ctx context.Context, minutes int) (Config
 	}
 
 	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return ConfigView{}, ErrWritesSuspended
+	}
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
 
@@ -494,16 +672,25 @@ func (e *Engine) ConfigSetDisplaySleep(ctx context.Context, minutes int) (Config
 	}
 
 	e.state = next
-	report, pendingLock, err := e.reconcileLocked(ctx)
+	e.mu.Unlock()
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
 	view := e.configViewLocked()
 	e.mu.Unlock()
-	_, _ = e.finishPendingLock(ctx, report, pendingLock, err)
+	_, _ = e.finishPendingLock(report, pendingLock, err)
 	return view, nil
 }
 
 // ConfigSetLockOnLidClose updates only lock_on_lid_close and reconciles (spec section 3.3.3).
 func (e *Engine) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (ConfigView, error) {
 	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return ConfigView{}, ErrWritesSuspended
+	}
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
 
@@ -522,16 +709,25 @@ func (e *Engine) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (Con
 	}
 
 	e.state = next
-	report, pendingLock, err := e.reconcileLocked(ctx)
+	e.mu.Unlock()
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
 	view := e.configViewLocked()
 	e.mu.Unlock()
-	_, _ = e.finishPendingLock(ctx, report, pendingLock, err)
+	_, _ = e.finishPendingLock(report, pendingLock, err)
 	return view, nil
 }
 
 // AcquireLease registers a new in-memory lease without modifying persistent policy (spec section 3.3.4, 4.1).
 func (e *Engine) AcquireLease(ctx context.Context, pid int, command string, detached bool) (LeaseAcquireResult, error) {
 	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return LeaseAcquireResult{}, ErrWritesSuspended
+	}
 	e.tryLoadOverrideLocked()
 	e.tryLoadStateLocked()
 
@@ -545,10 +741,14 @@ func (e *Engine) AcquireLease(ctx context.Context, pid int, command string, deta
 		StartedAt: e.clock.Now().UTC(),
 	}
 	e.leases[id] = lease
-
-	report, pendingLock, err := e.reconcileLocked(ctx)
 	e.mu.Unlock()
-	report, err = e.finishPendingLock(ctx, report, pendingLock, err)
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+	e.mu.Unlock()
+	report, err = e.finishPendingLock(report, pendingLock, err)
 	return LeaseAcquireResult{
 		LeaseID: id,
 		Awake:   report.Effective.Awake,
@@ -576,29 +776,103 @@ func (e *Engine) UpdateLease(leaseID string, childPID *int, logPath *string) err
 	return nil
 }
 
+// DropLease removes a lease from memory only, without reconciling or touching system settings.
+// Used during daemon shutdown so closing active UDS connections never re-writes pmset.
+func (e *Engine) DropLease(leaseID string) {
+	e.mu.Lock()
+	delete(e.leases, leaseID)
+	e.mu.Unlock()
+}
+
 // ReleaseLease removes an in-memory lease and reconciles immediately without altering persisted policy.
 func (e *Engine) ReleaseLease(ctx context.Context, leaseID string) (StatusReport, error) {
 	e.mu.Lock()
 	delete(e.leases, leaseID)
-	report, pendingLock, err := e.reconcileLocked(ctx)
+	if e.writesSuspended {
+		report := e.buildSuspendedStatusReportLocked()
+		e.mu.Unlock()
+		return report, nil
+	}
+
+	now := e.clock.Now().UTC()
+	policyActive := e.state.Enabled && (e.state.ExpiresAt == nil || now.Before(*e.state.ExpiresAt))
+	if !policyActive && len(e.leases) == 0 {
+		// Fast path: no demand remains; immediately restore sleep & displaysleep without waiting on slow probes.
+		report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, SystemSnapshot{}, 0, false)
+		e.mu.Unlock()
+		return e.finishPendingLock(report, pendingLock, err)
+	}
 	e.mu.Unlock()
-	return e.finishPendingLock(ctx, report, pendingLock, err)
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+	e.mu.Unlock()
+	return e.finishPendingLock(report, pendingLock, err)
 }
 
 // Reconcile evaluates the state machine against live system state and heals drift (spec section 4).
 func (e *Engine) Reconcile(ctx context.Context) (StatusReport, error) {
 	e.mu.Lock()
+	if e.writesSuspended {
+		report := e.buildSuspendedStatusReportLocked()
+		e.mu.Unlock()
+		return report, nil
+	}
 	e.tryLoadOverrideLocked()
-	// If state wasn't loaded yet (FileVault pre-login), retry loading.
 	e.tryLoadStateLocked()
-	report, pendingLock, err := e.reconcileLocked(ctx)
+
+	// Fast path for expiration when no active leases remain: expire and turn off
+	// disablesleep / displaysleep immediately without blocking on a hung probe.
+	now := e.clock.Now().UTC()
+	if e.state.Enabled && e.state.ExpiresAt != nil && !now.Before(*e.state.ExpiresAt) && len(e.leases) == 0 {
+		report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, SystemSnapshot{}, 0, false)
+		e.mu.Unlock()
+		return e.finishPendingLock(report, pendingLock, err)
+	}
 	e.mu.Unlock()
-	return e.finishPendingLock(ctx, report, pendingLock, err)
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	e.tryLoadOverrideLocked()
+	e.tryLoadStateLocked()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+	e.mu.Unlock()
+	return e.finishPendingLock(report, pendingLock, err)
 }
 
 // Status reconciles and returns the current StatusReport.
 func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
-	return e.Reconcile(ctx)
+	e.mu.Lock()
+	policyDone := e.maybeStartPolicyRefreshLocked(e.clock.Now().UTC())
+	e.mu.Unlock()
+
+	report, err := e.Reconcile(ctx)
+
+	if policyDone != nil {
+		wait := DefaultStatusPolicyWait
+		if e.policyProbeTimeout > 0 && e.policyProbeTimeout < wait {
+			wait = e.policyProbeTimeout
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-policyDone:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+
+		e.mu.Lock()
+		policy := e.lastScreenLockPolicy
+		if policy.Mode == "" {
+			policy.Mode = ScreenLockUnknown
+		}
+		report.Actual.ScreenLockPolicy = policy
+		e.mu.Unlock()
+	}
+	return report, err
 }
 
 // NextExpiry returns the currently active expiration timestamp, if any.
@@ -612,7 +886,19 @@ func (e *Engine) NextExpiry() *time.Time {
 	return nil
 }
 
-func (e *Engine) reconcileLocked(ctx context.Context) (StatusReport, *pendingLockTask, error) {
+func (e *Engine) buildSuspendedStatusReportLocked() StatusReport {
+	now := e.clock.Now().UTC()
+	policyActive := e.state.Enabled && (e.state.ExpiresAt == nil || now.Before(*e.state.ExpiresAt))
+	demandAwake := policyActive || len(e.leases) > 0
+	hasExternalDisplay := e.lastSnapshot.ExternalDisplay != nil && *e.lastSnapshot.ExternalDisplay
+	return e.buildStatusReportLocked(demandAwake, false, nil, false, false, hasExternalDisplay, e.lastSleepDisabled)
+}
+
+func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap SystemSnapshot, seq uint64, useSampled bool) (StatusReport, *pendingLockTask, error) {
+	if e.writesSuspended {
+		return e.buildSuspendedStatusReportLocked(), nil, nil
+	}
+
 	now := e.clock.Now().UTC()
 
 	// 1. Expiration check (spec section 4.2.3).
@@ -635,30 +921,12 @@ func (e *Engine) reconcileLocked(ctx context.Context) (StatusReport, *pendingLoc
 	hasActiveLeases := len(e.leases) > 0
 	demandAwake := policyActive || hasActiveLeases
 
-	// 3. System probe.
-	snap := SystemSnapshot{
-		PowerSource:     PowerUnknown,
-		BatteryPercent:  0,
-		LidState:        LidUnknown,
-		ThermalPressure: ThermalNominal,
+	// 3. Apply sampled snapshot if fresh (discard out-of-order stale snapshots).
+	if useSampled && seq >= e.lastAppliedProbeSeq {
+		e.lastAppliedProbeSeq = seq
+		e.lastSnapshot = sampledSnap
 	}
-	if e.probe != nil {
-		if s, err := e.probe.Snapshot(ctx); err == nil {
-			snap = s
-			if snap.PowerSource == "" {
-				snap.PowerSource = PowerUnknown
-			}
-			if snap.LidState == "" {
-				snap.LidState = LidUnknown
-			}
-			if snap.ThermalPressure == "" {
-				snap.ThermalPressure = ThermalNominal
-			}
-		} else {
-			e.logf("warning: system probe failed: %v", err)
-		}
-	}
-	e.lastSnapshot = snap
+	snap := e.lastSnapshot
 
 	// External display fail-safe normalization (spec section 4.1 & 4.5.5).
 	hasExternalDisplay := snap.ExternalDisplay != nil && *snap.ExternalDisplay
@@ -730,7 +998,10 @@ func (e *Engine) reconcileLocked(ctx context.Context) (StatusReport, *pendingLoc
 	e.lastSleepDisabled = actualSleepDisabled
 
 	// 7. Lid-close state machine with debounce & external display unplug detection (spec section 4.5.2 & 4.5.5).
-	edgeTriggered, externalUnplugTriggered := e.advanceLidStateLocked(now, snap.LidState, hasExternalDisplay)
+	var edgeTriggered, externalUnplugTriggered bool
+	if useSampled && seq == e.lastAppliedProbeSeq {
+		edgeTriggered, externalUnplugTriggered = e.advanceLidStateLocked(now, snap.LidState, hasExternalDisplay)
+	}
 	lidCloseSettled := e.lidPhase == lidPhaseClosedSettled
 
 	// 8. Declarative display sleep override & drift healing (spec section 4.5.3 & 4.3).
@@ -758,16 +1029,23 @@ func (e *Engine) reconcileLocked(ctx context.Context) (StatusReport, *pendingLoc
 				e.lastLockOutcome = &out
 				e.lastLockError = nil
 				e.lastFallbackWarning = nil
-			} else if !e.lockInFlight {
+			} else if !e.lockInFlight && !e.writesSuspended {
 				e.lockInFlight = true
-				pendingLock = &pendingLockTask{triggeredAt: now}
+				lockCtx, lockCancel := context.WithCancel(e.bgCtx)
+				e.lockCancel = lockCancel
+				e.inFlightLockWG.Add(1)
+				pendingLock = &pendingLockTask{
+					triggeredAt: now,
+					ctx:         lockCtx,
+					cancel:      lockCancel,
+				}
 			}
 		}
 	}
 
-	// 10. Refresh system screen lock policy (if probe injected and not about to lock-fallback).
+	// 10. Trigger async screen lock policy refresh outside e.mu when cache is stale.
 	if e.policyProbe != nil && pendingLock == nil {
-		e.refreshScreenLockPolicyLocked(ctx)
+		e.maybeStartPolicyRefreshLocked(now)
 	}
 
 	// Notify daemon whether fallback 1.5s lid polling is needed.
@@ -786,10 +1064,31 @@ func (e *Engine) advanceLidStateLocked(now time.Time, observed LidState, hasExte
 
 	switch observed {
 	case LidUnknown:
-		// Probe failure: preserve previous logical lid state (spec section 4.5.2).
+		// Probe failure: preserve previous logical lid state, but record continuity loss,
+		// consume any elapsed debounce deadline once (no 1ms spin), and stash any external
+		// display unplug while stably closed so it is not lost when ioreg recovers.
+		if e.lidPhase == lidPhaseOpen {
+			e.lidProbeInterrupted = true
+		}
+		if e.lidPhase == lidPhaseClosingDebounce && e.debounceDeadline != nil && !now.Before(*e.debounceDeadline) {
+			if !e.debounceTimerFired {
+				e.debounceTimerFired = true
+				e.notifyLidDebounceLocked()
+			}
+		}
+		if e.lidPhase == lidPhaseClosedSettled {
+			if hasExternalDisplay {
+				e.pendingExternalUnplug = false
+			} else if prevExternal {
+				e.pendingExternalUnplug = true
+			}
+		}
 		return false, false
 
 	case LidOpen:
+		e.lidProbeInterrupted = false
+		e.pendingExternalUnplug = false
+		e.debounceTimerFired = false
 		if e.lidPhase == lidPhaseClosingDebounce {
 			e.debounceDeadline = nil
 			e.lidPhase = lidPhaseOpen
@@ -805,33 +1104,59 @@ func (e *Engine) advanceLidStateLocked(now time.Time, observed LidState, hasExte
 		case lidPhaseUnknown:
 			// Startup already closed (unknown -> closed): settle without locking (spec section 4.5.2).
 			e.lidPhase = lidPhaseClosedSettled
+			e.lidProbeInterrupted = false
 			e.debounceDeadline = nil
+			e.debounceTimerFired = false
+			e.pendingExternalUnplug = false
 			return false, false
 
 		case lidPhaseOpen:
+			if e.lidProbeInterrupted {
+				// Probe outage interrupted open -> unknown -> closed: settle to align display sleep
+				// without treating it as a valid lid-close lock edge (spec section 4.5.2).
+				e.lidPhase = lidPhaseClosedSettled
+				e.lidProbeInterrupted = false
+				e.debounceDeadline = nil
+				e.debounceTimerFired = false
+				e.pendingExternalUnplug = false
+				return false, false
+			}
 			if e.lidCloseDebounce <= 0 {
 				e.lidPhase = lidPhaseClosedSettled
 				e.debounceDeadline = nil
+				e.debounceTimerFired = false
+				e.pendingExternalUnplug = false
 				return true, false
 			}
 			deadline := now.Add(e.lidCloseDebounce)
 			e.lidPhase = lidPhaseClosingDebounce
 			e.debounceDeadline = &deadline
+			e.debounceTimerFired = false
+			e.pendingExternalUnplug = false
 			e.notifyLidDebounceLocked()
 			return false, false
 
 		case lidPhaseClosingDebounce:
 			if e.debounceDeadline != nil && !now.Before(*e.debounceDeadline) {
 				e.lidPhase = lidPhaseClosedSettled
+				e.lidProbeInterrupted = false
 				e.debounceDeadline = nil
+				e.debounceTimerFired = false
+				e.pendingExternalUnplug = false
 				e.notifyLidDebounceLocked()
 				return true, false
 			}
 			return false, false
 
 		case lidPhaseClosedSettled:
-			if prevExternal && !hasExternalDisplay {
+			e.lidProbeInterrupted = false
+			if hasExternalDisplay {
+				e.pendingExternalUnplug = false
+				return false, false
+			}
+			if prevExternal || e.pendingExternalUnplug {
 				// External display unplugged while lid is already closed (spec section 4.5.5).
+				e.pendingExternalUnplug = false
 				return false, true
 			}
 			return false, false
@@ -862,14 +1187,25 @@ func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride b
 	}
 
 	if wantOverride {
+		// Never apply an override if baseline load from daemon.json has not succeeded yet.
+		if e.overrideStore != nil && !e.overrideLoaded {
+			e.displayLastErr = fmt.Errorf("load display override baseline: %w", e.overrideLoadErr)
+			e.displayManaged = false
+			return
+		}
+
 		target := e.state.DisplaySleep
-		if !e.displayOverrideActive {
-			// Capture pre-override baseline BEFORE calling pmset displaysleep (spec section 4.5.3).
-			var pre *DisplaySleepProfile
+		if !e.displayOverrideActive || e.displayRestoredPendingClear {
+			// Capture a restorable pre-override baseline AND persist it BEFORE calling pmset displaysleep (spec section 4.5.3).
+			var (
+				pre     *DisplaySleepProfile
+				profErr error
+			)
 			if prof, err := e.display.GetDisplaySleepProfile(ctx); err == nil {
 				p := prof
 				pre = &p
 			} else {
+				profErr = err
 				e.logf("warning: GetDisplaySleepProfile failed before override: %v", err)
 				if e.originalDisplaySleep != nil {
 					p := *e.originalDisplaySleep
@@ -878,13 +1214,29 @@ func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride b
 					pre = &DisplaySleepProfile{AC: actualMinutes, Battery: actualMinutes}
 				}
 			}
-			e.preOverrideDisplaySleep = cloneDisplayProfile(pre)
-			e.displayOverrideActive = true
+			if pre == nil {
+				if profErr != nil {
+					e.displayLastErr = fmt.Errorf("capture restorable displaysleep snapshot failed: %w", profErr)
+				} else if getErr != nil {
+					e.displayLastErr = fmt.Errorf("capture restorable displaysleep snapshot failed: %w", getErr)
+				} else {
+					e.displayLastErr = errors.New("capture restorable displaysleep snapshot failed: no baseline available")
+				}
+				e.displayManaged = false
+				return
+			}
 			if e.overrideStore != nil {
-				if err := e.overrideStore.SaveDisplayOverride(true, e.preOverrideDisplaySleep); err != nil {
+				if err := e.overrideStore.SaveDisplayOverride(true, pre); err != nil {
 					e.logf("warning: failed to persist display_sleep_override_active=true: %v", err)
+					e.displayLastErr = fmt.Errorf("persist display override baseline: %w", err)
+					e.displayManaged = false
+					return
 				}
 			}
+			e.preOverrideDisplaySleep = cloneDisplayProfile(pre)
+			e.displayOverrideActive = true
+			e.displayRestoredPendingClear = false
+
 			if err := e.display.SetDisplaySleepAll(ctx, target); err != nil {
 				e.displayLastErr = err
 				e.displayManaged = false
@@ -901,6 +1253,11 @@ func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride b
 		}
 
 		// Already in override-active state (either from earlier reconcile or crash recovery).
+		if e.preOverrideDisplaySleep == nil && e.originalDisplaySleep == nil {
+			e.displayLastErr = errors.New("display sleep override active without restorable snapshot")
+			e.displayManaged = false
+			return
+		}
 		if !e.displayManaged || e.displayAppliedMinutes != target {
 			if getErr == nil && actualMinutes == target && !e.displayManaged {
 				// Already at target (e.g. daemon restarted while lid closed).
@@ -940,36 +1297,63 @@ func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride b
 		return
 	}
 
-	// wantOverride == false: restore if override is active.
-	if e.displayOverrideActive || e.displayManaged {
-		restoreProfile := e.preOverrideDisplaySleep
-		if restoreProfile == nil {
-			restoreProfile = e.originalDisplaySleep
-		}
-		if restoreProfile != nil {
-			if err := e.display.RestoreDisplaySleepProfile(ctx, *restoreProfile); err != nil {
-				// Keep display_sleep_override_active=true to retry on next reconcile (spec section 4.5.6).
-				e.displayLastErr = err
-				e.logf("warning: RestoreDisplaySleepProfile(%+v) failed: %v", *restoreProfile, err)
+	// wantOverride == false: retry pending flag clear or restore if override is active.
+	if e.displayRestoredPendingClear {
+		if e.overrideStore != nil {
+			if err := e.overrideStore.SaveDisplayOverride(false, nil); err != nil {
+				e.logf("warning: retry clear display_sleep_override_active failed: %v", err)
+				e.displayLastErr = fmt.Errorf("clear display override flag: %w", err)
 				return
 			}
 		}
 		e.displayOverrideActive = false
+		e.displayRestoredPendingClear = false
 		e.displayManaged = false
 		e.displayAppliedMinutes = 0
 		e.displayDriftDetected = false
 		e.displayLastErr = nil
 		e.preOverrideDisplaySleep = nil
-		if e.overrideStore != nil {
-			if err := e.overrideStore.SaveDisplayOverride(false, nil); err != nil {
-				e.logf("warning: failed to clear display_sleep_override_active: %v", err)
-			}
+		return
+	}
+
+	if e.displayOverrideActive || e.displayManaged {
+		restoreProfile := e.preOverrideDisplaySleep
+		if restoreProfile == nil {
+			restoreProfile = e.originalDisplaySleep
 		}
+		if restoreProfile == nil {
+			// Never silently drop the override flag when no restorable snapshot exists.
+			e.displayLastErr = errors.New("display sleep override active without restorable snapshot")
+			e.displayManaged = false
+			return
+		}
+		if err := e.display.RestoreDisplaySleepProfile(ctx, *restoreProfile); err != nil {
+			// Keep display_sleep_override_active=true to retry on next reconcile (spec section 4.5.6).
+			e.displayLastErr = err
+			e.logf("warning: RestoreDisplaySleepProfile(%+v) failed: %v", *restoreProfile, err)
+			return
+		}
+		e.displayManaged = false
+		e.displayAppliedMinutes = 0
+		e.displayDriftDetected = false
 		// Refresh actual displaysleep after restoration.
 		if restoredMinutes, err := e.display.GetDisplaySleep(ctx); err == nil {
 			v := restoredMinutes
 			e.lastDisplaySleepMinutes = &v
 		}
+		if e.overrideStore != nil {
+			if err := e.overrideStore.SaveDisplayOverride(false, nil); err != nil {
+				e.logf("warning: failed to clear display_sleep_override_active: %v", err)
+				// Keep displayOverrideActive=true & mark clear pending so next reconcile retries.
+				e.displayRestoredPendingClear = true
+				e.displayLastErr = fmt.Errorf("clear display override flag: %w", err)
+				return
+			}
+		}
+		e.displayOverrideActive = false
+		e.displayRestoredPendingClear = false
+		e.displayLastErr = nil
+		e.preOverrideDisplaySleep = nil
 		return
 	}
 
@@ -977,39 +1361,83 @@ func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride b
 	e.displayLastErr = nil
 }
 
-func (e *Engine) refreshScreenLockPolicyLocked(ctx context.Context) {
-	if e.policyProbe == nil {
-		return
+// maybeStartPolicyRefreshLocked schedules a single-flight background refresh of sysadminctl
+// outside e.mu when the cached policy is missing or past TTL.
+func (e *Engine) maybeStartPolicyRefreshLocked(now time.Time) <-chan struct{} {
+	if e.policyProbe == nil || e.writesSuspended {
+		return nil
 	}
-	var uidPtr *int
-	if e.consoleUser != nil {
-		if uid, loggedIn, err := e.consoleUser.ActiveConsoleUID(ctx); err == nil && loggedIn && uid > 0 {
-			u := uid
-			uidPtr = &u
+	if e.policyRefreshInFlight {
+		return e.policyRefreshDone
+	}
+	if e.screenLockPolicyValid && e.policyTTL > 0 && now.Sub(e.screenLockPolicyAt) < e.policyTTL {
+		return nil
+	}
+	if e.bgCtx.Err() != nil {
+		return nil
+	}
+
+	e.policyRefreshInFlight = true
+	done := make(chan struct{})
+	e.policyRefreshDone = done
+
+	policyProbe := e.policyProbe
+	consoleUser := e.consoleUser
+	timeout := e.policyProbeTimeout
+	if timeout <= 0 {
+		timeout = DefaultPolicyProbeTimeout
+	}
+
+	e.bgProbeWG.Add(1)
+	go func() {
+		defer e.bgProbeWG.Done()
+		defer close(done)
+
+		probeCtx, cancel := context.WithTimeout(e.bgCtx, timeout)
+		defer cancel()
+
+		var uidPtr *int
+		if consoleUser != nil {
+			if uid, loggedIn, err := consoleUser.ActiveConsoleUID(probeCtx); err == nil && loggedIn && uid > 0 {
+				u := uid
+				uidPtr = &u
+			}
 		}
-	}
-	policy, err := e.policyProbe.GetScreenLockPolicy(ctx, uidPtr)
-	if err != nil {
-		e.lastScreenLockPolicy = ScreenLockPolicy{Mode: ScreenLockUnknown, DelaySeconds: 0}
-		return
-	}
-	if policy.Mode == "" {
-		policy.Mode = ScreenLockUnknown
-	}
-	e.lastScreenLockPolicy = policy
+
+		policy := ScreenLockPolicy{Mode: ScreenLockUnknown, DelaySeconds: 0}
+		if p, err := policyProbe.GetScreenLockPolicy(probeCtx, uidPtr); err == nil && probeCtx.Err() == nil && p.Mode != "" {
+			policy = p
+		}
+
+		fetchedAt := e.clock.Now().UTC()
+		e.mu.Lock()
+		e.lastScreenLockPolicy = policy
+		e.screenLockPolicyAt = fetchedAt
+		e.screenLockPolicyValid = true
+		e.policyRefreshInFlight = false
+		e.mu.Unlock()
+	}()
+	return done
 }
 
-func (e *Engine) finishPendingLock(ctx context.Context, report StatusReport, pending *pendingLockTask, reconcileErr error) (StatusReport, error) {
+func (e *Engine) finishPendingLock(report StatusReport, pending *pendingLockTask, reconcileErr error) (StatusReport, error) {
 	if pending == nil {
 		return report, reconcileErr
 	}
+	defer e.inFlightLockWG.Done()
+	defer pending.cancel()
 
-	res := e.executeLockAction(ctx, pending.triggeredAt)
+	res := e.executeLockAction(pending.ctx, pending.triggeredAt)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	e.lockInFlight = false
+	e.lockCancel = nil
+	if pending.ctx.Err() != nil && e.writesSuspended {
+		return report, reconcileErr
+	}
+
 	t := res.triggeredAt
 	e.lastLockTriggeredAt = &t
 	if res.attempted {
@@ -1023,6 +1451,8 @@ func (e *Engine) finishPendingLock(ctx context.Context, report StatusReport, pen
 	e.lastFallbackWarning = res.fallbackWarning
 	if res.policy != nil {
 		e.lastScreenLockPolicy = *res.policy
+		e.screenLockPolicyAt = e.clock.Now().UTC()
+		e.screenLockPolicyValid = true
 	}
 
 	// Reflect updated lock state and policy in returned report.
@@ -1041,9 +1471,9 @@ func (e *Engine) executeLockAction(ctx context.Context, triggeredAt time.Time) l
 
 	// 1. Resolve active GUI console user.
 	var (
-		uid          int
-		haveUID      bool
-		consoleErr   error
+		uid        int
+		haveUID    bool
+		consoleErr error
 	)
 	if e.consoleUser != nil {
 		u, loggedIn, err := e.consoleUser.ActiveConsoleUID(lockCtx)
@@ -1059,6 +1489,16 @@ func (e *Engine) executeLockAction(ctx context.Context, triggeredAt time.Time) l
 		} else {
 			uid = u
 			haveUID = true
+		}
+	}
+
+	if lockCtx.Err() != nil {
+		msg := fmt.Sprintf("锁屏操作已取消或超时 (%v)", lockCtx.Err())
+		return lockActionResult{
+			triggeredAt: triggeredAt,
+			attempted:   false,
+			outcome:     LockOutcomeFailed,
+			lastErr:     &msg,
 		}
 	}
 
@@ -1082,6 +1522,17 @@ func (e *Engine) executeLockAction(ctx context.Context, triggeredAt time.Time) l
 				method:      &m,
 				outcome:     LockOutcomeLocked,
 			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		// Parent context cancelled (e.g. daemon shutdown/uninstall): do not run fallback pmset displaysleepnow.
+		msg := fmt.Sprintf("SACLockScreenImmediate 失败 (%v); 上下文已取消", primaryErr)
+		return lockActionResult{
+			triggeredAt: triggeredAt,
+			attempted:   true,
+			outcome:     LockOutcomeFailed,
+			lastErr:     &msg,
 		}
 	}
 
@@ -1116,6 +1567,7 @@ func (e *Engine) executeLockAction(ctx context.Context, triggeredAt time.Time) l
 	}
 
 	// Probe screen lock policy to classify fallback safety (spec section 4.5.4).
+	// Any probe error or timeout MUST degrade to ScreenLockUnknown (fallback-display-only + warning).
 	policy := ScreenLockPolicy{Mode: ScreenLockUnknown, DelaySeconds: 0}
 	if e.policyProbe != nil {
 		var uidPtr *int
@@ -1123,7 +1575,7 @@ func (e *Engine) executeLockAction(ctx context.Context, triggeredAt time.Time) l
 			u := uid
 			uidPtr = &u
 		}
-		if p, err := e.policyProbe.GetScreenLockPolicy(fbCtx, uidPtr); err == nil && p.Mode != "" {
+		if p, err := e.policyProbe.GetScreenLockPolicy(fbCtx, uidPtr); err == nil && fbCtx.Err() == nil && p.Mode != "" {
 			policy = p
 		}
 	}

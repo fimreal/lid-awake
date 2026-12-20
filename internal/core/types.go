@@ -14,11 +14,15 @@ const (
 	DisplaySleepMax       = 180
 	DefaultLockOnLidClose = true
 
-	DefaultLidCloseDebounce = 1500 * time.Millisecond
-	DefaultLockCooldown     = 5 * time.Second
-	DefaultLockTotalTimeout = 5 * time.Second
-	DefaultLockSACTimeout   = 3 * time.Second
-	DefaultLockFBTimeout    = 2 * time.Second
+	DefaultLidCloseDebounce   = 1500 * time.Millisecond
+	DefaultLockCooldown       = 5 * time.Second
+	DefaultLockTotalTimeout   = 5 * time.Second
+	DefaultLockSACTimeout     = 3 * time.Second
+	DefaultLockFBTimeout      = 2 * time.Second
+	DefaultProbeTimeout       = 2 * time.Second
+	DefaultPolicyProbeTimeout = 2 * time.Second
+	DefaultPolicyProbeTTL     = 30 * time.Second
+	DefaultStatusPolicyWait   = 50 * time.Millisecond
 
 	ThermalNotSupportedNote = "MVP 不含温度保护（预留 v1.1）"
 )

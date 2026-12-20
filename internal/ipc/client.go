@@ -146,6 +146,12 @@ func (c *Client) Ping(ctx context.Context) (PingResponse, error) {
 	return out, err
 }
 
+// PrepareUninstall asks the running daemon to suspend all system writes and wait for
+// any in-flight operations to finish before uninstall restores pmset settings.
+func (c *Client) PrepareUninstall(ctx context.Context) error {
+	return c.call(ctx, OpPrepareUninstall, nil, nil)
+}
+
 func (c *Client) Enable(ctx context.Context, on core.OnPolicy, forStr string) (core.StatusReport, error) {
 	var out core.StatusReport
 	err := c.call(ctx, OpEnable, EnableRequest{On: on, For: forStr}, &out)

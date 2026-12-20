@@ -257,6 +257,42 @@ func TestIPCUpdateLeaseOwnershipIsolation(t *testing.T) {
 	}
 }
 
+func TestIPCServerCloseDropsLeasesInMemoryWithoutReconciling(t *testing.T) {
+	srv, _, pwr, sock := startTestServer(t)
+	client := NewClient(sock)
+	ctx := context.Background()
+
+	// Enable persistent policy on AC AND hold an open run lease.
+	if _, err := client.Enable(ctx, core.OnAC, ""); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	lease, err := client.OpenLease(ctx, AcquireLeaseRequest{Command: "sleep 60"})
+	if err != nil {
+		t.Fatalf("OpenLease: %v", err)
+	}
+	defer lease.Close()
+
+	// Simulate uninstall suspending writes and setting disablesleep=0 BEFORE server Close (bootout).
+	if err := client.PrepareUninstall(ctx); err != nil {
+		t.Fatalf("PrepareUninstall: %v", err)
+	}
+	pwr.mu.Lock()
+	pwr.disabled = false
+	pwr.mu.Unlock()
+
+	// Closing server disconnects the active lease connection; shutdown must ONLY drop
+	// the lease in memory and NEVER re-enable SleepDisabled!
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	pwr.mu.Lock()
+	disabledAfter := pwr.disabled
+	pwr.mu.Unlock()
+	if disabledAfter {
+		t.Fatalf("server shutdown must not re-enable SleepDisabled when dropping active leases")
+	}
+}
+
 func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

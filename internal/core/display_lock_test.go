@@ -119,21 +119,31 @@ type fakeOverrideStore struct {
 	active      bool
 	original    *DisplaySleepProfile
 	preOverride *DisplaySleepProfile
+	loadErr     error
+	saveErr     error
+	loadCalls   int
 	saveCalls   int
 }
 
 func (f *fakeOverrideStore) LoadDisplayOverride() (bool, *DisplaySleepProfile, *DisplaySleepProfile, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.loadCalls++
+	if f.loadErr != nil {
+		return false, nil, nil, f.loadErr
+	}
 	return f.active, cloneDisplayProfile(f.original), cloneDisplayProfile(f.preOverride), nil
 }
 
 func (f *fakeOverrideStore) SaveDisplayOverride(active bool, preOverride *DisplaySleepProfile) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.saveCalls++
+	if f.saveErr != nil {
+		return f.saveErr
+	}
 	f.active = active
 	f.preOverride = cloneDisplayProfile(preOverride)
-	f.saveCalls++
 	return nil
 }
 
@@ -759,4 +769,459 @@ func TestCrashRecoveryAntiPollutionAndDisplayDriftHealing(t *testing.T) {
 			t.Fatalf("expected retry restore to succeed: active=%v disp=%+v", h.ovStore.active, rep.Effective.DisplaySleep)
 		}
 	})
+}
+
+func TestExternalDisplayUnplugDuringUnknownLidProbe(t *testing.T) {
+	t.Run("closed_ext_true_to_unknown_ext_false_to_closed_ext_false_locks_once", func(t *testing.T) {
+		h := newDisplayLockHarness(LidClosed, ptrBool(true))
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+		if len(h.locker.calls) != 0 || len(h.disp.setCalls) != 0 {
+			t.Fatalf("setup should not lock or override while external display attached")
+		}
+
+		// External display unplugged at the exact moment ioreg fails (LidUnknown).
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 95, LidState: LidUnknown, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		if len(h.locker.calls) != 0 {
+			t.Fatalf("must not lock while lid state is still unknown")
+		}
+
+		// Another unknown tick keeps the stashed unplug pending.
+		h.clk.Advance(1 * time.Second)
+		_, _ = h.eng.Reconcile(h.ctx)
+		if len(h.locker.calls) != 0 {
+			t.Fatalf("still unknown, must not lock yet")
+		}
+
+		// Lid confirmed closed with no external display -> consumes stashed unplug ONCE.
+		h.clk.Advance(1 * time.Second)
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 95, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+		rep, _ := h.eng.Reconcile(h.ctx)
+		if len(h.locker.calls) != 1 {
+			t.Fatalf("expected 1 lock after confirming closed following unplug during unknown, got %v", h.locker.calls)
+		}
+		if len(h.disp.setCalls) != 1 || rep.Effective.DisplaySleep.State != DisplaySleepActive {
+			t.Fatalf("expected displaysleep active, setCalls=%v disp=%+v", h.disp.setCalls, rep.Effective.DisplaySleep)
+		}
+
+		// Subsequent closed tick does NOT re-lock.
+		h.clk.Advance(10 * time.Second)
+		_, _ = h.eng.Reconcile(h.ctx)
+		if len(h.locker.calls) != 1 {
+			t.Fatalf("must not re-lock on subsequent closed reconcile, calls=%v", h.locker.calls)
+		}
+	})
+
+	t.Run("cancelled_when_lid_opens", func(t *testing.T) {
+		h := newDisplayLockHarness(LidClosed, ptrBool(true))
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 95, LidState: LidUnknown, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+
+		// Lid opens -> cancels pending unplug.
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 95, LidState: LidOpen, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		if len(h.locker.calls) != 0 {
+			t.Fatalf("lid open must cancel pending unplug, calls=%v", h.locker.calls)
+		}
+	})
+
+	t.Run("cancelled_when_external_display_replugged", func(t *testing.T) {
+		h := newDisplayLockHarness(LidClosed, ptrBool(true))
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 95, LidState: LidUnknown, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+
+		// Re-plugged before lid confirmed closed -> cancels pending unplug.
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 95, LidState: LidClosed, ExternalDisplay: ptrBool(true)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		if len(h.locker.calls) != 0 {
+			t.Fatalf("re-plugging external display must cancel pending unplug, calls=%v", h.locker.calls)
+		}
+	})
+}
+
+func TestProbeInterruptionDoesNotFabricateLidCloseEdge(t *testing.T) {
+	h := newDisplayLockHarness(LidOpen, ptrBool(false))
+	_, _ = h.eng.Init(h.ctx)
+	_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+	// open -> unknown -> closed held for 2s: MUST NOT lock, MUST align displaysleep (spec §4.5.2).
+	h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidUnknown, ExternalDisplay: ptrBool(false)})
+	_, _ = h.eng.Reconcile(h.ctx)
+
+	h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+	rep, _ := h.eng.Reconcile(h.ctx)
+	h.clk.Advance(2 * time.Second)
+	rep, _ = h.eng.Reconcile(h.ctx)
+
+	if len(h.locker.calls) != 0 {
+		t.Fatalf("open -> unknown -> closed must NOT trigger screen lock, calls=%v", h.locker.calls)
+	}
+	if len(h.disp.setCalls) != 1 || rep.Effective.DisplaySleep.State != DisplaySleepActive {
+		t.Fatalf("open -> unknown -> closed must still align displaysleep, setCalls=%v disp=%+v", h.disp.setCalls, rep.Effective.DisplaySleep)
+	}
+
+	// Once continuous sampling resumes with LidOpen, a fresh open -> closed DOES lock after debounce.
+	h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidOpen, ExternalDisplay: ptrBool(false)})
+	_, _ = h.eng.Reconcile(h.ctx)
+	h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+	_, _ = h.eng.Reconcile(h.ctx)
+	h.clk.Advance(1500 * time.Millisecond)
+	_, _ = h.eng.Reconcile(h.ctx)
+	if len(h.locker.calls) != 1 {
+		t.Fatalf("continuous open -> closed after recovery must lock once, calls=%v", h.locker.calls)
+	}
+}
+
+func TestDisplayOverridePersistenceFailuresAndRetries(t *testing.T) {
+	t.Run("save_override_failure_blocks_pmset_write_without_affecting_sleep_or_lock", func(t *testing.T) {
+		h := newDisplayLockHarness(LidOpen, ptrBool(false))
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+		h.ovStore.saveErr = errors.New("disk full")
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		h.clk.Advance(1500 * time.Millisecond)
+		rep, err := h.eng.Reconcile(h.ctx)
+		if err != nil {
+			t.Fatalf("override persistence error must not fail Reconcile: %v", err)
+		}
+		if len(h.disp.setCalls) != 0 {
+			t.Fatalf("must NOT call SetDisplaySleepAll when SaveDisplayOverride(true) fails, got %v", h.disp.setCalls)
+		}
+		if rep.Effective.DisplaySleep.State != DisplaySleepError || rep.Effective.DisplaySleep.Managed || rep.Effective.DisplaySleep.LastError == nil {
+			t.Fatalf("expected display_sleep state=error & managed=false, got %+v", rep.Effective.DisplaySleep)
+		}
+		if !rep.Actual.SleepDisabled || !rep.Effective.Awake {
+			t.Fatalf("override save failure must NOT affect disablesleep=1")
+		}
+		if len(h.locker.calls) != 1 {
+			t.Fatalf("override save failure must NOT block screen lock, calls=%v", h.locker.calls)
+		}
+
+		// Disk recovers -> next reconcile succeeds in persisting & applying displaysleep.
+		h.ovStore.saveErr = nil
+		rep, _ = h.eng.Reconcile(h.ctx)
+		if len(h.disp.setCalls) != 1 || rep.Effective.DisplaySleep.State != DisplaySleepActive || !rep.Effective.DisplaySleep.Managed {
+			t.Fatalf("expected override to succeed after store recovers: setCalls=%v disp=%+v", h.disp.setCalls, rep.Effective.DisplaySleep)
+		}
+	})
+
+	t.Run("load_override_failure_retries_and_blocks_override_until_loaded", func(t *testing.T) {
+		h := newDisplayLockHarness(LidOpen, ptrBool(false))
+		h.ovStore.loadErr = errors.New("temporary read error")
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		h.clk.Advance(1500 * time.Millisecond)
+		rep, _ := h.eng.Reconcile(h.ctx)
+
+		if len(h.disp.setCalls) != 0 {
+			t.Fatalf("must NOT override while baseline load failed, got %v", h.disp.setCalls)
+		}
+		if rep.Effective.DisplaySleep.State != DisplaySleepError || rep.Effective.DisplaySleep.Managed {
+			t.Fatalf("expected error state while baseline unloaded, got %+v", rep.Effective.DisplaySleep)
+		}
+		if h.ovStore.loadCalls < 2 {
+			t.Fatalf("expected load retries on subsequent reconciles, loadCalls=%d", h.ovStore.loadCalls)
+		}
+
+		// Store read recovers -> loads baseline and applies override.
+		h.ovStore.loadErr = nil
+		rep, _ = h.eng.Reconcile(h.ctx)
+		if len(h.disp.setCalls) != 1 || rep.Effective.DisplaySleep.State != DisplaySleepActive {
+			t.Fatalf("expected override after baseline load recovers: setCalls=%v disp=%+v", h.disp.setCalls, rep.Effective.DisplaySleep)
+		}
+	})
+
+	t.Run("no_restorable_snapshot_blocks_enter_and_blocks_clearing_active_flag", func(t *testing.T) {
+		h := newDisplayLockHarness(LidOpen, ptrBool(false))
+		h.ovStore.original = nil
+		h.disp.profileErr = errors.New("pmset custom failed")
+		h.disp.getErr = errors.New("pmset -g failed")
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		h.clk.Advance(1500 * time.Millisecond)
+		rep, _ := h.eng.Reconcile(h.ctx)
+		if len(h.disp.setCalls) != 0 || h.ovStore.active || rep.Effective.DisplaySleep.State != DisplaySleepError {
+			t.Fatalf("must not override without restorable snapshot: setCalls=%v active=%v disp=%+v", h.disp.setCalls, h.ovStore.active, rep.Effective.DisplaySleep)
+		}
+
+		// Now simulate active=true on disk with both preOverride and original == nil:
+		// exiting override must NOT silently clear the active flag.
+		h2 := newDisplayLockHarness(LidOpen, ptrBool(false))
+		h2.ovStore.active = true
+		h2.ovStore.original = nil
+		h2.ovStore.preOverride = nil
+		rep2, _ := h2.eng.Init(h2.ctx)
+		if !h2.ovStore.active || h2.ovStore.saveCalls != 0 {
+			t.Fatalf("exiting override without snapshot must NOT clear active flag: active=%v saveCalls=%d", h2.ovStore.active, h2.ovStore.saveCalls)
+		}
+		if rep2.Effective.DisplaySleep.State != DisplaySleepError {
+			t.Fatalf("expected error state when exiting without snapshot, got %+v", rep2.Effective.DisplaySleep)
+		}
+	})
+
+	t.Run("clear_flag_failure_retries_on_next_reconcile", func(t *testing.T) {
+		h := newDisplayLockHarness(LidOpen, ptrBool(false))
+		_, _ = h.eng.Init(h.ctx)
+		_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+		// Enter override cleanly.
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+		_, _ = h.eng.Reconcile(h.ctx)
+		h.clk.Advance(1500 * time.Millisecond)
+		_, _ = h.eng.Reconcile(h.ctx)
+		if !h.ovStore.active || len(h.disp.setCalls) != 1 {
+			t.Fatalf("setup failed")
+		}
+
+		// Open lid while SaveDisplayOverride(false, nil) fails.
+		h.ovStore.saveErr = errors.New("read-only fs")
+		h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidOpen, ExternalDisplay: ptrBool(false)})
+		rep, _ := h.eng.Reconcile(h.ctx)
+		if len(h.disp.restoreCalls) != 1 {
+			t.Fatalf("expected RestoreDisplaySleepProfile called once")
+		}
+		if !h.ovStore.active || rep.Effective.DisplaySleep.State != DisplaySleepError {
+			t.Fatalf("expected active flag retained & error state when clear fails: active=%v disp=%+v", h.ovStore.active, rep.Effective.DisplaySleep)
+		}
+
+		// Disk recovers -> next reconcile retries SaveDisplayOverride(false, nil) and clears error without re-restoring.
+		h.ovStore.saveErr = nil
+		rep, _ = h.eng.Reconcile(h.ctx)
+		if h.ovStore.active || rep.Effective.DisplaySleep.State != DisplaySleepArmed {
+			t.Fatalf("expected clear retry to succeed: active=%v disp=%+v", h.ovStore.active, rep.Effective.DisplaySleep)
+		}
+		if len(h.disp.restoreCalls) != 1 {
+			t.Fatalf("clear retry should not redundantly re-call RestoreDisplaySleepProfile, got %d calls", len(h.disp.restoreCalls))
+		}
+	})
+}
+
+type blockingProbe struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingProbe) Snapshot(ctx context.Context) (SystemSnapshot, error) {
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+	return SystemSnapshot{}, ctx.Err()
+}
+
+type blockingPolicyProbe struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingPolicyProbe) GetScreenLockPolicy(ctx context.Context, _ *int) (ScreenLockPolicy, error) {
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+	return ScreenLockPolicy{Mode: ScreenLockUnknown}, ctx.Err()
+}
+
+func TestSlowProbesDoNotBlockControlRequests(t *testing.T) {
+	t.Run("slow_system_probe_does_not_block_disable_config_or_lease_release", func(t *testing.T) {
+		base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		clk := &fakeClock{now: base}
+		pwr := &fakePower{sleepDisabled: true}
+		disp := newFakeDisplay(10, 5)
+		blk := &blockingProbe{started: make(chan struct{})}
+
+		eng := NewEngine(
+			pwr,
+			blk,
+			clk,
+			&fakeStore{},
+			nil,
+			WithDisplayController(disp),
+			WithProbeTimeout(400*time.Millisecond),
+		)
+		defer eng.Close()
+
+		// Start a Reconcile that blocks in Snapshot outside e.mu.
+		recDone := make(chan struct{})
+		go func() {
+			_, _ = eng.Reconcile(context.Background())
+			close(recDone)
+		}()
+		<-blk.started
+
+		// Disable and ConfigGet must complete immediately without waiting for the 400ms probe!
+		start := time.Now()
+		_ = eng.ConfigGet()
+		rep, err := eng.Disable(context.Background())
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Disable failed: %v", err)
+		}
+		if elapsed > 150*time.Millisecond {
+			t.Fatalf("Disable was blocked by slow probe (took %s)", elapsed)
+		}
+		if rep.Actual.SleepDisabled {
+			t.Fatalf("Disable must turn off SleepDisabled immediately")
+		}
+
+		// Reconcile itself must finish cleanly via probeTimeout (not hang forever).
+		select {
+		case <-recDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Reconcile hung past ProbeTimeout")
+		}
+	})
+
+	t.Run("slow_system_probe_does_not_block_expiry_or_lease_release", func(t *testing.T) {
+		base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		clk := &fakeClock{now: base}
+		pwr := &fakePower{sleepDisabled: true}
+		disp := newFakeDisplay(10, 5)
+		blk := &blockingProbe{started: make(chan struct{})}
+		exp := base.Add(time.Minute)
+		st := &fakeStore{
+			hasState: true,
+			state: PersistedState{
+				SchemaVersion:  SchemaVersion,
+				Enabled:        true,
+				On:             OnAC,
+				MinBattery:     20,
+				DisplaySleep:   1,
+				LockOnLidClose: true,
+				ExpiresAt:      &exp,
+				UpdatedAt:      base,
+			},
+		}
+
+		eng := NewEngine(
+			pwr,
+			blk,
+			clk,
+			st,
+			nil,
+			WithDisplayController(disp),
+			WithProbeTimeout(400*time.Millisecond),
+		)
+		defer eng.Close()
+
+		// Load persisted state via ConfigGet (fast, no probe), then start a hanging Reconcile.
+		_ = eng.ConfigGet()
+		recDone := make(chan struct{})
+		go func() {
+			_, _ = eng.Reconcile(context.Background())
+			close(recDone)
+		}()
+		<-blk.started
+
+		// Advance past expiry -> expiry Reconcile must turn off SleepDisabled immediately!
+		clk.Advance(2 * time.Minute)
+		start := time.Now()
+		rep, err := eng.Reconcile(context.Background())
+		if err != nil {
+			t.Fatalf("expiry Reconcile error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+			t.Fatalf("expiry Reconcile blocked by slow probe (took %s)", elapsed)
+		}
+		if rep.Actual.SleepDisabled || rep.Desired.Enabled {
+			t.Fatalf("expected expired state & SleepDisabled=false, got %+v", rep)
+		}
+
+		// Also verify ReleaseLease fast-path when no demand remains.
+		eng.mu.Lock()
+		eng.leases["lease-1"] = &Lease{ID: "lease-1", PID: 123, Command: "test", StartedAt: base}
+		eng.mu.Unlock()
+		pwr.setExternal(true)
+
+		start = time.Now()
+		rep, err = eng.ReleaseLease(context.Background(), "lease-1")
+		if err != nil {
+			t.Fatalf("ReleaseLease error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+			t.Fatalf("ReleaseLease blocked by slow probe (took %s)", elapsed)
+		}
+		if rep.Actual.SleepDisabled {
+			t.Fatalf("expected SleepDisabled=false after ReleaseLease")
+		}
+
+		select {
+		case <-recDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("initial Reconcile hung past ProbeTimeout")
+		}
+	})
+
+	t.Run("slow_policy_probe_does_not_block_disable_or_status_and_degrades_unknown", func(t *testing.T) {
+		h := newDisplayLockHarness(LidOpen, ptrBool(false))
+		blkPol := &blockingPolicyProbe{started: make(chan struct{})}
+		h.eng = NewEngine(
+			h.pwr,
+			h.prb,
+			h.clk,
+			h.st,
+			nil,
+			WithDisplayController(h.disp),
+			WithScreenLockPolicyProbe(blkPol),
+			WithConsoleUserResolver(h.console),
+			WithPolicyProbeTimeout(150*time.Millisecond),
+		)
+		defer h.eng.Close()
+
+		_, _ = h.eng.Init(h.ctx)
+		<-blkPol.started
+
+		start := time.Now()
+		rep, err := h.eng.Status(context.Background())
+		if err != nil {
+			t.Fatalf("Status error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 120*time.Millisecond {
+			t.Fatalf("Status blocked too long on hanging policy probe: %s", elapsed)
+		}
+		if rep.Actual.ScreenLockPolicy.Mode != ScreenLockUnknown {
+			t.Fatalf("expected unknown policy while hanging, got %+v", rep.Actual.ScreenLockPolicy)
+		}
+
+		start = time.Now()
+		if _, err := h.eng.Disable(context.Background()); err != nil {
+			t.Fatalf("Disable error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+			t.Fatalf("Disable blocked on hanging policy probe: %s", elapsed)
+		}
+	})
+}
+
+func TestScreenLockFallbackPolicyProbeErrorDegradesToDisplayOnly(t *testing.T) {
+	h := newDisplayLockHarness(LidOpen, ptrBool(false))
+	h.locker.err = errors.New("sac failed")
+	h.polProbe.policy = ScreenLockPolicy{Mode: ScreenLockImmediate}
+	h.polProbe.err = errors.New("sysadminctl exit status 1")
+	_, _ = h.eng.Init(h.ctx)
+	_, _ = h.eng.Enable(h.ctx, OnAC, nil)
+
+	h.prb.set(SystemSnapshot{PowerSource: PowerAC, BatteryPercent: 90, LidState: LidClosed, ExternalDisplay: ptrBool(false)})
+	_, _ = h.eng.Reconcile(h.ctx)
+	h.clk.Advance(1500 * time.Millisecond)
+	rep, _ := h.eng.Reconcile(h.ctx)
+
+	lk := rep.Effective.LockOnLidClose
+	if lk.LastOutcome == nil || *lk.LastOutcome != LockOutcomeFallbackDisplayOnly {
+		t.Fatalf("expected fallback-display-only when policy probe fails, got %+v", lk)
+	}
+	if lk.FallbackWarning == nil || !strings.Contains(*lk.FallbackWarning, "无法读取系统锁屏策略") {
+		t.Fatalf("expected password policy warning, got %v", lk.FallbackWarning)
+	}
 }
