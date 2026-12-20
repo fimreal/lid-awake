@@ -23,7 +23,33 @@ type PowerController interface {
 	SetSleepDisabled(ctx context.Context, disabled bool) error
 }
 
-// SystemProbe abstracts power source, battery, lid state, and thermal pressure probes (spec section 9.1).
+// DisplayController abstracts `pmset -g` / `pmset -g custom` / `pmset -a/-c/-b displaysleep`
+// and `pmset displaysleepnow` (spec section 9.1).
+type DisplayController interface {
+	GetDisplaySleep(ctx context.Context) (int, error)
+	GetDisplaySleepProfile(ctx context.Context) (DisplaySleepProfile, error)
+	SetDisplaySleepAll(ctx context.Context, minutes int) error
+	RestoreDisplaySleepProfile(ctx context.Context, profile DisplaySleepProfile) error
+	DisplaySleepNow(ctx context.Context) error
+}
+
+// ConsoleUserResolver resolves the currently active macOS GUI console login user UID (spec section 9.1).
+type ConsoleUserResolver interface {
+	ActiveConsoleUID(ctx context.Context) (uid int, loggedIn bool, err error)
+}
+
+// ScreenLocker abstracts locking the active user's GUI session via SACLockScreenImmediate
+// (`launchctl asuser <uid> <bin> __lock-screen`) (spec section 9.1).
+type ScreenLocker interface {
+	LockImmediate(ctx context.Context, uid int) error
+}
+
+// ScreenLockPolicyProbe abstracts `sysadminctl -screenLock status` (spec section 9.1).
+type ScreenLockPolicyProbe interface {
+	GetScreenLockPolicy(ctx context.Context, uid *int) (ScreenLockPolicy, error)
+}
+
+// SystemProbe abstracts power source, battery, lid state, external display, and thermal pressure probes (spec section 9.1).
 type SystemProbe interface {
 	Snapshot(ctx context.Context) (SystemSnapshot, error)
 }
@@ -40,6 +66,13 @@ type StateStore interface {
 	Save(state PersistedState) error
 }
 
+// DisplayOverrideStore persists display_sleep_override_active and pre_override_display_sleep
+// (backed by /var/db/lid-awake/daemon.json) to prevent baseline corruption across daemon crashes (spec section 9.1).
+type DisplayOverrideStore interface {
+	LoadDisplayOverride() (active bool, original *DisplaySleepProfile, preOverride *DisplaySleepProfile, err error)
+	SaveDisplayOverride(active bool, preOverride *DisplaySleepProfile) error
+}
+
 // ProcessRunner abstracts running external OS commands (spec section 9.1).
 type ProcessRunner interface {
 	Run(ctx context.Context, name string, args []string) (exitCode int, err error)
@@ -47,5 +80,10 @@ type ProcessRunner interface {
 
 // PowerEventWatcher emits notifications when OS power/battery state changes.
 type PowerEventWatcher interface {
+	Watch(ctx context.Context) <-chan struct{}
+}
+
+// LidEventWatcher emits notifications when AppleClamshellState changes (spec section 9.1).
+type LidEventWatcher interface {
 	Watch(ctx context.Context) <-chan struct{}
 }

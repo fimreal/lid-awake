@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -83,6 +84,7 @@ type Deps struct {
 	GOARCH        string
 	EUID          func() int
 	Power         core.PowerController
+	Display       core.DisplayController
 	Launchctl     Launchctl
 	PlistPath     string
 	SocketPath    string
@@ -94,6 +96,8 @@ type Deps struct {
 	Chown         func(path string, uid, gid int) error
 	Remove        func(path string) error
 	WriteFile     func(path string, data []byte, perm os.FileMode) error
+	Now           func() time.Time
+	Stderr        io.Writer
 	ReadyTimeout  time.Duration
 	PollInterval  time.Duration
 }
@@ -110,6 +114,9 @@ func (d *Deps) fillDefaults() {
 	}
 	if d.Power == nil {
 		d.Power = sys.NewPMSetPowerController(nil)
+	}
+	if d.Display == nil {
+		d.Display = sys.NewPMSetDisplayController(nil)
 	}
 	if d.Launchctl == nil {
 		d.Launchctl = ExecLaunchctl{}
@@ -147,6 +154,12 @@ func (d *Deps) fillDefaults() {
 	}
 	if d.WriteFile == nil {
 		d.WriteFile = os.WriteFile
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Stderr == nil {
+		d.Stderr = os.Stderr
 	}
 	if d.ReadyTimeout <= 0 {
 		d.ReadyTimeout = DefaultReadyWait
@@ -280,7 +293,35 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	stateDir := filepath.Join(admin.HomeDir, store.StateDirName)
 	statePath := filepath.Join(stateDir, store.StateFileName)
 
-	// 4. Ensure ~/.lid-awake exists with 0700 owned by admin uid:gid.
+	// 4. Capture pre-install displaysleep snapshot with reinstall protection (spec section 3.3.6).
+	var (
+		origDisplaySleep  *core.CapturedDisplaySleepProfile
+		overrideActive    bool
+		preOverrideBackup *core.DisplaySleepProfile
+	)
+	if existing, loadErr := store.LoadBootstrap(deps.BootstrapPath); loadErr == nil && existing.OriginalDisplaySleep != nil {
+		// Reinstall protection: preserve original_display_sleep and any in-progress override state.
+		origCopy := *existing.OriginalDisplaySleep
+		origDisplaySleep = &origCopy
+		overrideActive = existing.DisplaySleepOverrideActive
+		if existing.PreOverrideDisplaySleep != nil {
+			p := *existing.PreOverrideDisplaySleep
+			preOverrideBackup = &p
+		}
+	} else if deps.Display != nil {
+		if prof, pErr := deps.Display.GetDisplaySleepProfile(ctx); pErr == nil {
+			now := deps.Now().UTC()
+			origDisplaySleep = &core.CapturedDisplaySleepProfile{
+				AC:         prof.AC,
+				Battery:    prof.Battery,
+				CapturedAt: &now,
+			}
+		} else {
+			_, _ = fmt.Fprintf(deps.Stderr, "警告：读取安装前 displaysleep 失败（%v），将继续安装；卸载时请按需手动调整 displaysleep。\n", pErr)
+		}
+	}
+
+	// 5. Ensure ~/.lid-awake exists with 0700 owned by admin uid:gid.
 	if err := os.MkdirAll(stateDir, store.StateDirPerm); err != nil {
 		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("创建目录 %s 失败: %w", stateDir, err)}
 	}
@@ -291,21 +332,24 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("设置目录属主 %s 失败: %w", stateDir, err)}
 	}
 
-	// 5. Write root-private bootstrap config so daemon knows statePath on boot.
+	// 6. Write root-private bootstrap config so daemon knows statePath and display baseline on boot.
 	bootCfg := core.BootstrapConfig{
-		SchemaVersion: core.SchemaVersion,
-		StatePath:     statePath,
-		OwnerUID:      admin.UID,
-		OwnerGID:      admin.GID,
-		OwnerHome:     admin.HomeDir,
-		OwnerUser:     admin.Username,
+		SchemaVersion:              core.SchemaVersion,
+		StatePath:                  statePath,
+		OwnerUID:                   admin.UID,
+		OwnerGID:                   admin.GID,
+		OwnerHome:                  admin.HomeDir,
+		OwnerUser:                  admin.Username,
+		OriginalDisplaySleep:       origDisplaySleep,
+		DisplaySleepOverrideActive: overrideActive,
+		PreOverrideDisplaySleep:    preOverrideBackup,
 	}
 	if err := store.SaveBootstrap(deps.BootstrapPath, bootCfg); err != nil {
 		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("写入引导配置 %s 失败: %w", deps.BootstrapPath, err)}
 	}
 	_ = deps.Chown(deps.BootstrapPath, 0, 0)
 
-	// 6. Write LaunchDaemon plist (0644, root:wheel).
+	// 7. Write LaunchDaemon plist (0644, root:wheel).
 	binPath, err := deps.BinaryPath()
 	if err != nil {
 		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("解析可执行文件路径失败: %w", err)}
@@ -320,7 +364,7 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	_ = os.Chmod(deps.PlistPath, PlistPerm)
 	_ = deps.Chown(deps.PlistPath, 0, 0)
 
-	// 7. Bootout existing service (ignore not-loaded error) and bootstrap fresh.
+	// 8. Bootout existing service (ignore not-loaded error) and bootstrap fresh.
 	_ = deps.Launchctl.Bootout(ctx, "system/"+DaemonLabel)
 	if err := deps.Launchctl.Bootstrap(ctx, "system", deps.PlistPath); err != nil {
 		return AdminUser{}, &ExitError{
@@ -329,7 +373,7 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 		}
 	}
 
-	// 8. Poll daemon ping until ready (up to 5s).
+	// 9. Poll daemon ping until ready (up to 5s).
 	deadline := time.Now().Add(deps.ReadyTimeout)
 	var lastPingErr error
 	for {
@@ -351,8 +395,9 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 
 // Uninstall performs spec section 3.3.6 `lid-awake uninstall` in strict mandatory order:
 //  1. pmset -a disablesleep 0 (MUST succeed first)
-//  2. launchctl bootout system/com.lid-awake.daemon
-//  3. Remove plist, socket, bootstrap config, ~/.lid-awake/state.json (and empty ~/.lid-awake)
+//  2. Restore pre-install displaysleep from daemon.json (MUST succeed if snapshot exists)
+//  3. launchctl bootout system/com.lid-awake.daemon
+//  4. Remove plist, socket, bootstrap config, ~/.lid-awake/state.json (and empty ~/.lid-awake)
 func Uninstall(ctx context.Context, deps Deps) error {
 	deps.fillDefaults()
 
@@ -371,18 +416,38 @@ func Uninstall(ctx context.Context, deps Deps) error {
 		}
 	}
 
-	// Step 2: Stop and unload LaunchDaemon (ignore not-loaded errors).
-	_ = deps.Launchctl.Bootout(ctx, "system/"+DaemonLabel)
-
-	// Locate state.json path before removing bootstrap config.
-	var statePath string
+	// Load daemon.json into memory before any bootout or cleanup.
+	var (
+		statePath string
+		origDisp  *core.DisplaySleepProfile
+	)
 	if cfg, err := store.LoadBootstrap(deps.BootstrapPath); err == nil {
 		statePath = cfg.StatePath
+		if cfg.OriginalDisplaySleep != nil {
+			p := cfg.OriginalDisplaySleep.Profile()
+			origDisp = &p
+		}
 	} else if admin, aErr := deps.ResolveAdmin(); aErr == nil {
 		statePath = filepath.Join(admin.HomeDir, store.StateDirName, store.StateFileName)
 	}
 
-	// Step 3: Remove plist, socket, bootstrap config, and state.json (plus empty ~/.lid-awake).
+	// Step 2 (MANDATORY SECOND): Restore pre-install displaysleep if captured.
+	if origDisp != nil {
+		if err := deps.Display.RestoreDisplaySleepProfile(ctx, *origDisp); err != nil {
+			manualCmd := formatManualDisplayRestoreCmd(*origDisp)
+			return &ExitError{
+				Code: 1,
+				Err:  fmt.Errorf("恢复安装前显示睡眠设置失败：%w。请手动执行：%s", err, manualCmd),
+			}
+		}
+	} else {
+		_, _ = fmt.Fprintln(deps.Stderr, "提示：未记录安装前 displaysleep 快照，已跳过自动还原；如需调整可手动执行：sudo pmset -a displaysleep <分钟>")
+	}
+
+	// Step 3: Stop and unload LaunchDaemon (ignore not-loaded errors).
+	_ = deps.Launchctl.Bootout(ctx, "system/"+DaemonLabel)
+
+	// Step 4: Remove plist, socket, bootstrap config, and state.json (plus empty ~/.lid-awake).
 	removeIgnoreNotExist := func(path string) error {
 		if path == "" {
 			return nil
@@ -418,4 +483,11 @@ func Uninstall(ctx context.Context, deps Deps) error {
 		return &ExitError{Code: 1, Err: fmt.Errorf("%s", strings.Join(errs, "; "))}
 	}
 	return nil
+}
+
+func formatManualDisplayRestoreCmd(p core.DisplaySleepProfile) string {
+	if p.AC == p.Battery {
+		return fmt.Sprintf("sudo pmset -a displaysleep %d", p.AC)
+	}
+	return fmt.Sprintf("sudo pmset -c displaysleep %d && sudo pmset -b displaysleep %d", p.AC, p.Battery)
 }

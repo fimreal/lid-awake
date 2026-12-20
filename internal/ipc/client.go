@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -169,10 +170,31 @@ func (c *Client) ConfigGet(ctx context.Context) (core.ConfigView, error) {
 	return out, err
 }
 
-func (c *Client) ConfigSetMinBattery(ctx context.Context, pct int) (core.ConfigView, error) {
+// ConfigSet sends `config_set` with a string value (spec section 6).
+func (c *Client) ConfigSet(ctx context.Context, key, value string) (core.ConfigView, error) {
 	var out core.ConfigView
-	err := c.call(ctx, OpConfigSet, ConfigSetRequest{Key: "min-battery", Value: pct}, &out)
+	rawVal, err := json.Marshal(value)
+	if err != nil {
+		return out, err
+	}
+	err = c.call(ctx, OpConfigSet, ConfigSetRequest{Key: key, Value: rawVal}, &out)
 	return out, err
+}
+
+func (c *Client) ConfigSetMinBattery(ctx context.Context, pct int) (core.ConfigView, error) {
+	return c.ConfigSet(ctx, ConfigKeyMinBattery, strconv.Itoa(pct))
+}
+
+func (c *Client) ConfigSetDisplaySleep(ctx context.Context, minutes int) (core.ConfigView, error) {
+	return c.ConfigSet(ctx, ConfigKeyDisplaySleep, strconv.Itoa(minutes))
+}
+
+func (c *Client) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (core.ConfigView, error) {
+	val := "off"
+	if enabled {
+		val = "on"
+	}
+	return c.ConfigSet(ctx, ConfigKeyLockOnLidClose, val)
 }
 
 // LeaseConn holds an open long-lived UDS connection that maintains an in-memory lease.

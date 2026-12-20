@@ -48,6 +48,62 @@ func TestParsePMSetGFixtures(t *testing.T) {
 	}
 }
 
+func TestParsePMSetGDisplaySleepFixtures(t *testing.T) {
+	tests := []struct {
+		fixture   string
+		wantMins  int
+		wantFound bool
+	}{
+		{"pmset_g_disabled_0.txt", 10, true},
+		{"pmset_g_displaysleep_0.txt", 0, true},
+		{"pmset_g_no_displaysleep.txt", 0, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.fixture, func(t *testing.T) {
+			got, found, err := ParsePMSetGDisplaySleep(readFixture(t, tc.fixture))
+			if err != nil {
+				t.Fatalf("ParsePMSetGDisplaySleep error: %v", err)
+			}
+			if got != tc.wantMins || found != tc.wantFound {
+				t.Fatalf("got (%d, %v), want (%d, %v)", got, found, tc.wantMins, tc.wantFound)
+			}
+		})
+	}
+
+	if _, _, err := ParsePMSetGDisplaySleep(""); err == nil {
+		t.Fatalf("expected error for empty input")
+	}
+	if _, _, err := ParsePMSetGDisplaySleep("unrecognized"); err == nil {
+		t.Fatalf("expected error for garbage input")
+	}
+}
+
+func TestParsePMSetGCustomFixtures(t *testing.T) {
+	ac, batt, err := ParsePMSetGCustom(readFixture(t, "pmset_g_custom_diff.txt"))
+	if err != nil {
+		t.Fatalf("ParsePMSetGCustom diff error: %v", err)
+	}
+	if ac == nil || *ac != 15 || batt == nil || *batt != 5 {
+		t.Fatalf("got ac=%v batt=%v, want ac=15 batt=5", ac, batt)
+	}
+
+	ac, batt, err = ParsePMSetGCustom(readFixture(t, "pmset_g_custom_missing_ac.txt"))
+	if err != nil {
+		t.Fatalf("ParsePMSetGCustom missing AC error: %v", err)
+	}
+	if ac != nil || batt == nil || *batt != 5 {
+		t.Fatalf("got ac=%v batt=%v, want ac=nil batt=5", ac, batt)
+	}
+
+	if _, _, err := ParsePMSetGCustom(""); err == nil {
+		t.Fatalf("expected error for empty custom output")
+	}
+	if _, _, err := ParsePMSetGCustom("garbage"); err == nil {
+		t.Fatalf("expected error for garbage custom output")
+	}
+}
+
 func TestParsePMSetBattFixtures(t *testing.T) {
 	tests := []struct {
 		fixture    string
@@ -95,5 +151,52 @@ func TestParseIORegClamshellFixtures(t *testing.T) {
 	}
 	if _, err := ParseIORegClamshell("no clamshell property here"); err == nil {
 		t.Fatalf("expected error when AppleClamshellState missing")
+	}
+}
+
+func TestParseSysadminctlScreenLockFixtures(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantMode  core.ScreenLockMode
+		wantDelay int
+	}{
+		{"immediate", readFixture(t, "sysadminctl_immediate.txt"), core.ScreenLockImmediate, 0},
+		{"delay_5s", readFixture(t, "sysadminctl_delay_5s.txt"), core.ScreenLockDelay, 5},
+		{"delay_60s", readFixture(t, "sysadminctl_delay_60s.txt"), core.ScreenLockDelay, 60},
+		{"off", readFixture(t, "sysadminctl_off.txt"), core.ScreenLockOff, 0},
+		{"empty", "", core.ScreenLockUnknown, 0},
+		{"unknown", "some unrecognized output", core.ScreenLockUnknown, 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseSysadminctlScreenLock(tc.input)
+			if got.Mode != tc.wantMode || got.DelaySeconds != tc.wantDelay {
+				t.Fatalf("got %+v, want {Mode:%s DelaySeconds:%d}", got, tc.wantMode, tc.wantDelay)
+			}
+		})
+	}
+}
+
+func TestParseSystemProfilerDisplaysFixtures(t *testing.T) {
+	hasExt, err := ParseSystemProfilerDisplays(readFixture(t, "system_profiler_builtin_only.json"))
+	if err != nil || hasExt {
+		t.Fatalf("builtin_only: got (%v, %v), want (false, nil)", hasExt, err)
+	}
+
+	hasExt, err = ParseSystemProfilerDisplays(readFixture(t, "system_profiler_with_external.json"))
+	if err != nil || !hasExt {
+		t.Fatalf("with_external: got (%v, %v), want (true, nil)", hasExt, err)
+	}
+
+	if _, err := ParseSystemProfilerDisplays(""); err == nil {
+		t.Fatalf("expected error for empty JSON")
+	}
+	if _, err := ParseSystemProfilerDisplays("{not valid json"); err == nil {
+		t.Fatalf("expected error for malformed JSON")
+	}
+	if _, err := ParseSystemProfilerDisplays(`{"OtherKey": []}`); err == nil {
+		t.Fatalf("expected error for missing SPDisplaysDataType")
 	}
 }

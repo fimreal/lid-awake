@@ -9,6 +9,17 @@ const (
 	MinBatteryHigh    = 95
 	BatteryHysteresis = 5
 
+	DefaultDisplaySleep   = 1
+	DisplaySleepMin       = 0
+	DisplaySleepMax       = 180
+	DefaultLockOnLidClose = true
+
+	DefaultLidCloseDebounce = 1500 * time.Millisecond
+	DefaultLockCooldown     = 5 * time.Second
+	DefaultLockTotalTimeout = 5 * time.Second
+	DefaultLockSACTimeout   = 3 * time.Second
+	DefaultLockFBTimeout    = 2 * time.Second
+
 	ThermalNotSupportedNote = "MVP 不含温度保护（预留 v1.1）"
 )
 
@@ -60,6 +71,78 @@ const (
 	ReasonConfigDrift   Reason = "config-drift"
 )
 
+type DisplaySleepState string
+
+const (
+	DisplaySleepDisabled        DisplaySleepState = "disabled"
+	DisplaySleepInactive        DisplaySleepState = "inactive"
+	DisplaySleepArmed           DisplaySleepState = "armed"
+	DisplaySleepActive          DisplaySleepState = "active"
+	DisplaySleepSkippedExternal DisplaySleepState = "skipped-external-display"
+	DisplaySleepError           DisplaySleepState = "error"
+)
+
+type LockState string
+
+const (
+	LockStateDisabled        LockState = "disabled"
+	LockStateInactive        LockState = "inactive"
+	LockStateArmed           LockState = "armed"
+	LockStateSkippedExternal LockState = "skipped-external-display"
+)
+
+type LockMethod string
+
+const (
+	LockMethodSAC                     LockMethod = "sac"
+	LockMethodFallbackDisplaySleepNow LockMethod = "fallback-displaysleepnow"
+)
+
+type LockOutcome string
+
+const (
+	LockOutcomeLocked                 LockOutcome = "locked"
+	LockOutcomeFallbackLocked         LockOutcome = "fallback-locked"
+	LockOutcomeFallbackDisplayOnly    LockOutcome = "fallback-display-only"
+	LockOutcomeSkippedExternalDisplay LockOutcome = "skipped-external-display"
+	LockOutcomeSkippedNoConsoleUser   LockOutcome = "skipped-no-console-user"
+	LockOutcomeSkippedCooldown        LockOutcome = "skipped-cooldown"
+	LockOutcomeFailed                 LockOutcome = "failed"
+)
+
+type ScreenLockMode string
+
+const (
+	ScreenLockImmediate ScreenLockMode = "immediate"
+	ScreenLockDelay     ScreenLockMode = "delay"
+	ScreenLockOff       ScreenLockMode = "off"
+	ScreenLockUnknown   ScreenLockMode = "unknown"
+)
+
+// DisplaySleepProfile holds separate AC and Battery displaysleep values (minutes).
+type DisplaySleepProfile struct {
+	AC      int `json:"ac"`
+	Battery int `json:"battery"`
+}
+
+// CapturedDisplaySleepProfile records the installation-time displaysleep snapshot in daemon.json.
+type CapturedDisplaySleepProfile struct {
+	AC         int        `json:"ac"`
+	Battery    int        `json:"battery"`
+	CapturedAt *time.Time `json:"captured_at,omitempty"`
+}
+
+// Profile returns the AC/Battery pair without capture metadata.
+func (c CapturedDisplaySleepProfile) Profile() DisplaySleepProfile {
+	return DisplaySleepProfile{AC: c.AC, Battery: c.Battery}
+}
+
+// ScreenLockPolicy represents the parsed output of `sysadminctl -screenLock status`.
+type ScreenLockPolicy struct {
+	Mode         ScreenLockMode `json:"mode"`
+	DelaySeconds int            `json:"delay_seconds"`
+}
+
 // ResumeBattery returns the hysteresis resume threshold: min(minBattery+5, 100).
 func ResumeBattery(minBattery int) int {
 	r := minBattery + BatteryHysteresis
@@ -74,25 +157,34 @@ func ValidateMinBattery(pct int) bool {
 	return pct >= MinBatteryLow && pct <= MinBatteryHigh
 }
 
+// ValidateDisplaySleep checks whether minutes is within the allowed [0, 180] range.
+func ValidateDisplaySleep(minutes int) bool {
+	return minutes >= DisplaySleepMin && minutes <= DisplaySleepMax
+}
+
 // PersistedState matches spec section 5.3 state.json schema.
 type PersistedState struct {
-	SchemaVersion int        `json:"schema_version"`
-	Enabled       bool       `json:"enabled"`
-	On            OnPolicy   `json:"on"`
-	MinBattery    int        `json:"min_battery"`
-	ExpiresAt     *time.Time `json:"expires_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	SchemaVersion  int        `json:"schema_version"`
+	Enabled        bool       `json:"enabled"`
+	On             OnPolicy   `json:"on"`
+	MinBattery     int        `json:"min_battery"`
+	DisplaySleep   int        `json:"display_sleep"`
+	LockOnLidClose bool       `json:"lock_on_lid_close"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // DefaultState returns the safe default persisted state.
 func DefaultState(now time.Time) PersistedState {
 	return PersistedState{
-		SchemaVersion: SchemaVersion,
-		Enabled:       false,
-		On:            OnAC,
-		MinBattery:    DefaultMinBattery,
-		ExpiresAt:     nil,
-		UpdatedAt:     now.UTC(),
+		SchemaVersion:  SchemaVersion,
+		Enabled:        false,
+		On:             OnAC,
+		MinBattery:     DefaultMinBattery,
+		DisplaySleep:   DefaultDisplaySleep,
+		LockOnLidClose: DefaultLockOnLidClose,
+		ExpiresAt:      nil,
+		UpdatedAt:      now.UTC(),
 	}
 }
 
@@ -112,6 +204,7 @@ type SystemSnapshot struct {
 	PowerSource     PowerSource
 	BatteryPercent  int
 	LidState        LidState
+	ExternalDisplay *bool
 	ThermalPressure ThermalPressure
 }
 
@@ -126,29 +219,54 @@ type StatusReport struct {
 }
 
 type EffectiveStatus struct {
-	Awake         bool       `json:"awake"`
-	Reason        *Reason    `json:"reason"`
-	DriftDetected bool       `json:"drift_detected"`
-	LastDriftAt   *time.Time `json:"last_drift_at"`
+	Awake          bool                    `json:"awake"`
+	Reason         *Reason                 `json:"reason"`
+	DriftDetected  bool                    `json:"drift_detected"`
+	LastDriftAt    *time.Time              `json:"last_drift_at"`
+	DisplaySleep   EffectiveDisplaySleep   `json:"display_sleep"`
+	LockOnLidClose EffectiveLockOnLidClose `json:"lock_on_lid_close"`
+}
+
+type EffectiveDisplaySleep struct {
+	Managed       bool              `json:"managed"`
+	TargetMinutes int               `json:"target_minutes"`
+	State         DisplaySleepState `json:"state"`
+	DriftDetected bool              `json:"drift_detected"`
+	LastError     *string           `json:"last_error"`
+}
+
+type EffectiveLockOnLidClose struct {
+	State           LockState    `json:"state"`
+	LastTriggeredAt *time.Time   `json:"last_triggered_at"`
+	LastMethod      *LockMethod  `json:"last_method"`
+	LastOutcome     *LockOutcome `json:"last_outcome"`
+	LastError       *string      `json:"last_error"`
+	FallbackWarning *string      `json:"fallback_warning"`
 }
 
 type DesiredStatus struct {
-	Enabled       bool       `json:"enabled"`
-	On            OnPolicy   `json:"on"`
-	MinBattery    int        `json:"min_battery"`
-	ResumeBattery int        `json:"resume_battery"`
-	ExpiresAt     *time.Time `json:"expires_at"`
-	ActiveLeases  []Lease    `json:"active_leases"`
+	Enabled        bool       `json:"enabled"`
+	On             OnPolicy   `json:"on"`
+	MinBattery     int        `json:"min_battery"`
+	ResumeBattery  int        `json:"resume_battery"`
+	DisplaySleep   int        `json:"display_sleep"`
+	LockOnLidClose bool       `json:"lock_on_lid_close"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	ActiveLeases   []Lease    `json:"active_leases"`
 }
 
 type ActualStatus struct {
-	DaemonRunning   bool            `json:"daemon_running"`
-	StateLoaded     bool            `json:"state_loaded"`
-	SleepDisabled   bool            `json:"sleep_disabled"`
-	PowerSource     PowerSource     `json:"power_source"`
-	BatteryPercent  int             `json:"battery_percent"`
-	LidState        LidState        `json:"lid_state"`
-	ThermalPressure ThermalPressure `json:"thermal_pressure"`
+	DaemonRunning        bool                 `json:"daemon_running"`
+	StateLoaded          bool                 `json:"state_loaded"`
+	SleepDisabled        bool                 `json:"sleep_disabled"`
+	DisplaySleepMinutes  *int                 `json:"display_sleep_minutes"`
+	OriginalDisplaySleep *DisplaySleepProfile `json:"original_display_sleep"`
+	PowerSource          PowerSource          `json:"power_source"`
+	BatteryPercent       int                  `json:"battery_percent"`
+	LidState             LidState             `json:"lid_state"`
+	ExternalDisplay      *bool                `json:"external_display"`
+	ScreenLockPolicy     ScreenLockPolicy     `json:"screen_lock_policy"`
+	ThermalPressure      ThermalPressure      `json:"thermal_pressure"`
 }
 
 type GuardrailsStatus struct {
@@ -165,12 +283,14 @@ type ThermalGuardrailState struct {
 
 // ConfigView is returned by `config get` and `config set`.
 type ConfigView struct {
-	Enabled       bool       `json:"enabled"`
-	On            OnPolicy   `json:"on"`
-	MinBattery    int        `json:"min_battery"`
-	ResumeBattery int        `json:"resume_battery"`
-	ExpiresAt     *time.Time `json:"expires_at"`
-	StateLoaded   bool       `json:"state_loaded"`
+	Enabled        bool       `json:"enabled"`
+	On             OnPolicy   `json:"on"`
+	MinBattery     int        `json:"min_battery"`
+	ResumeBattery  int        `json:"resume_battery"`
+	DisplaySleep   int        `json:"display_sleep"`
+	LockOnLidClose bool       `json:"lock_on_lid_close"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	StateLoaded    bool       `json:"state_loaded"`
 }
 
 // LeaseAcquireResult is returned by acquire_lease.
@@ -180,12 +300,15 @@ type LeaseAcquireResult struct {
 	Reason  *Reason `json:"reason"`
 }
 
-// BootstrapConfig is stored by root daemon at /var/db/lid-awake/daemon.json.
+// BootstrapConfig is stored by root daemon at /var/db/lid-awake/daemon.json (spec section 5.1).
 type BootstrapConfig struct {
-	SchemaVersion int    `json:"schema_version"`
-	StatePath     string `json:"state_path"`
-	OwnerUID      int    `json:"owner_uid"`
-	OwnerGID      int    `json:"owner_gid"`
-	OwnerHome     string `json:"owner_home"`
-	OwnerUser     string `json:"owner_user"`
+	SchemaVersion              int                          `json:"schema_version"`
+	StatePath                  string                       `json:"state_path"`
+	OwnerUID                   int                          `json:"owner_uid"`
+	OwnerGID                   int                          `json:"owner_gid"`
+	OwnerHome                  string                       `json:"owner_home"`
+	OwnerUser                  string                       `json:"owner_user"`
+	OriginalDisplaySleep       *CapturedDisplaySleepProfile `json:"original_display_sleep"`
+	DisplaySleepOverrideActive bool                         `json:"display_sleep_override_active"`
+	PreOverrideDisplaySleep    *DisplaySleepProfile         `json:"pre_override_display_sleep"`
 }

@@ -212,3 +212,123 @@ func TestBootstrapConfigRoundTrip(t *testing.T) {
 		t.Fatalf("expected bootstrap file removed")
 	}
 }
+
+func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(home, StateDirName)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(stateDir, StateFileName)
+
+	// 1. Legacy MVP state.json omits display_sleep & lock_on_lid_close -> backfill defaults (1, true) without corrupt backup.
+	legacyJSON := `{
+  "schema_version": 1,
+  "enabled": true,
+  "on": "ac",
+  "min_battery": 20,
+  "expires_at": null,
+  "updated_at": "2026-12-19T12:00:00Z"
+}`
+	if err := os.WriteFile(statePath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := NewFileStateStore(statePath, -1, -1)
+	loaded, err := st.Load()
+	if err != nil {
+		t.Fatalf("legacy state load must not error: %v", err)
+	}
+	if loaded.DisplaySleep != 1 || !loaded.LockOnLidClose || !loaded.Enabled {
+		t.Fatalf("expected backfilled defaults (display_sleep=1, lock_on_lid_close=true), got %+v", loaded)
+	}
+
+	// 2. Explicit 0 and false MUST be preserved (NOT overwritten by defaults).
+	explicitZeroJSON := `{
+  "schema_version": 1,
+  "enabled": true,
+  "on": "battery",
+  "min_battery": 30,
+  "display_sleep": 0,
+  "lock_on_lid_close": false,
+  "expires_at": null,
+  "updated_at": "2026-12-20T12:00:00Z"
+}`
+	if err := os.WriteFile(statePath, []byte(explicitZeroJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = st.Load()
+	if err != nil {
+		t.Fatalf("explicit 0/false state load error: %v", err)
+	}
+	if loaded.DisplaySleep != 0 || loaded.LockOnLidClose {
+		t.Fatalf("expected explicit display_sleep=0 and lock_on_lid_close=false, got %+v", loaded)
+	}
+
+	// 3. Out-of-range display_sleep (181) must be treated as corrupt and quarantined.
+	badRangeJSON := `{
+  "schema_version": 1,
+  "enabled": true,
+  "on": "ac",
+  "min_battery": 20,
+  "display_sleep": 181,
+  "lock_on_lid_close": true,
+  "expires_at": null,
+  "updated_at": "2026-12-20T12:00:00Z"
+}`
+	if err := os.WriteFile(statePath, []byte(badRangeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = st.Load()
+	if !errors.Is(err, core.ErrCorruptState) {
+		t.Fatalf("expected ErrCorruptState for display_sleep=181, got %v", err)
+	}
+	if loaded.DisplaySleep != 1 || !loaded.LockOnLidClose || loaded.Enabled {
+		t.Fatalf("expected safe defaults after quarantine, got %+v", loaded)
+	}
+}
+
+func TestBootstrapDisplayOverrideStore(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db", "daemon.json")
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+
+	if err := SaveBootstrap(path, core.BootstrapConfig{
+		SchemaVersion: core.SchemaVersion,
+		StatePath:     "/Users/alice/.lid-awake/state.json",
+		OwnerUID:      501,
+		OwnerGID:      20,
+		OwnerHome:     "/Users/alice",
+		OwnerUser:     "alice",
+		OriginalDisplaySleep: &core.CapturedDisplaySleepProfile{
+			AC:         10,
+			Battery:    5,
+			CapturedAt: &now,
+		},
+	}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+
+	ovStore := NewBootstrapDisplayOverrideStore(path)
+	active, orig, pre, err := ovStore.LoadDisplayOverride()
+	if err != nil || active || pre != nil || orig == nil || orig.AC != 10 || orig.Battery != 5 {
+		t.Fatalf("initial LoadDisplayOverride = (%v, %+v, %+v, %v)", active, orig, pre, err)
+	}
+
+	// Mark override active with pre_override {12, 6}, preserving original {10, 5}.
+	if err := ovStore.SaveDisplayOverride(true, &core.DisplaySleepProfile{AC: 12, Battery: 6}); err != nil {
+		t.Fatalf("SaveDisplayOverride(true): %v", err)
+	}
+	active, orig, pre, err = ovStore.LoadDisplayOverride()
+	if err != nil || !active || orig == nil || orig.AC != 10 || orig.Battery != 5 || pre == nil || pre.AC != 12 || pre.Battery != 6 {
+		t.Fatalf("after SaveDisplayOverride(true) = (%v, %+v, %+v, %v)", active, orig, pre, err)
+	}
+
+	// Clear override.
+	if err := ovStore.SaveDisplayOverride(false, nil); err != nil {
+		t.Fatalf("SaveDisplayOverride(false): %v", err)
+	}
+	active, orig, pre, err = ovStore.LoadDisplayOverride()
+	if err != nil || active || pre != nil || orig == nil || orig.AC != 10 || orig.Battery != 5 {
+		t.Fatalf("after SaveDisplayOverride(false) = (%v, %+v, %+v, %v)", active, orig, pre, err)
+	}
+}

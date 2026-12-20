@@ -1,0 +1,7 @@
+System-wide power settings:
+ SleepDisabled		0
+Currently in use:
+ standby              1
+ disksleep            10
+ sleep                1
+ tcpkeepalive         1

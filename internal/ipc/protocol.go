@@ -23,6 +23,10 @@ const (
 	ErrCodeNotFound     = "not_found"
 	ErrCodeUnknownOp    = "unknown_op"
 	ErrCodeInternal     = "internal_error"
+
+	ConfigKeyMinBattery     = "min-battery"
+	ConfigKeyDisplaySleep   = "display-sleep"
+	ConfigKeyLockOnLidClose = "lock-on-lid-close"
 )
 
 type Request struct {
@@ -47,9 +51,11 @@ type EnableRequest struct {
 	For string        `json:"for,omitempty"`
 }
 
+// ConfigSetRequest supports string values across all keys and backward-compatible JSON integers
+// for numeric keys (`min-battery`, `display-sleep`) (spec section 6).
 type ConfigSetRequest struct {
-	Key   string `json:"key"`
-	Value int    `json:"value"`
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
 }
 
 type AcquireLeaseRequest struct {

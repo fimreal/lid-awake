@@ -103,6 +103,19 @@ func (s *FileStateStore) checkHomeAvailable() error {
 	return nil
 }
 
+// persistedStateRaw uses pointer fields for newly added keys so Load distinguishes
+// omitted legacy keys (backfilled with spec defaults) from explicit 0/false values (spec section 5.3).
+type persistedStateRaw struct {
+	SchemaVersion  int           `json:"schema_version"`
+	Enabled        bool          `json:"enabled"`
+	On             core.OnPolicy `json:"on"`
+	MinBattery     int           `json:"min_battery"`
+	DisplaySleep   *int          `json:"display_sleep"`
+	LockOnLidClose *bool         `json:"lock_on_lid_close"`
+	ExpiresAt      *time.Time    `json:"expires_at"`
+	UpdatedAt      time.Time     `json:"updated_at"`
+}
+
 // Load reads and validates state.json (spec section 5.1 & 5.3).
 func (s *FileStateStore) Load() (core.PersistedState, error) {
 	now := s.nowFn().UTC()
@@ -121,14 +134,41 @@ func (s *FileStateStore) Load() (core.PersistedState, error) {
 		return core.DefaultState(now), fmt.Errorf("read state file: %w", err)
 	}
 
-	var st core.PersistedState
-	if err := json.Unmarshal(data, &st); err != nil || !validatePersistedState(st) {
-		backupPath := fmt.Sprintf("%s.corrupt.%s", s.statePath, now.Format("20060102T150405Z"))
-		_ = os.Rename(s.statePath, backupPath)
-		return core.DefaultState(now), fmt.Errorf("%w (backed up to %s)", core.ErrCorruptState, backupPath)
+	var raw persistedStateRaw
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return s.quarantineCorruptState(now)
+	}
+
+	displaySleep := core.DefaultDisplaySleep
+	if raw.DisplaySleep != nil {
+		displaySleep = *raw.DisplaySleep
+	}
+	lockOnLidClose := core.DefaultLockOnLidClose
+	if raw.LockOnLidClose != nil {
+		lockOnLidClose = *raw.LockOnLidClose
+	}
+
+	st := core.PersistedState{
+		SchemaVersion:  raw.SchemaVersion,
+		Enabled:        raw.Enabled,
+		On:             raw.On,
+		MinBattery:     raw.MinBattery,
+		DisplaySleep:   displaySleep,
+		LockOnLidClose: lockOnLidClose,
+		ExpiresAt:      raw.ExpiresAt,
+		UpdatedAt:      raw.UpdatedAt,
+	}
+	if !validatePersistedState(st) {
+		return s.quarantineCorruptState(now)
 	}
 
 	return st, nil
+}
+
+func (s *FileStateStore) quarantineCorruptState(now time.Time) (core.PersistedState, error) {
+	backupPath := fmt.Sprintf("%s.corrupt.%s", s.statePath, now.Format("20060102T150405Z"))
+	_ = os.Rename(s.statePath, backupPath)
+	return core.DefaultState(now), fmt.Errorf("%w (backed up to %s)", core.ErrCorruptState, backupPath)
 }
 
 func validatePersistedState(st core.PersistedState) bool {
@@ -139,6 +179,9 @@ func validatePersistedState(st core.PersistedState) bool {
 		return false
 	}
 	if !core.ValidateMinBattery(st.MinBattery) {
+		return false
+	}
+	if !core.ValidateDisplaySleep(st.DisplaySleep) {
 		return false
 	}
 	return true

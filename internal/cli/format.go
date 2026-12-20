@@ -14,6 +14,9 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 	if report.Desired.ActiveLeases == nil {
 		report.Desired.ActiveLeases = []core.Lease{}
 	}
+	if report.Actual.ScreenLockPolicy.Mode == "" {
+		report.Actual.ScreenLockPolicy.Mode = core.ScreenLockUnknown
+	}
 	b, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return "", err
@@ -37,6 +40,8 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 			expLocal := report.Desired.ExpiresAt.Local()
 			rem := report.Desired.ExpiresAt.Sub(now)
 			line1 += fmt.Sprintf("（到期：%s，剩余 %s）", expLocal.Format("2006-01-02 15:04"), formatRemainingCN(rem))
+		case hasPolicy && report.Desired.ExpiresAt == nil:
+			line1 += "（一直生效直到 disable）"
 		case leaseCount > 0:
 			line1 += fmt.Sprintf("（活跃保活任务：%d 个）", leaseCount)
 		}
@@ -78,16 +83,19 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 		b.WriteString("状态文件：用户目录尚未就绪，暂按安全默认运行，登录后自动加载对齐\n")
 	}
 
-	// Power, battery & lid state.
-	b.WriteString(fmt.Sprintf("电源：%s · 电量 %d%% · 盒盖：%s\n",
+	// Power, battery, lid & external display state.
+	b.WriteString(fmt.Sprintf("电源：%s · 电量 %d%% · 盒盖：%s · 外接屏：%s\n",
 		formatPowerSourceCN(report.Actual.PowerSource),
 		report.Actual.BatteryPercent,
 		formatLidStateCN(report.Actual.LidState),
+		formatExternalDisplayCN(report.Actual.ExternalDisplay),
 	))
 
-	// Desired policy & active leases (only when daemon is running).
+	// Desired policy, display-sleep, lock-on-lid-close & active leases (when daemon is running).
 	if report.Actual.DaemonRunning {
 		b.WriteString(formatPolicyLine(report.Desired, now) + "\n")
+		b.WriteString(formatDisplaySleepLine(report) + "\n")
+		b.WriteString(formatLockOnLidCloseLine(report) + "\n")
 
 		if len(report.Desired.ActiveLeases) == 0 {
 			b.WriteString("保活任务：无\n")
@@ -121,6 +129,100 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 	// Fixed thermal disclaimer line.
 	b.WriteString("温度保护：不含（MVP 不提供）\n")
 	return b.String()
+}
+
+func formatDisplaySleepLine(report core.StatusReport) string {
+	ds := report.Effective.DisplaySleep
+	cfgMins := report.Desired.DisplaySleep
+	curStr := "未知"
+	if report.Actual.DisplaySleepMinutes != nil {
+		curStr = fmt.Sprintf("%d 分钟", *report.Actual.DisplaySleepMinutes)
+	}
+
+	switch ds.State {
+	case core.DisplaySleepDisabled:
+		return fmt.Sprintf("合盖熄屏：不主动熄灭（display-sleep=0，保留系统现状 %s）", curStr)
+	case core.DisplaySleepInactive:
+		return fmt.Sprintf("合盖熄屏：%d 分钟后熄屏（未激活：当前会睡眠）", cfgMins)
+	case core.DisplaySleepSkippedExternal:
+		return fmt.Sprintf("合盖熄屏：%d 分钟后熄屏（已跳过：检测到外接显示器，保留 displaysleep=%s）", cfgMins, curStr)
+	case core.DisplaySleepActive:
+		detail := fmt.Sprintf("生效中，当前 displaysleep=%s", curStr)
+		if report.Actual.OriginalDisplaySleep != nil {
+			detail += fmt.Sprintf("，原值 AC %d / 电池 %d 分钟",
+				report.Actual.OriginalDisplaySleep.AC, report.Actual.OriginalDisplaySleep.Battery)
+		}
+		if ds.DriftDetected {
+			detail += "，检测到漂移已自动自愈"
+		}
+		return fmt.Sprintf("合盖熄屏：%d 分钟后熄屏（%s）", cfgMins, detail)
+	case core.DisplaySleepError:
+		errMsg := "未知错误"
+		if ds.LastError != nil && *ds.LastError != "" {
+			errMsg = *ds.LastError
+		}
+		return fmt.Sprintf("合盖熄屏：%d 分钟后熄屏（异常：%s）", cfgMins, errMsg)
+	default: // armed
+		return fmt.Sprintf("合盖熄屏：%d 分钟后熄屏（就绪，当前系统 displaysleep=%s）", cfgMins, curStr)
+	}
+}
+
+func formatLockOnLidCloseLine(report core.StatusReport) string {
+	lk := report.Effective.LockOnLidClose
+	switch lk.State {
+	case core.LockStateDisabled:
+		return "合盖锁屏：关闭（lock-on-lid-close=off）"
+	case core.LockStateInactive:
+		return "合盖锁屏：开启（未激活：当前会睡眠）"
+	case core.LockStateSkippedExternal:
+		return "合盖锁屏：开启（已跳过：检测到外接显示器）"
+	default: // armed
+		if lk.FallbackWarning != nil && *lk.FallbackWarning != "" {
+			return fmt.Sprintf("合盖锁屏：开启（最近回退 pmset displaysleepnow；警告：%s）", *lk.FallbackWarning)
+		}
+		if lk.LastOutcome != nil && *lk.LastOutcome == core.LockOutcomeFailed && lk.LastError != nil {
+			return fmt.Sprintf("合盖锁屏：开启（最近触发失败：%s）", *lk.LastError)
+		}
+		if lk.LastTriggeredAt != nil && lk.LastOutcome != nil {
+			ts := lk.LastTriggeredAt.Local().Format("2006-01-02 15:04")
+			switch *lk.LastOutcome {
+			case core.LockOutcomeLocked:
+				return fmt.Sprintf("合盖锁屏：开启（就绪，最近触发：%s，方式：SACLockScreenImmediate）", ts)
+			case core.LockOutcomeFallbackLocked:
+				return fmt.Sprintf("合盖锁屏：开启（就绪，最近触发：%s，方式：pmset displaysleepnow）", ts)
+			case core.LockOutcomeSkippedNoConsoleUser:
+				return fmt.Sprintf("合盖锁屏：开启（就绪，最近合盖无活跃图形登录用户已跳过，系统锁屏策略：%s）",
+					formatScreenLockPolicyCN(report.Actual.ScreenLockPolicy))
+			case core.LockOutcomeSkippedCooldown:
+				return fmt.Sprintf("合盖锁屏：开启（就绪，最近合盖处于防抖冷却期已跳过，系统锁屏策略：%s）",
+					formatScreenLockPolicyCN(report.Actual.ScreenLockPolicy))
+			}
+		}
+		return fmt.Sprintf("合盖锁屏：开启（就绪，系统锁屏策略：%s）", formatScreenLockPolicyCN(report.Actual.ScreenLockPolicy))
+	}
+}
+
+func formatExternalDisplayCN(ext *bool) string {
+	if ext == nil {
+		return "未知"
+	}
+	if *ext {
+		return "已连接"
+	}
+	return "无"
+}
+
+func formatScreenLockPolicyCN(p core.ScreenLockPolicy) string {
+	switch p.Mode {
+	case core.ScreenLockImmediate:
+		return "立即"
+	case core.ScreenLockDelay:
+		return fmt.Sprintf("延迟 %d 秒", p.DelaySeconds)
+	case core.ScreenLockOff:
+		return "关闭"
+	default:
+		return "未知"
+	}
 }
 
 func formatPolicyLine(d core.DesiredStatus, now time.Time) string {
@@ -190,13 +292,23 @@ func formatRemainingCN(d time.Duration) string {
 // FormatConfigText formats `lid-awake config get` output (spec section 3.3.3).
 func FormatConfigText(cfg core.ConfigView) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("enabled:        %t\n", cfg.Enabled))
-	b.WriteString(fmt.Sprintf("on:             %s\n", cfg.On))
-	b.WriteString(fmt.Sprintf("min_battery:    %d%% (恢复阈值: %d%%)\n", cfg.MinBattery, cfg.ResumeBattery))
-	if cfg.ExpiresAt == nil {
-		b.WriteString("expires_at:     null (一直生效直到 disable)\n")
+	b.WriteString(fmt.Sprintf("enabled:            %t\n", cfg.Enabled))
+	b.WriteString(fmt.Sprintf("on:                 %s\n", cfg.On))
+	b.WriteString(fmt.Sprintf("min_battery:        %d%% (恢复阈值: %d%%)\n", cfg.MinBattery, cfg.ResumeBattery))
+	if cfg.DisplaySleep == 0 {
+		b.WriteString("display_sleep:      0 分钟 (不主动熄灭)\n")
 	} else {
-		b.WriteString(fmt.Sprintf("expires_at:     %s\n", cfg.ExpiresAt.UTC().Format(time.RFC3339)))
+		b.WriteString(fmt.Sprintf("display_sleep:      %d 分钟 (0 = 不主动熄灭)\n", cfg.DisplaySleep))
+	}
+	lockVal := "off"
+	if cfg.LockOnLidClose {
+		lockVal = "on"
+	}
+	b.WriteString(fmt.Sprintf("lock_on_lid_close:  %s\n", lockVal))
+	if cfg.ExpiresAt == nil {
+		b.WriteString("expires_at:         null (一直生效直到 disable)\n")
+	} else {
+		b.WriteString(fmt.Sprintf("expires_at:         %s\n", cfg.ExpiresAt.UTC().Format(time.RFC3339)))
 	}
 	return b.String()
 }

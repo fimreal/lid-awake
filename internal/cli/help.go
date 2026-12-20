@@ -2,8 +2,8 @@ package cli
 
 import "fmt"
 
-// Help texts strictly follow spec section 3.2, including the 3 mandatory phrases
-// and one-line summary + usage example for every command.
+// Help texts strictly follow spec section 3.2, including the 3 mandatory phrases,
+// --on battery clarity, and default lid-close display-sleep / lock-screen behavior.
 
 const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运行、不进入睡眠
 
@@ -11,13 +11,13 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
   lid-awake <command> [flags]
 
 可用命令:
-  enable     开启持久合盖防睡策略（默认仅接电源生效）
+  enable     开启持久合盖防睡策略（默认仅接电源生效，合盖默认熄屏并锁屏）
   disable    关闭持久合盖防睡策略，恢复默认合盖睡眠
   run        在指定命令运行期间临时保活（支持 --detach 后台运行）
-  status     查看当前合盖是否会睡眠、供电/电量、策略与活跃保活任务
-  config     查看或修改持久配置（min-battery 低电量阈值）
+  status     查看当前合盖是否会睡眠、供电/电量、熄屏/锁屏状态与活跃保活任务
+  config     查看或修改持久配置（min-battery / display-sleep / lock-on-lid-close）
   install    安装并启动后台服务（需要 sudo）
-  uninstall  恢复默认合盖睡眠并卸载后台服务（需要 sudo）
+  uninstall  恢复默认合盖睡眠与原始 displaysleep 并卸载后台服务（需要 sudo）
   version    显示版本与构建信息
   upgrade    升级工具（MVP 暂未开放）
   help       显示命令帮助
@@ -26,6 +26,8 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
   sudo lid-awake install
   lid-awake enable
   lid-awake enable --on battery --for 2h
+  lid-awake config set display-sleep 2
+  lid-awake config set lock-on-lid-close off
   lid-awake run -- make -j8
   lid-awake run --detach -- rsync -av ./data remote:/backup
   lid-awake status
@@ -33,6 +35,7 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
 说明:
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for（也不接受 --on），定时保活请使用 enable --for。
+  - 合盖保活期间默认自动熄屏（1 分钟）并锁屏，可通过 config set display-sleep / lock-on-lid-close 调整或关闭。
   - 当前版本不含温度保护（MVP 不提供温度护栏）。
   - 使用 "lid-awake help <command>" 或 "lid-awake <command> --help" 查看子命令详情。
 `
@@ -40,7 +43,7 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
 const enableHelp = `lid-awake enable [flags]
 
   合上盖子后不进入睡眠。默认只在接电源时生效，拔掉电源后暂时失效，
-  接回电源后自动恢复。
+  接回电源后自动恢复。合盖保活期间默认自动熄屏（1 分钟）并锁屏。
 
 Flags:
   --on <ac|battery>   在哪种供电下生效（默认 ac）
@@ -59,12 +62,14 @@ Flags:
 说明:
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for（也不能带 --on），定时保活请使用 enable --for。
+  - 合盖熄屏与锁屏默认开启，可通过 lid-awake config set display-sleep / lock-on-lid-close 调整或关闭。
   - 当前版本不含温度保护。
 `
 
 const disableHelp = `lid-awake disable
 
-  关闭持久合盖防睡策略，恢复默认合盖睡眠（保留 on 与 min-battery 配置）。
+  关闭持久合盖防睡策略，恢复默认合盖睡眠并还原显示睡眠设置
+  （保留 on、min-battery、display-sleep 与 lock-on-lid-close 配置）。
 
 Flags:
   -h, --help    显示帮助信息
@@ -94,13 +99,13 @@ Flags:
 
 说明:
   - run 仅申请内存临时租约，不修改已 enable 的持久策略（--for 不传 = 一直生效直到 disable）。
-  - run 不能带 --for 或 --on（误带返回退出码 2）；受当前全局供电/电量护栏约束。
+  - run 不能带 --for 或 --on（误带返回退出码 2）；受当前全局供电/电量及合盖熄屏/锁屏配置约束。
   - 当前版本不含温度保护。
 `
 
 const statusHelp = `lid-awake status [--json]
 
-  查看当前合盖后是否会睡眠、电源与电量、持久策略及活跃 run 保活任务。
+  查看当前合盖后是否会睡眠、电源与电量、合盖熄屏与锁屏配置及生效状态、持久策略与活跃 run 保活任务。
 
 Flags:
   --json        以稳定 JSON Schema（schema_version=1）输出状态
@@ -114,20 +119,26 @@ Flags:
   - 当前版本不含温度保护。
 `
 
-const configHelp = `lid-awake config <get | set min-battery <pct>>
+const configHelp = `lid-awake config <get|set> [key] [value]
 
-  查看当前持久配置或调整电池供电下的低电量保护阈值（5..95，默认 20）。
+  查看或修改持久化配置（写入 ~/.lid-awake/state.json）。
+  合盖保活期间默认自动熄屏（1 分钟）并锁屏，可通过以下配置项调整或关闭。
 
 子命令:
-  config get                     显示当前持久策略与 min-battery 阈值
-  config set min-battery <pct>   设置低电量暂停阈值（整数 5..95，恢复阈值自动为 min(pct+5, 100)）
+  config get                               查看当前持久策略与配置
+  config set min-battery <5..95>           设置 --on battery 下的低电量暂停阈值（%，默认 20）
+  config set display-sleep <0..180>        设置合盖后多久熄灭屏幕（分钟，默认 1；0 = 不主动熄灭）
+  config set lock-on-lid-close <on|off>    设置合盖时是否自动锁屏（默认 on）
 
 Flags:
   -h, --help    显示帮助信息
 
 示例:
   lid-awake config get
-  lid-awake config set min-battery 25
+  lid-awake config set min-battery 30
+  lid-awake config set display-sleep 2
+  lid-awake config set display-sleep 0
+  lid-awake config set lock-on-lid-close off
 
 说明:
   - 当前版本不含温度保护。
@@ -135,7 +146,7 @@ Flags:
 
 const installHelp = `sudo lid-awake install
 
-  安装并启动 root LaunchDaemon（com.lid-awake.daemon），使日常命令免密运行。
+  安装并启动 root LaunchDaemon（com.lid-awake.daemon），快照安装前 displaysleep 并使日常命令免密运行。
 
 Flags:
   -h, --help    显示帮助信息
@@ -144,13 +155,13 @@ Flags:
   sudo lid-awake install
 
 说明:
-  - 仅支持 Apple Silicon macOS，需管理员权限（sudo），默认处于关闭状态（enabled=false）。
+  - 仅支持 Apple Silicon macOS，需管理员权限（sudo），默认处于关闭状态（enabled=false；display-sleep=1、lock-on-lid-close=on）。
   - 当前版本不含温度保护。
 `
 
 const uninstallHelp = `sudo lid-awake uninstall
 
-  强制恢复默认合盖睡眠（pmset -a disablesleep 0），并卸载后台服务与状态文件。
+  强制恢复默认合盖睡眠（pmset -a disablesleep 0）与安装前 displaysleep，并卸载后台服务与状态文件。
 
 Flags:
   -h, --help    显示帮助信息

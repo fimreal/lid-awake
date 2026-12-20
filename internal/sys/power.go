@@ -88,7 +88,8 @@ func (p *PMSetPowerController) SetSleepDisabled(ctx context.Context, disabled bo
 	return nil
 }
 
-// MacSystemProbe queries `pmset -g batt` and `ioreg -r -k AppleClamshellState`.
+// MacSystemProbe queries `pmset -g batt`, `ioreg -r -k AppleClamshellState`,
+// and `system_profiler SPDisplaysDataType -json`.
 type MacSystemProbe struct {
 	runner CommandRunner
 }
@@ -105,6 +106,7 @@ func (p *MacSystemProbe) Snapshot(ctx context.Context) (core.SystemSnapshot, err
 		PowerSource:     core.PowerUnknown,
 		BatteryPercent:  0,
 		LidState:        core.LidUnknown,
+		ExternalDisplay: nil,
 		ThermalPressure: core.ThermalNominal,
 	}
 
@@ -128,6 +130,14 @@ func (p *MacSystemProbe) Snapshot(ctx context.Context) (core.SystemSnapshot, err
 		}
 	} else {
 		lidErr = err
+	}
+
+	// External display probe is best-effort; on failure ExternalDisplay remains nil (fail-safe in engine).
+	if out, err := p.runner.Output(ctx, "system_profiler", "SPDisplaysDataType", "-json"); err == nil {
+		if hasExt, dErr := ParseSystemProfilerDisplays(string(out)); dErr == nil {
+			v := hasExt
+			snap.ExternalDisplay = &v
+		}
 	}
 
 	if battErr != nil && lidErr != nil {

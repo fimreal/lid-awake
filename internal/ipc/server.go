@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -283,14 +284,43 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, owned
 		if err := json.Unmarshal(req.Payload, &p); err != nil {
 			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid config_set payload: %v", err))
 		}
-		if p.Key != "min-battery" {
-			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("unsupported config key %q (only min-battery is supported)", p.Key))
+		switch p.Key {
+		case ConfigKeyMinBattery:
+			pct, err := parseConfigInt(p.Value)
+			if err != nil {
+				return errResponse(ErrCodeInvalidArg, fmt.Sprintf("min-battery must be an integer between %d and %d", core.MinBatteryLow, core.MinBatteryHigh))
+			}
+			cfg, err := s.engine.ConfigSetMinBattery(ctx, pct)
+			if err != nil {
+				return mapEngineError(err)
+			}
+			return okResponse(cfg)
+
+		case ConfigKeyDisplaySleep:
+			mins, err := parseConfigInt(p.Value)
+			if err != nil {
+				return errResponse(ErrCodeInvalidArg, fmt.Sprintf("display-sleep must be an integer between %d and %d", core.DisplaySleepMin, core.DisplaySleepMax))
+			}
+			cfg, err := s.engine.ConfigSetDisplaySleep(ctx, mins)
+			if err != nil {
+				return mapEngineError(err)
+			}
+			return okResponse(cfg)
+
+		case ConfigKeyLockOnLidClose:
+			enabled, err := parseConfigOnOff(p.Value)
+			if err != nil {
+				return errResponse(ErrCodeInvalidArg, "lock-on-lid-close must be \"on\" or \"off\"")
+			}
+			cfg, err := s.engine.ConfigSetLockOnLidClose(ctx, enabled)
+			if err != nil {
+				return mapEngineError(err)
+			}
+			return okResponse(cfg)
+
+		default:
+			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("unsupported config key %q (supported: min-battery, display-sleep, lock-on-lid-close)", p.Key))
 		}
-		cfg, err := s.engine.ConfigSetMinBattery(ctx, p.Value)
-		if err != nil {
-			return mapEngineError(err)
-		}
-		return okResponse(cfg)
 
 	case OpAcquireLease:
 		var p AcquireLeaseRequest
@@ -330,6 +360,39 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, owned
 
 	default:
 		return errResponse(ErrCodeUnknownOp, fmt.Sprintf("unknown op %q", req.Op))
+	}
+}
+
+func parseConfigInt(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 {
+		return 0, fmt.Errorf("missing value")
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strconv.Atoi(s)
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return n, nil
+	}
+	return 0, fmt.Errorf("expected integer or numeric string")
+}
+
+func parseConfigOnOff(raw json.RawMessage) (bool, error) {
+	if len(raw) == 0 {
+		return false, fmt.Errorf("missing value")
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false, fmt.Errorf("expected string \"on\" or \"off\"")
+	}
+	switch s {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("expected \"on\" or \"off\", got %q", s)
 	}
 }
 

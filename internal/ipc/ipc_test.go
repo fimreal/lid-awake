@@ -98,8 +98,33 @@ func TestIPCBasicOps(t *testing.T) {
 	}
 
 	gotCfg, err := client.ConfigGet(ctx)
-	if err != nil || gotCfg.MinBattery != 30 || !gotCfg.Enabled {
+	if err != nil || gotCfg.MinBattery != 30 || !gotCfg.Enabled || gotCfg.DisplaySleep != 1 || !gotCfg.LockOnLidClose {
 		t.Fatalf("ConfigGet = (%+v, %v)", gotCfg, err)
+	}
+
+	// ConfigSet display-sleep & lock-on-lid-close (string values).
+	cfg, err = client.ConfigSetDisplaySleep(ctx, 2)
+	if err != nil || cfg.DisplaySleep != 2 || !cfg.LockOnLidClose {
+		t.Fatalf("ConfigSetDisplaySleep(2) = (%+v, %v)", cfg, err)
+	}
+	cfg, err = client.ConfigSetDisplaySleep(ctx, 0)
+	if err != nil || cfg.DisplaySleep != 0 {
+		t.Fatalf("ConfigSetDisplaySleep(0) = (%+v, %v)", cfg, err)
+	}
+	cfg, err = client.ConfigSetLockOnLidClose(ctx, false)
+	if err != nil || cfg.LockOnLidClose {
+		t.Fatalf("ConfigSetLockOnLidClose(false) = (%+v, %v)", cfg, err)
+	}
+	cfg, err = client.ConfigSetLockOnLidClose(ctx, true)
+	if err != nil || !cfg.LockOnLidClose {
+		t.Fatalf("ConfigSetLockOnLidClose(true) = (%+v, %v)", cfg, err)
+	}
+
+	// Reject invalid lock-on-lid-close values ("true", "1").
+	for _, bad := range []string{"true", "1", "ON", "yes"} {
+		if _, err := client.ConfigSet(ctx, ConfigKeyLockOnLidClose, bad); err == nil {
+			t.Fatalf("expected error for lock-on-lid-close=%q", bad)
+		}
 	}
 
 	rep, err = client.Disable(ctx)

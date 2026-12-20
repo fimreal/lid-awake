@@ -9,27 +9,35 @@ import (
 	"git.epurs.com/multica_agents/lid-awake/internal/ipc"
 )
 
-const DefaultReconcileInterval = 30 * time.Second
+const (
+	DefaultReconcileInterval = 30 * time.Second
+	DefaultLidPollInterval   = 1500 * time.Millisecond
+)
 
 // Options configures the daemon runtime.
 type Options struct {
 	SocketPath        string
 	ReconcileInterval time.Duration
+	LidPollInterval   time.Duration
 	Logger            *log.Logger
 	PowerWatcher      core.PowerEventWatcher
+	LidWatcher        core.LidEventWatcher
 	ServerOpts        []ipc.ServerOption
 }
 
-// Daemon runs the background reconciliation loop, power event listener,
-// expiration timer, and JSON-over-UDS server.
+// Daemon runs the background reconciliation loop, power & lid event listeners,
+// expiration & lid-debounce timers, and JSON-over-UDS server.
 type Daemon struct {
-	engine  *core.Engine
-	clock   core.Clock
-	server  *ipc.Server
-	watcher core.PowerEventWatcher
-	opts    Options
+	engine     *core.Engine
+	clock      core.Clock
+	server     *ipc.Server
+	watcher    core.PowerEventWatcher
+	lidWatcher core.LidEventWatcher
+	opts       Options
 
-	expiryUpdateCh chan *time.Time
+	expiryUpdateCh   chan *time.Time
+	debounceUpdateCh chan *time.Time
+	lidPollUpdateCh  chan bool
 }
 
 // New constructs a Daemon around an Engine.
@@ -40,30 +48,57 @@ func New(engine *core.Engine, clock core.Clock, opts Options) *Daemon {
 	if opts.ReconcileInterval <= 0 {
 		opts.ReconcileInterval = DefaultReconcileInterval
 	}
+	if opts.LidPollInterval <= 0 {
+		opts.LidPollInterval = DefaultLidPollInterval
+	}
 	d := &Daemon{
-		engine:         engine,
-		clock:          clock,
-		watcher:        opts.PowerWatcher,
-		opts:           opts,
-		expiryUpdateCh: make(chan *time.Time, 1),
+		engine:           engine,
+		clock:            clock,
+		watcher:          opts.PowerWatcher,
+		lidWatcher:       opts.LidWatcher,
+		opts:             opts,
+		expiryUpdateCh:   make(chan *time.Time, 1),
+		debounceUpdateCh: make(chan *time.Time, 1),
+		lidPollUpdateCh:  make(chan bool, 1),
 	}
 	d.server = ipc.NewServer(opts.SocketPath, engine, opts.Logger, opts.ServerOpts...)
+
 	engine.SetOnExpiresChange(func(exp *time.Time) {
+		pushLatestTime(d.expiryUpdateCh, exp)
+	})
+	engine.SetOnLidDebounceChange(func(deadline *time.Time) {
+		pushLatestTime(d.debounceUpdateCh, deadline)
+	})
+	engine.SetOnLidPollChange(func(active bool) {
 		select {
-		case d.expiryUpdateCh <- exp:
+		case d.lidPollUpdateCh <- active:
 		default:
-			// Drain stale update and push latest.
 			select {
-			case <-d.expiryUpdateCh:
+			case <-d.lidPollUpdateCh:
 			default:
 			}
 			select {
-			case d.expiryUpdateCh <- exp:
+			case d.lidPollUpdateCh <- active:
 			default:
 			}
 		}
 	})
 	return d
+}
+
+func pushLatestTime(ch chan *time.Time, val *time.Time) {
+	select {
+	case ch <- val:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- val:
+		default:
+		}
+	}
 }
 
 // Run starts the daemon and blocks until ctx is cancelled.
@@ -81,17 +116,45 @@ func (d *Daemon) Run(ctx context.Context) error {
 		_ = d.server.Close()
 	}()
 
-	// 3. Start power event watcher (IOKit on macOS).
+	// 3. Start power and lid event watchers (IOKit on macOS).
 	var powerCh <-chan struct{}
 	if d.watcher != nil {
 		powerCh = d.watcher.Watch(ctx)
 	}
+	var lidCh <-chan struct{}
+	if d.lidWatcher != nil {
+		lidCh = d.lidWatcher.Watch(ctx)
+	}
 
-	// 4. Periodic reconcile ticker (drift healing + FileVault recovery).
+	// 4. Periodic reconcile ticker (drift healing + FileVault recovery + external display hotplug).
 	ticker := time.NewTicker(d.opts.ReconcileInterval)
 	defer ticker.Stop()
 
-	// 5. Dynamic expiration timer.
+	// 5. Fallback 1.5s lid polling ticker (only active when want_awake && (display_sleep>0 || lock_on_lid_close)).
+	var (
+		lidPollTicker *time.Ticker
+		lidPollCh     <-chan time.Time
+	)
+	setLidPoll := func(active bool) {
+		if active {
+			if lidPollTicker == nil {
+				lidPollTicker = time.NewTicker(d.opts.LidPollInterval)
+				lidPollCh = lidPollTicker.C
+			}
+		} else if lidPollTicker != nil {
+			lidPollTicker.Stop()
+			lidPollTicker = nil
+			lidPollCh = nil
+		}
+	}
+	defer func() {
+		if lidPollTicker != nil {
+			lidPollTicker.Stop()
+		}
+	}()
+	setLidPoll(d.engine.NeedsLidPoll())
+
+	// 6. Dynamic expiration timer.
 	var expiryCh <-chan time.Time
 	armExpiry := func(exp *time.Time) {
 		if exp == nil {
@@ -106,6 +169,30 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	armExpiry(d.engine.NextExpiry())
 
+	// 7. Dynamic lid-close debounce timer (1.5s settling window, spec section 4.5.2).
+	var debounceCh <-chan time.Time
+	armDebounce := func(deadline *time.Time) {
+		if deadline == nil {
+			debounceCh = nil
+			return
+		}
+		wait := deadline.Sub(d.clock.Now().UTC())
+		if wait <= 0 {
+			wait = time.Millisecond
+		}
+		debounceCh = d.clock.After(wait)
+	}
+	armDebounce(d.engine.NextLidDebounce())
+
+	reconcileAndSyncTimers := func(source string) {
+		if _, err := d.engine.Reconcile(ctx); err != nil && d.opts.Logger != nil {
+			d.opts.Logger.Printf("%s reconcile warning: %v", source, err)
+		}
+		armExpiry(d.engine.NextExpiry())
+		armDebounce(d.engine.NextLidDebounce())
+		setLidPoll(d.engine.NeedsLidPoll())
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,26 +201,39 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case exp := <-d.expiryUpdateCh:
 			armExpiry(exp)
 
+		case deadline := <-d.debounceUpdateCh:
+			armDebounce(deadline)
+
+		case active := <-d.lidPollUpdateCh:
+			setLidPoll(active)
+
 		case <-expiryCh:
 			expiryCh = nil
-			if _, err := d.engine.Reconcile(ctx); err != nil && d.opts.Logger != nil {
-				d.opts.Logger.Printf("expiry reconcile warning: %v", err)
-			}
-			armExpiry(d.engine.NextExpiry())
+			reconcileAndSyncTimers("expiry")
+
+		case <-debounceCh:
+			debounceCh = nil
+			reconcileAndSyncTimers("lid debounce")
 
 		case _, ok := <-powerCh:
 			if !ok {
 				powerCh = nil
 				continue
 			}
-			if _, err := d.engine.Reconcile(ctx); err != nil && d.opts.Logger != nil {
-				d.opts.Logger.Printf("power event reconcile warning: %v", err)
+			reconcileAndSyncTimers("power event")
+
+		case _, ok := <-lidCh:
+			if !ok {
+				lidCh = nil
+				continue
 			}
+			reconcileAndSyncTimers("lid event")
+
+		case <-lidPollCh:
+			reconcileAndSyncTimers("lid poll")
 
 		case <-ticker.C:
-			if _, err := d.engine.Reconcile(ctx); err != nil && d.opts.Logger != nil {
-				d.opts.Logger.Printf("periodic reconcile warning: %v", err)
-			}
+			reconcileAndSyncTimers("periodic")
 		}
 	}
 }
