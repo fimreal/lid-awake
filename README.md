@@ -51,3 +51,7 @@ go test -race ./...
 # macOS 集成测试（LOCAL_PEERCRED、前台 SIGHUP、--detach 生命周期）
 go test -v -tags=integration ./...
 ```
+
+## License
+
+本项目采用 [MITNC-1.0](LICENSE)（`MIT + NO CLAUDE`）协议发布；非 OSI 开源协议，除 Anthropic 及其关联方外可自由使用、修改、分发、商用。
