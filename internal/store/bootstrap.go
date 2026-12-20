@@ -2,9 +2,12 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"git.epurs.com/multica_agents/lid-awake/internal/core"
 )
@@ -31,7 +34,7 @@ func LoadBootstrap(path string) (core.BootstrapConfig, error) {
 	return cfg, nil
 }
 
-// SaveBootstrap atomically writes the root-private daemon bootstrap configuration.
+// SaveBootstrap atomically writes the root-private daemon bootstrap configuration (spec section 5.2).
 func SaveBootstrap(path string, cfg core.BootstrapConfig) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, BootstrapDirPerm); err != nil {
@@ -79,6 +82,12 @@ func SaveBootstrap(path string, cfg core.BootstrapConfig) error {
 		return fmt.Errorf("rename bootstrap config: %w", err)
 	}
 	cleanup = false
+
+	// Best-effort parent directory fsync.
+	if dirFile, err := os.Open(dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
 	return nil
 }
 
@@ -90,4 +99,65 @@ func RemoveBootstrap(path string) error {
 	dir := filepath.Dir(path)
 	_ = os.Remove(dir) // only removes if empty
 	return nil
+}
+
+// BootstrapDisplayOverrideStore implements core.DisplayOverrideStore backed by daemon.json (spec section 4.5.3 & 5.1).
+type BootstrapDisplayOverrideStore struct {
+	mu   sync.Mutex
+	path string
+}
+
+// NewBootstrapDisplayOverrideStore constructs a DisplayOverrideStore backed by path (typically /var/db/lid-awake/daemon.json).
+func NewBootstrapDisplayOverrideStore(path string) *BootstrapDisplayOverrideStore {
+	if path == "" {
+		path = DefaultBootstrapPath
+	}
+	return &BootstrapDisplayOverrideStore{path: path}
+}
+
+func (s *BootstrapDisplayOverrideStore) LoadDisplayOverride() (bool, *core.DisplaySleepProfile, *core.DisplaySleepProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := LoadBootstrap(s.path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil, nil, nil
+		}
+		return false, nil, nil, err
+	}
+
+	var orig *core.DisplaySleepProfile
+	if cfg.OriginalDisplaySleep != nil {
+		p := cfg.OriginalDisplaySleep.Profile()
+		orig = &p
+	}
+	var pre *core.DisplaySleepProfile
+	if cfg.PreOverrideDisplaySleep != nil {
+		p := *cfg.PreOverrideDisplaySleep
+		pre = &p
+	}
+	return cfg.DisplaySleepOverrideActive, orig, pre, nil
+}
+
+func (s *BootstrapDisplayOverrideStore) SaveDisplayOverride(active bool, preOverride *core.DisplaySleepProfile) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg, err := LoadBootstrap(s.path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Running in uninstalled/dev mode without daemon.json; skip disk persistence.
+			return nil
+		}
+		return err
+	}
+	cfg.DisplaySleepOverrideActive = active
+	if preOverride != nil {
+		p := *preOverride
+		cfg.PreOverrideDisplaySleep = &p
+	} else {
+		cfg.PreOverrideDisplaySleep = nil
+	}
+	return SaveBootstrap(s.path, cfg)
 }

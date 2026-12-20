@@ -1,0 +1,6 @@
+Battery Power:
+ Sleep On Power Button 1
+ lowpowermode         1
+ standby              1
+ displaysleep         5
+ sleep                1

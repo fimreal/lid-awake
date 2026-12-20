@@ -151,6 +151,151 @@ func TestDaemonPowerEventAndExpiryTimer(t *testing.T) {
 	})
 }
 
+type fakeDisplay struct {
+	mu           sync.Mutex
+	current      int
+	profile      core.DisplaySleepProfile
+	setCalls     []int
+	restoreCalls []core.DisplaySleepProfile
+}
+
+func (f *fakeDisplay) GetDisplaySleep(_ context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.current, nil
+}
+func (f *fakeDisplay) GetDisplaySleepProfile(_ context.Context) (core.DisplaySleepProfile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.profile, nil
+}
+func (f *fakeDisplay) SetDisplaySleepAll(_ context.Context, m int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setCalls = append(f.setCalls, m)
+	f.current = m
+	return nil
+}
+func (f *fakeDisplay) RestoreDisplaySleepProfile(_ context.Context, p core.DisplaySleepProfile) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restoreCalls = append(f.restoreCalls, p)
+	f.current = p.AC
+	f.profile = p
+	return nil
+}
+func (f *fakeDisplay) DisplaySleepNow(_ context.Context) error { return nil }
+
+type fakeLocker struct {
+	mu    sync.Mutex
+	calls []int
+}
+
+func (f *fakeLocker) LockImmediate(_ context.Context, uid int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, uid)
+	return nil
+}
+
+type fakeConsole struct{}
+
+func (fakeConsole) ActiveConsoleUID(_ context.Context) (int, bool, error) { return 501, true, nil }
+
+func TestDaemonLidWatcherDebounceAndRestore(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+
+	extFalse := false
+	pwr := &fakePower{}
+	prb := &fakeProbe{snap: core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  95,
+		LidState:        core.LidOpen,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	}}
+	disp := &fakeDisplay{current: 10, profile: core.DisplaySleepProfile{AC: 10, Battery: 5}}
+	locker := &fakeLocker{}
+	lidWatcher := &chanWatcher{ch: make(chan struct{}, 1)}
+
+	eng := core.NewEngine(
+		pwr,
+		prb,
+		realClock{},
+		nil,
+		nil,
+		core.WithDisplayController(disp),
+		core.WithScreenLocker(locker),
+		core.WithConsoleUserResolver(fakeConsole{}),
+		core.WithLidCloseDebounce(80*time.Millisecond),
+	)
+	d := New(eng, realClock{}, Options{
+		SocketPath:        sock,
+		ReconcileInterval: time.Hour,
+		LidPollInterval:   time.Hour,
+		LidWatcher:        lidWatcher,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- d.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+
+	client := ipc.NewClient(sock)
+	waitDaemon(t, 2*time.Second, func() bool {
+		_, err := client.Ping(context.Background())
+		return err == nil
+	})
+
+	if _, err := client.Enable(context.Background(), core.OnAC, ""); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	// Emit lid closed event -> daemon arms 80ms debounce timer -> automatically sets displaysleep=1 and locks!
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  95,
+		LidState:        core.LidClosed,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	})
+	lidWatcher.ch <- struct{}{}
+
+	waitDaemon(t, 2*time.Second, func() bool {
+		locker.mu.Lock()
+		lockCnt := len(locker.calls)
+		locker.mu.Unlock()
+		disp.mu.Lock()
+		setCnt := len(disp.setCalls)
+		disp.mu.Unlock()
+		return lockCnt == 1 && setCnt == 1
+	})
+
+	// Emit lid open event -> restores displaysleep {10, 5}.
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  95,
+		LidState:        core.LidOpen,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	})
+	lidWatcher.ch <- struct{}{}
+
+	waitDaemon(t, 2*time.Second, func() bool {
+		disp.mu.Lock()
+		defer disp.mu.Unlock()
+		return len(disp.restoreCalls) == 1 && disp.restoreCalls[0] == (core.DisplaySleepProfile{AC: 10, Battery: 5})
+	})
+}
+
 func waitDaemon(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

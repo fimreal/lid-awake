@@ -201,6 +201,8 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		{"enable", "--on-battery"},
 		{"enable", "--allow-battery"},
 		{"enable", "--min-battery", "20"},
+		{"enable", "--display-sleep", "1"},
+		{"enable", "--lock-on-lid-close", "on"},
 		{"run", "--for", "1h", "--", "echo", "hi"},
 		{"run", "--on", "battery", "--", "echo", "hi"},
 		{"run", "--detach", "--for", "1h", "--", "echo", "hi"},
@@ -213,6 +215,14 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		{"config", "set", "min-battery", "96"},
 		{"config", "set", "min-battery", "abc"},
 		{"config", "set", "min-battery"},
+		{"config", "set", "display-sleep", "-1"},
+		{"config", "set", "display-sleep", "181"},
+		{"config", "set", "display-sleep", "abc"},
+		{"config", "set", "lock-on-lid-close", "true"},
+		{"config", "set", "lock-on-lid-close", "1"},
+		{"config", "set", "lock-on-lid-close", "ON"},
+		{"config", "set", "lock-on-lid-close", "yes"},
+		{"__lock-screen", "extra-arg"},
 		{"unknown-cmd"},
 	}
 
@@ -236,6 +246,47 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 	// reset -> exit 1 ("暂未开放")
 	if code, _, stderr := runCLI(app, "reset"); code != ExitRuntime || !strings.Contains(stderr, "暂未开放") {
 		t.Fatalf("reset: code=%d stderr=%q", code, stderr)
+	}
+
+	// config set display-sleep & lock-on-lid-close happy paths + config get verification.
+	for _, tc := range []struct {
+		args     []string
+		wantText string
+	}{
+		{[]string{"config", "set", "display-sleep", "0"}, "display-sleep = 0"},
+		{[]string{"config", "set", "display-sleep", "180"}, "display-sleep = 180"},
+		{[]string{"config", "set", "display-sleep", "1"}, "display-sleep = 1"},
+		{[]string{"config", "set", "lock-on-lid-close", "off"}, "lock-on-lid-close = off"},
+		{[]string{"config", "set", "lock-on-lid-close", "on"}, "lock-on-lid-close = on"},
+	} {
+		code, out, stderr := runCLI(app, tc.args...)
+		if code != ExitOK || !strings.Contains(out, tc.wantText) {
+			t.Fatalf("args %v: code=%d out=%q stderr=%q", tc.args, code, out, stderr)
+		}
+	}
+
+	code, cfgOut, stderr := runCLI(app, "config", "get")
+	if code != ExitOK {
+		t.Fatalf("config get: code=%d stderr=%q", code, stderr)
+	}
+	for _, want := range []string{"display_sleep:", "1 分钟", "lock_on_lid_close:", "on"} {
+		if !strings.Contains(cfgOut, want) {
+			t.Fatalf("config get missing %q:\n%s", want, cfgOut)
+		}
+	}
+
+	// Internal __lock-screen command invokes injected LockImmediateFn.
+	called := false
+	app.LockImmediateFn = func() error {
+		called = true
+		return nil
+	}
+	if code, _, stderr := runCLI(app, "__lock-screen"); code != ExitOK || !called {
+		t.Fatalf("__lock-screen success: code=%d called=%v stderr=%q", code, called, stderr)
+	}
+	app.LockImmediateFn = func() error { return os.ErrPermission }
+	if code, _, _ := runCLI(app, "__lock-screen"); code != ExitRuntime {
+		t.Fatalf("__lock-screen failure: code=%d, want 1", code)
 	}
 }
 
@@ -302,6 +353,40 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 	}
 	if report.Guardrails.Thermal.Supported || report.Desired.ActiveLeases == nil {
 		t.Fatalf("unexpected guardrails/leases: %+v", report)
+	}
+	if report.Desired.DisplaySleep != 1 || !report.Desired.LockOnLidClose {
+		t.Fatalf("expected desired display_sleep=1 & lock_on_lid_close=true, got %+v", report.Desired)
+	}
+	if report.Effective.DisplaySleep.State != core.DisplaySleepArmed || report.Effective.LockOnLidClose.State != core.LockStateArmed {
+		t.Fatalf("expected effective armed display_sleep/lock states, got disp=%+v lock=%+v", report.Effective.DisplaySleep, report.Effective.LockOnLidClose)
+	}
+	// Verify new JSON fields are present in raw JSON output (spec section 3.3.5).
+	effMap := raw["effective"].(map[string]any)
+	desMap := raw["desired"].(map[string]any)
+	actMap := raw["actual"].(map[string]any)
+	for _, k := range []string{"display_sleep", "lock_on_lid_close"} {
+		if _, ok := effMap[k]; !ok {
+			t.Fatalf("effective missing key %q", k)
+		}
+		if _, ok := desMap[k]; !ok {
+			t.Fatalf("desired missing key %q", k)
+		}
+	}
+	for _, k := range []string{"display_sleep_minutes", "original_display_sleep", "external_display", "screen_lock_policy"} {
+		if _, ok := actMap[k]; !ok {
+			t.Fatalf("actual missing key %q", k)
+		}
+	}
+
+	// Verify status text renders display-sleep & lock-on-lid-close lines.
+	code, stACText, _ := runCLI(app, "status")
+	if code != ExitOK {
+		t.Fatalf("status on AC code=%d", code)
+	}
+	for _, want := range []string{"合盖后：不会睡眠", "外接屏：", "合盖熄屏：", "合盖锁屏：", "温度保护：不含（MVP 不提供）"} {
+		if !strings.Contains(stACText, want) {
+			t.Fatalf("status text missing %q:\n%s", want, stACText)
+		}
 	}
 }
 

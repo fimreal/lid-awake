@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +28,8 @@ const (
 	ExitRuntime    = 1
 	ExitInvalidArg = 2
 	ExitEnvOrPerm  = 3
+
+	internalLockScreenCmd = "__lock-screen"
 )
 
 // App encapsulates CLI execution with injectable IO and dependencies for clean testing.
@@ -39,10 +42,16 @@ type App struct {
 	LogDir        string
 	Executable    string
 
-	Clock       core.Clock
-	Power       core.PowerController
-	Probe       core.SystemProbe
-	InstallDeps *install.Deps
+	Clock           core.Clock
+	Power           core.PowerController
+	Display         core.DisplayController
+	Probe           core.SystemProbe
+	PolicyProbe     core.ScreenLockPolicyProbe
+	ConsoleUser     core.ConsoleUserResolver
+	ScreenLocker    core.ScreenLocker
+	LidWatcher      core.LidEventWatcher
+	LockImmediateFn func() error
+	InstallDeps     *install.Deps
 }
 
 // NewApp returns an App configured with production defaults.
@@ -52,14 +61,18 @@ func NewApp() *App {
 		sock = ipc.DefaultSocketPath
 	}
 	return &App{
-		Stdin:         os.Stdin,
-		Stdout:        os.Stdout,
-		Stderr:        os.Stderr,
-		SocketPath:    sock,
-		BootstrapPath: store.DefaultBootstrapPath,
-		Clock:         sys.RealClock{},
-		Power:         sys.NewPMSetPowerController(nil),
-		Probe:         sys.NewMacSystemProbe(nil),
+		Stdin:           os.Stdin,
+		Stdout:          os.Stdout,
+		Stderr:          os.Stderr,
+		SocketPath:      sock,
+		BootstrapPath:   store.DefaultBootstrapPath,
+		Clock:           sys.RealClock{},
+		Power:           sys.NewPMSetPowerController(nil),
+		Display:         sys.NewPMSetDisplayController(nil),
+		Probe:           sys.NewMacSystemProbe(nil),
+		PolicyProbe:     sys.NewMacScreenLockPolicyProbe(nil),
+		ConsoleUser:     sys.NewMacConsoleUserResolver(nil),
+		LockImmediateFn: sys.LockScreenImmediate,
 	}
 }
 
@@ -122,6 +135,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdReset(rest)
 	case "daemon":
 		return a.cmdDaemon(ctx, rest)
+	case internalLockScreenCmd:
+		return a.cmdInternalLockScreen(rest)
 	case internalDetachStage1Cmd:
 		return a.cmdDetachStage1(rest)
 	case internalDetachWrapperCmd:
@@ -190,6 +205,12 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 			return ExitInvalidArg
 		case arg == "--min-battery" || strings.HasPrefix(arg, "--min-battery="):
 			_, _ = fmt.Fprintln(a.Stderr, "参数错误：enable 不接受 --min-battery，请使用：lid-awake config set min-battery <pct>")
+			return ExitInvalidArg
+		case arg == "--display-sleep" || strings.HasPrefix(arg, "--display-sleep="):
+			_, _ = fmt.Fprintln(a.Stderr, "参数错误：enable 不接受 --display-sleep，请使用：lid-awake config set display-sleep <分钟>")
+			return ExitInvalidArg
+		case arg == "--lock-on-lid-close" || strings.HasPrefix(arg, "--lock-on-lid-close="):
+			_, _ = fmt.Fprintln(a.Stderr, "参数错误：enable 不接受 --lock-on-lid-close，请使用：lid-awake config set lock-on-lid-close <on|off>")
 			return ExitInvalidArg
 		default:
 			_, _ = fmt.Fprintf(a.Stderr, "参数错误：enable 不支持参数 %q。运行 lid-awake enable --help 查看用法。\n", arg)
@@ -294,27 +315,65 @@ func (a *App) cmdConfig(ctx context.Context, args []string) int {
 			}
 		}
 		if len(rest) != 2 {
-			_, _ = fmt.Fprintln(a.Stderr, "参数错误：用法为 lid-awake config set min-battery <pct>（pct 为 5..95 的整数）。")
+			_, _ = fmt.Fprintln(a.Stderr, "参数错误：用法为 lid-awake config set <min-battery|display-sleep|lock-on-lid-close> <value>。")
 			return ExitInvalidArg
 		}
-		if rest[0] != "min-battery" {
-			_, _ = fmt.Fprintf(a.Stderr, "参数错误：不支持的配置键 %q（仅支持 min-battery）。\n", rest[0])
-			return ExitInvalidArg
-		}
-		pct, err := strconv.Atoi(rest[1])
-		if err != nil || !core.ValidateMinBattery(pct) {
-			_, _ = fmt.Fprintf(a.Stderr, "参数错误：min-battery 必须为 %d..%d 之间的整数，收到 %q。\n",
-				core.MinBatteryLow, core.MinBatteryHigh, rest[1])
-			return ExitInvalidArg
-		}
-
+		key, val := rest[0], rest[1]
 		client := ipc.NewClient(a.socketPath())
-		cfg, err := client.ConfigSetMinBattery(ctx, pct)
-		if err != nil {
-			return a.handleClientError("更新配置失败", err)
+
+		switch key {
+		case ipc.ConfigKeyMinBattery:
+			pct, err := strconv.Atoi(val)
+			if err != nil || !core.ValidateMinBattery(pct) {
+				_, _ = fmt.Fprintf(a.Stderr, "参数错误：min-battery 必须为 %d..%d 之间的整数，收到 %q。例：lid-awake config set min-battery 20\n",
+					core.MinBatteryLow, core.MinBatteryHigh, val)
+				return ExitInvalidArg
+			}
+			cfg, err := client.ConfigSetMinBattery(ctx, pct)
+			if err != nil {
+				return a.handleClientError("更新配置失败", err)
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "已更新 min-battery = %d%%（恢复阈值自动为 %d%%）。\n", cfg.MinBattery, cfg.ResumeBattery)
+			return ExitOK
+
+		case ipc.ConfigKeyDisplaySleep:
+			mins, err := strconv.Atoi(val)
+			if err != nil || !core.ValidateDisplaySleep(mins) {
+				_, _ = fmt.Fprintf(a.Stderr, "参数错误：display-sleep 必须为 %d..%d 之间的整数（单位分钟，0 表示不主动熄灭）。例：lid-awake config set display-sleep 1\n",
+					core.DisplaySleepMin, core.DisplaySleepMax)
+				return ExitInvalidArg
+			}
+			cfg, err := client.ConfigSetDisplaySleep(ctx, mins)
+			if err != nil {
+				return a.handleClientError("更新配置失败", err)
+			}
+			if cfg.DisplaySleep == 0 {
+				_, _ = fmt.Fprintln(a.Stdout, "已更新 display-sleep = 0（不主动熄灭，保留系统现状）。")
+			} else {
+				_, _ = fmt.Fprintf(a.Stdout, "已更新 display-sleep = %d 分钟。\n", cfg.DisplaySleep)
+			}
+			return ExitOK
+
+		case ipc.ConfigKeyLockOnLidClose:
+			if val != "on" && val != "off" {
+				_, _ = fmt.Fprintln(a.Stderr, "参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake config set lock-on-lid-close on")
+				return ExitInvalidArg
+			}
+			cfg, err := client.ConfigSetLockOnLidClose(ctx, val == "on")
+			if err != nil {
+				return a.handleClientError("更新配置失败", err)
+			}
+			if cfg.LockOnLidClose {
+				_, _ = fmt.Fprintln(a.Stdout, "已更新 lock-on-lid-close = on（合盖保活时自动锁屏）。")
+			} else {
+				_, _ = fmt.Fprintln(a.Stdout, "已更新 lock-on-lid-close = off（合盖保活时不自动锁屏）。")
+			}
+			return ExitOK
+
+		default:
+			_, _ = fmt.Fprintf(a.Stderr, "参数错误：不支持的配置键 %q（支持：min-battery、display-sleep、lock-on-lid-close）。\n", key)
+			return ExitInvalidArg
 		}
-		_, _ = fmt.Fprintf(a.Stdout, "已更新 min-battery = %d%%（恢复阈值自动为 %d%%）。\n", cfg.MinBattery, cfg.ResumeBattery)
-		return ExitOK
 
 	default:
 		_, _ = fmt.Fprintf(a.Stderr, "参数错误：未知 config 子命令 %q（仅支持 get / set）。\n", sub)
@@ -369,6 +428,7 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 		PowerSource:     core.PowerUnknown,
 		BatteryPercent:  0,
 		LidState:        core.LidUnknown,
+		ExternalDisplay: nil,
 		ThermalPressure: core.ThermalNominal,
 	}
 	if a.Probe != nil {
@@ -382,6 +442,23 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 			sleepDisabled = sd
 		}
 	}
+	var displaySleepMinutes *int
+	if a.Display != nil {
+		if mins, err := a.Display.GetDisplaySleep(ctx); err == nil {
+			v := mins
+			displaySleepMinutes = &v
+		}
+	}
+	screenLockPolicy := core.ScreenLockPolicy{
+		Mode:         core.ScreenLockUnknown,
+		DelaySeconds: 0,
+	}
+	if a.PolicyProbe != nil {
+		if p, err := a.PolicyProbe.GetScreenLockPolicy(ctx, nil); err == nil && p.Mode != "" {
+			screenLockPolicy = p
+		}
+	}
+
 	reason := core.ReasonDaemonStopped
 	return core.StatusReport{
 		SchemaVersion:       core.SchemaVersion,
@@ -391,23 +468,39 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 			Reason:        &reason,
 			DriftDetected: false,
 			LastDriftAt:   nil,
+			DisplaySleep: core.EffectiveDisplaySleep{
+				Managed:       false,
+				TargetMinutes: core.DefaultDisplaySleep,
+				State:         core.DisplaySleepInactive,
+				DriftDetected: false,
+				LastError:     nil,
+			},
+			LockOnLidClose: core.EffectiveLockOnLidClose{
+				State: core.LockStateInactive,
+			},
 		},
 		Desired: core.DesiredStatus{
-			Enabled:       false,
-			On:            core.OnAC,
-			MinBattery:    core.DefaultMinBattery,
-			ResumeBattery: core.ResumeBattery(core.DefaultMinBattery),
-			ExpiresAt:     nil,
-			ActiveLeases:  []core.Lease{},
+			Enabled:        false,
+			On:             core.OnAC,
+			MinBattery:     core.DefaultMinBattery,
+			ResumeBattery:  core.ResumeBattery(core.DefaultMinBattery),
+			DisplaySleep:   core.DefaultDisplaySleep,
+			LockOnLidClose: core.DefaultLockOnLidClose,
+			ExpiresAt:      nil,
+			ActiveLeases:   []core.Lease{},
 		},
 		Actual: core.ActualStatus{
-			DaemonRunning:   false,
-			StateLoaded:     false,
-			SleepDisabled:   sleepDisabled,
-			PowerSource:     snap.PowerSource,
-			BatteryPercent:  snap.BatteryPercent,
-			LidState:        snap.LidState,
-			ThermalPressure: snap.ThermalPressure,
+			DaemonRunning:        false,
+			StateLoaded:          false,
+			SleepDisabled:        sleepDisabled,
+			DisplaySleepMinutes:  displaySleepMinutes,
+			OriginalDisplaySleep: nil,
+			PowerSource:          snap.PowerSource,
+			BatteryPercent:       snap.BatteryPercent,
+			LidState:             snap.LidState,
+			ExternalDisplay:      snap.ExternalDisplay,
+			ScreenLockPolicy:     screenLockPolicy,
+			ThermalPressure:      snap.ThermalPressure,
 		},
 		Guardrails: core.GuardrailsStatus{
 			LowBatteryPaused: false,
@@ -437,8 +530,10 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 	} else {
 		deps = install.Deps{
 			Power:         a.Power,
+			Display:       a.Display,
 			SocketPath:    a.socketPath(),
 			BootstrapPath: a.bootstrapPath(),
+			Stderr:        a.Stderr,
 		}
 	}
 
@@ -453,7 +548,7 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 	}
 
 	_, _ = fmt.Fprintf(a.Stdout, "后台服务安装并启动成功（用户：%s，状态文件：%s/.lid-awake/state.json）。\n", admin.Username, admin.HomeDir)
-	_, _ = fmt.Fprintln(a.Stdout, "当前默认处于关闭状态（enabled=false）。运行 lid-awake enable 开启合盖防睡。")
+	_, _ = fmt.Fprintln(a.Stdout, "当前默认处于关闭状态（enabled=false；合盖默认熄屏 display-sleep=1 分钟、锁屏 lock-on-lid-close=on）。运行 lid-awake enable 开启合盖防睡。")
 	return ExitOK
 }
 
@@ -473,8 +568,10 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 	} else {
 		deps = install.Deps{
 			Power:         a.Power,
+			Display:       a.Display,
 			SocketPath:    a.socketPath(),
 			BootstrapPath: a.bootstrapPath(),
+			Stderr:        a.Stderr,
 		}
 	}
 
@@ -487,7 +584,7 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 		return ExitRuntime
 	}
 
-	_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠并清理后台服务与状态文件。")
+	_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠与安装前显示睡眠（displaysleep）设置，并清理后台服务与状态文件。")
 	return ExitOK
 }
 
@@ -524,6 +621,24 @@ func (a *App) cmdReset(args []string) int {
 	}
 	_, _ = fmt.Fprintln(a.Stderr, "reset 暂未开放（计划于 v2 提供）；关闭防睡请使用：lid-awake disable")
 	return ExitRuntime
+}
+
+// cmdInternalLockScreen is the restricted internal helper invoked by the root daemon via
+// `launchctl asuser <console_uid> <installed-binary-path> __lock-screen` (spec section 2.1 & 2.3).
+func (a *App) cmdInternalLockScreen(args []string) int {
+	if len(args) > 0 {
+		_, _ = fmt.Fprintln(a.Stderr, "参数错误：__lock-screen 不接受任何外部参数。")
+		return ExitInvalidArg
+	}
+	fn := a.LockImmediateFn
+	if fn == nil {
+		fn = sys.LockScreenImmediate
+	}
+	if err := fn(); err != nil {
+		_, _ = fmt.Fprintf(a.Stderr, "锁屏失败：%v\n", err)
+		return ExitRuntime
+	}
+	return ExitOK
 }
 
 func (a *App) cmdDaemon(ctx context.Context, args []string) int {
@@ -625,13 +740,53 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 	if probe == nil {
 		probe = sys.NewMacSystemProbe(nil)
 	}
+	display := a.Display
+	if display == nil {
+		display = sys.NewPMSetDisplayController(nil)
+	}
+	policyProbe := a.PolicyProbe
+	if policyProbe == nil {
+		policyProbe = sys.NewMacScreenLockPolicyProbe(nil)
+	}
+	consoleUser := a.ConsoleUser
+	if consoleUser == nil {
+		consoleUser = sys.NewMacConsoleUserResolver(nil)
+	}
+	locker := a.ScreenLocker
+	if locker == nil {
+		exePath := a.Executable
+		if exePath == "" {
+			if resolved, err := resolveDaemonExecutable(); err == nil {
+				exePath = resolved
+			}
+		}
+		locker = sys.NewLaunchctlScreenLocker(exePath, nil)
+	}
+	lidWatcher := a.LidWatcher
+	if lidWatcher == nil {
+		lidWatcher = sys.NewLidEventWatcher()
+	}
 
-	engine := core.NewEngine(power, probe, clk, stStore, logger)
+	overrideStore := store.NewBootstrapDisplayOverrideStore(bootstrapPath)
+
+	engine := core.NewEngine(
+		power,
+		probe,
+		clk,
+		stStore,
+		logger,
+		core.WithDisplayController(display),
+		core.WithScreenLocker(locker),
+		core.WithScreenLockPolicyProbe(policyProbe),
+		core.WithConsoleUserResolver(consoleUser),
+		core.WithDisplayOverrideStore(overrideStore),
+	)
 	d := daemon.New(engine, clk, daemon.Options{
 		SocketPath:        socketPath,
 		ReconcileInterval: reconcileInterval,
 		Logger:            logger,
 		PowerWatcher:      sys.NewPowerEventWatcher(),
+		LidWatcher:        lidWatcher,
 	})
 
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -644,6 +799,17 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 	}
 	logger.Printf("lid-awake daemon stopped cleanly")
 	return ExitOK
+}
+
+func resolveDaemonExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		return filepath.Abs(resolved)
+	}
+	return filepath.Abs(exe)
 }
 
 func (a *App) printDaemonUnavailable() {

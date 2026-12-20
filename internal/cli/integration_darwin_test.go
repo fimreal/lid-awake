@@ -271,9 +271,44 @@ func TestDarwinRealSystemProbeReadOnly(t *testing.T) {
 	if snap.LidState != core.LidOpen && snap.LidState != core.LidClosed {
 		t.Fatalf("unexpected real lid state: %v", snap.LidState)
 	}
+	if snap.ExternalDisplay == nil {
+		t.Fatalf("expected non-nil ExternalDisplay on real macOS")
+	}
+
 	pwr := sys.NewPMSetPowerController(nil)
 	if _, err := pwr.GetSleepDisabled(context.Background()); err != nil {
 		t.Fatalf("GetSleepDisabled error: %v", err)
+	}
+
+	disp := sys.NewPMSetDisplayController(nil)
+	if mins, err := disp.GetDisplaySleep(context.Background()); err != nil || mins < 0 {
+		t.Fatalf("GetDisplaySleep = (%d, %v)", mins, err)
+	}
+	if prof, err := disp.GetDisplaySleepProfile(context.Background()); err != nil || prof.AC < 0 || prof.Battery < 0 {
+		t.Fatalf("GetDisplaySleepProfile = (%+v, %v)", prof, err)
+	}
+
+	polProbe := sys.NewMacScreenLockPolicyProbe(nil)
+	pol, err := polProbe.GetScreenLockPolicy(context.Background(), nil)
+	if err != nil || pol.Mode == core.ScreenLockUnknown {
+		t.Fatalf("GetScreenLockPolicy = (%+v, %v)", pol, err)
+	}
+
+	consoleRes := sys.NewMacConsoleUserResolver(nil)
+	if _, _, err := consoleRes.ActiveConsoleUID(context.Background()); err != nil {
+		t.Fatalf("ActiveConsoleUID error: %v", err)
+	}
+}
+
+func TestDarwinSACLockScreenSymbolProbe(t *testing.T) {
+	// Verify login.framework dlopen + SACLockScreenImmediate dlsym without locking screen (spec section 9.2).
+	if err := sys.ProbeSACLockScreenSymbol(); err != nil {
+		t.Fatalf("ProbeSACLockScreenSymbol failed: %v", err)
+	}
+	if os.Getenv("LID_AWAKE_TEST_REAL_LOCK") == "1" {
+		if err := sys.LockScreenImmediate(); err != nil {
+			t.Fatalf("LockScreenImmediate failed: %v", err)
+		}
 	}
 }
 
