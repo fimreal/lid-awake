@@ -1,0 +1,6 @@
+System-wide power settings:
+Currently in use:
+ standby              1
+ hibernatefile        /var/vm/sleepimage
+ sleep                1
+ displaysleep         10

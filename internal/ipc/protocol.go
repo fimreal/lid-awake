@@ -1,0 +1,73 @@
+package ipc
+
+import (
+	"encoding/json"
+
+	"git.epurs.com/multica_agents/lid-awake/internal/core"
+)
+
+const (
+	DefaultSocketPath = "/var/run/lid-awake.sock"
+
+	OpPing         = "ping"
+	OpEnable       = "enable"
+	OpDisable      = "disable"
+	OpStatus       = "status"
+	OpConfigGet    = "config_get"
+	OpConfigSet    = "config_set"
+	OpAcquireLease = "acquire_lease"
+	OpUpdateLease  = "update_lease"
+
+	ErrCodeInvalidArg   = "invalid_argument"
+	ErrCodeUnauthorized = "unauthorized"
+	ErrCodeNotFound     = "not_found"
+	ErrCodeUnknownOp    = "unknown_op"
+	ErrCodeInternal     = "internal_error"
+)
+
+type Request struct {
+	Op      string          `json:"op"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+type Response struct {
+	OK      bool            `json:"ok"`
+	Data    json.RawMessage `json:"data,omitempty"`
+	Code    string          `json:"code,omitempty"`
+	Message string          `json:"message,omitempty"`
+}
+
+type PingResponse struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+}
+
+type EnableRequest struct {
+	On  core.OnPolicy `json:"on"`
+	For string        `json:"for,omitempty"`
+}
+
+type ConfigSetRequest struct {
+	Key   string `json:"key"`
+	Value int    `json:"value"`
+}
+
+type AcquireLeaseRequest struct {
+	PID      int    `json:"pid"`
+	Command  string `json:"command"`
+	Detached bool   `json:"detached"`
+}
+
+type UpdateLeaseRequest struct {
+	LeaseID  string  `json:"lease_id"`
+	ChildPID *int    `json:"child_pid,omitempty"`
+	LogPath  *string `json:"log_path,omitempty"`
+}
+
+// PeerCred represents OS-verified peer credentials on a Unix domain socket.
+type PeerCred struct {
+	UID   uint32
+	GID   uint32
+	PID   int
+	Valid bool
+}

@@ -1,0 +1,3 @@
++-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000112, registered, matched, active, busy 0 (3 ms), retain 156>
+  |   "AppleClamshellState" = No
+  |   "AppleClamshellCausesSleep" = Yes

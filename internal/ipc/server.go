@@ -1,0 +1,367 @@
+package ipc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"git.epurs.com/multica_agents/lid-awake/internal/core"
+	"git.epurs.com/multica_agents/lid-awake/internal/version"
+)
+
+const (
+	SocketPerm = 0o666
+	maxMsgSize = 1024 * 1024 // 1 MiB
+)
+
+// PeerAuthFunc validates peer credentials on every incoming UDS connection.
+type PeerAuthFunc func(cred PeerCred) error
+
+// Server serves JSON-over-UDS requests against a core.Engine (spec section 6).
+type Server struct {
+	socketPath string
+	engine     *core.Engine
+	logger     *log.Logger
+	authFn     PeerAuthFunc
+
+	mu       sync.Mutex
+	listener net.Listener
+	conns    map[net.Conn]struct{}
+	closed   bool
+	wg       sync.WaitGroup
+}
+
+// ServerOption customizes Server behavior.
+type ServerOption func(*Server)
+
+// WithPeerAuth overrides peer credential validation (useful in unit tests).
+func WithPeerAuth(fn PeerAuthFunc) ServerOption {
+	return func(s *Server) {
+		s.authFn = fn
+	}
+}
+
+// NewServer constructs a UDS IPC server.
+func NewServer(socketPath string, engine *core.Engine, logger *log.Logger, opts ...ServerOption) *Server {
+	s := &Server{
+		socketPath: socketPath,
+		engine:     engine,
+		logger:     logger,
+		authFn:     ValidatePeerCred,
+		conns:      make(map[net.Conn]struct{}),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.logger != nil {
+		s.logger.Printf(format, args...)
+	}
+}
+
+// Start binds the Unix domain socket and begins accepting connections.
+func (s *Server) Start(ctx context.Context) error {
+	dir := filepath.Dir(s.socketPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create socket dir %s: %w", dir, err)
+	}
+
+	// Clean up stale socket file if present.
+	if _, err := os.Lstat(s.socketPath); err == nil {
+		if err := os.Remove(s.socketPath); err != nil {
+			return fmt.Errorf("remove stale socket %s: %w", s.socketPath, err)
+		}
+	}
+
+	ln, err := net.Listen("unix", s.socketPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %s: %w", s.socketPath, err)
+	}
+	if err := os.Chmod(s.socketPath, SocketPerm); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(s.socketPath)
+		return fmt.Errorf("chmod socket %s: %w", s.socketPath, err)
+	}
+
+	s.mu.Lock()
+	s.listener = ln
+	s.closed = false
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.acceptLoop(ctx, ln)
+	return nil
+}
+
+// Close stops accepting new connections, closes active connections, and removes the socket file.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	ln := s.listener
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
+	var closeErr error
+	if ln != nil {
+		closeErr = ln.Close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.wg.Wait()
+	_ = os.Remove(s.socketPath)
+	return closeErr
+}
+
+func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
+	defer s.wg.Done()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return
+			}
+			s.logf("accept error: %v", err)
+			continue
+		}
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+
+		s.wg.Add(1)
+		go s.handleConn(ctx, conn)
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+	ownedLeases := make(map[string]struct{})
+	defer func() {
+		// Release all leases bound to this connection on EOF / close / crash (spec section 6).
+		for leaseID := range ownedLeases {
+			s.logf("releasing lease %s on connection close", leaseID)
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if _, err := s.engine.ReleaseLease(releaseCtx, leaseID); err != nil {
+				s.logf("release lease %s error: %v", leaseID, err)
+			}
+			cancel()
+		}
+		_ = conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		s.wg.Done()
+	}()
+
+	cred, err := GetPeerCred(conn)
+	if err != nil {
+		s.logf("peer credential extraction failed: %v", err)
+		_ = writeResponse(conn, Response{
+			OK:      false,
+			Code:    ErrCodeUnauthorized,
+			Message: fmt.Sprintf("peer authentication failed: %v", err),
+		})
+		return
+	}
+	if s.authFn != nil {
+		if err := s.authFn(cred); err != nil {
+			s.logf("peer rejected (uid=%d gid=%d pid=%d): %v", cred.UID, cred.GID, cred.PID, err)
+			_ = writeResponse(conn, Response{
+				OK:      false,
+				Code:    ErrCodeUnauthorized,
+				Message: fmt.Sprintf("unauthorized peer: %v", err),
+			})
+			return
+		}
+	}
+
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 4096), maxMsgSize)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req Request
+		if err := json.Unmarshal(line, &req); err != nil {
+			_ = writeResponse(conn, Response{
+				OK:      false,
+				Code:    ErrCodeInvalidArg,
+				Message: fmt.Sprintf("invalid JSON request: %v", err),
+			})
+			continue
+		}
+
+		resp := s.dispatch(ctx, req, cred, ownedLeases)
+		if err := writeResponse(conn, resp); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, ownedLeases map[string]struct{}) Response {
+	switch req.Op {
+	case OpPing:
+		return okResponse(PingResponse{
+			Status:  "ok",
+			Version: version.Version,
+		})
+
+	case OpEnable:
+		var p EnableRequest
+		if len(req.Payload) > 0 {
+			if err := json.Unmarshal(req.Payload, &p); err != nil {
+				return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid enable payload: %v", err))
+			}
+		}
+		if p.On == "" {
+			p.On = core.OnAC
+		}
+		var dur *time.Duration
+		if p.For != "" {
+			d, err := time.ParseDuration(p.For)
+			if err != nil || d <= 0 {
+				return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid --for duration %q", p.For))
+			}
+			dur = &d
+		}
+		report, err := s.engine.Enable(ctx, p.On, dur)
+		if err != nil {
+			return mapEngineError(err)
+		}
+		return okResponse(report)
+
+	case OpDisable:
+		report, err := s.engine.Disable(ctx)
+		if err != nil {
+			return mapEngineError(err)
+		}
+		return okResponse(report)
+
+	case OpStatus:
+		report, err := s.engine.Status(ctx)
+		if err != nil {
+			// Status still returns the report if available; log error.
+			s.logf("status reconcile error: %v", err)
+		}
+		return okResponse(report)
+
+	case OpConfigGet:
+		return okResponse(s.engine.ConfigGet())
+
+	case OpConfigSet:
+		var p ConfigSetRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid config_set payload: %v", err))
+		}
+		if p.Key != "min-battery" {
+			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("unsupported config key %q (only min-battery is supported)", p.Key))
+		}
+		cfg, err := s.engine.ConfigSetMinBattery(ctx, p.Value)
+		if err != nil {
+			return mapEngineError(err)
+		}
+		return okResponse(cfg)
+
+	case OpAcquireLease:
+		var p AcquireLeaseRequest
+		if len(req.Payload) > 0 {
+			if err := json.Unmarshal(req.Payload, &p); err != nil {
+				return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid acquire_lease payload: %v", err))
+			}
+		}
+		// Prefer OS-verified peer PID (LOCAL_PEERPID) for audit and security.
+		pid := cred.PID
+		if pid <= 0 {
+			pid = p.PID
+		}
+		res, err := s.engine.AcquireLease(ctx, pid, p.Command, p.Detached)
+		if err != nil {
+			// Ensure lease is not kept if reconcile failed on acquire.
+			if res.LeaseID != "" {
+				_, _ = s.engine.ReleaseLease(ctx, res.LeaseID)
+			}
+			return mapEngineError(err)
+		}
+		ownedLeases[res.LeaseID] = struct{}{}
+		return okResponse(res)
+
+	case OpUpdateLease:
+		var p UpdateLeaseRequest
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid update_lease payload: %v", err))
+		}
+		if _, ok := ownedLeases[p.LeaseID]; !ok {
+			return errResponse(ErrCodeUnauthorized, fmt.Sprintf("lease %q is not owned by this connection", p.LeaseID))
+		}
+		if err := s.engine.UpdateLease(p.LeaseID, p.ChildPID, p.LogPath); err != nil {
+			return mapEngineError(err)
+		}
+		return Response{OK: true}
+
+	default:
+		return errResponse(ErrCodeUnknownOp, fmt.Sprintf("unknown op %q", req.Op))
+	}
+}
+
+func okResponse(data any) Response {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return errResponse(ErrCodeInternal, fmt.Sprintf("marshal response: %v", err))
+	}
+	return Response{OK: true, Data: raw}
+}
+
+func errResponse(code, msg string) Response {
+	return Response{OK: false, Code: code, Message: msg}
+}
+
+func mapEngineError(err error) Response {
+	switch {
+	case errors.Is(err, core.ErrInvalidArg):
+		return errResponse(ErrCodeInvalidArg, err.Error())
+	case errors.Is(err, core.ErrLeaseNotFound):
+		return errResponse(ErrCodeNotFound, err.Error())
+	default:
+		return errResponse(ErrCodeInternal, err.Error())
+	}
+}
+
+func writeResponse(conn net.Conn, resp Response) error {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	_, err = conn.Write(b)
+	return err
+}
