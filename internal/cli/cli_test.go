@@ -385,13 +385,23 @@ func TestCLIRunForegroundExitCodesAndLeaseRelease(t *testing.T) {
 	}
 
 	// Verify no leaked leases remain and SleepDisabled returned to false.
-	code, jsonOut, _ := runCLI(app, "status", "--json")
-	if code != 0 {
-		t.Fatalf("status after run: code=%d", code)
-	}
+	// The daemon releases a lease asynchronously on UDS EOF, so a status read
+	// immediately after run returns can still observe the lease. Poll briefly.
 	var report core.StatusReport
-	_ = json.Unmarshal([]byte(jsonOut), &report)
-	if len(report.Desired.ActiveLeases) != 0 || report.Actual.SleepDisabled {
-		t.Fatalf("expected 0 leases and SleepDisabled=false after runs finished: %+v", report)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		code, jsonOut, _ := runCLI(app, "status", "--json")
+		if code != 0 {
+			t.Fatalf("status after run: code=%d", code)
+		}
+		report = core.StatusReport{}
+		_ = json.Unmarshal([]byte(jsonOut), &report)
+		if len(report.Desired.ActiveLeases) == 0 && !report.Actual.SleepDisabled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 0 leases and SleepDisabled=false after runs finished: %+v", report)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }

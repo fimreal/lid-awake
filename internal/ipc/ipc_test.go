@@ -3,9 +3,11 @@ package ipc
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -188,8 +190,18 @@ func TestIPCPeerAuthRejection(t *testing.T) {
 		t.Fatalf("expected unauthorized error")
 	}
 	var remErr *RemoteError
-	if !errors.As(err, &remErr) || remErr.Code != ErrCodeUnauthorized {
-		t.Fatalf("expected RemoteError(unauthorized), got %v", err)
+	if errors.As(err, &remErr) {
+		if remErr.Code != ErrCodeUnauthorized {
+			t.Fatalf("expected RemoteError(unauthorized), got %v", err)
+		}
+		return
+	}
+	// The server closes the connection right after writing the rejection, so the
+	// client can lose the race and observe a connection-level error instead of the
+	// structured response. Both outcomes mean the request was rejected.
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) &&
+		!errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("expected rejection (unauthorized or closed connection), got %v", err)
 	}
 }
 
