@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
-- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214
+- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖）
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -35,9 +35,10 @@
 ### 1.3 范围与不做项
 
 **当前规格包含**：
-- 核心命令：`enable`、`disable`、`run`、`status`、`config get`、`config set <min-battery|display-sleep|lock-on-lid-close>`、`install`、`uninstall`、`help`、`version`。
+- 核心命令：`enable`、`disable`、`run`、`lease list`、`lease stop`、`status`、`config get`、`config set <min-battery|display-sleep|lock-on-lid-close>`、`install`、`uninstall`、`help`、`version`。
 - 架构：单二进制双角色（root LaunchDaemon + 非特权 CLI，经 UDS 通信），运行期免密。
-- 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配）；`enable --for` 绝对到期时间；`run` 租约仅存内存不干扰持久策略、基于 UDS EOF 防崩溃残留，并支持 `--detach` 脱离终端后台运行（SSH 断开不丢失租约）。
+- 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配，全局生效）；`enable --for` 绝对到期时间；`run` 租约仅存内存不干扰持久策略、基于 UDS EOF 防崩溃残留，并支持 `--detach` 脱离终端后台运行（SSH 断开不丢失租约）。
+- `run` 租约管理与租约级策略覆盖：提供 `lease list [--json]` 与 `lease stop <lease_id>` 作为活跃租约的一等观测与停止入口（基于 `LOCAL_PEERCRED` 校验归属，仅允许本人或 `root` 停止，释放租约并终止对应 wrapper/子进程）；支持 `run` 在 `--` 前通过 `--on ac|battery`、`--display-sleep <0..180>`、`--lock-on-lid-close on|off` 声明租约级策略覆盖，在统一状态机中与全局策略和多租约按“更激进”规则合并求值，租约结束/UDS EOF 时随租约回收，不修改全局 `state.json`。
 - 合盖自动熄屏与锁屏（默认开启，可配置、可关闭）：合盖 `open → closed` 边沿检测与防抖、独立 `displaysleep` 控屏（默认 `1` 分钟，`0` = 不主动熄灭保留现状）、`SACLockScreenImmediate` 锁屏（默认 `on`）与 `pmset displaysleepnow` 失败回退、外接显示器自动跳过保护、卸载时连同 `disablesleep` 一并还原安装前 `displaysleep`。
 - 分发：Homebrew tap 为主，`go install` 作为开发者构建方式。
 
@@ -46,7 +47,7 @@
 - `upgrade` 自更新实现（保留命令名，调用时明确提示「暂未开放」）。
 - 登录时自动开启防睡（仅在用户曾显式 `enable` 且未过期时由 daemon 开机恢复）。
 - 温度护栏实现（推迟至 v1.1；状态机与 `status --json` 中预留扩展点，并在 `help` / `status` 中明确声明「不含温度保护」）。
-- `run` 的租约级电源/熄屏/锁屏覆盖参数（推迟至 v1.1）。
+- 新增运行模式（如 auto/continuous/limited）或 Agent 活动感知（现有 `enable` / `enable --for` / `run` 三种生命周期已覆盖主要场景；Agent 活动感知留作远期探索）。
 - 菜单栏 GUI（后续复用同一 daemon 与 UDS 协议）。
 - 独立签名的 release 二进制安装包（需 Apple Developer ID 签名与 Notarization，留待后续）。
 
@@ -60,16 +61,16 @@
 
 | 角色 | 运行身份 | 入口 | 职责 |
 |---|---|---|---|
-| **Daemon** | `root`（LaunchDaemon） | `lid-awake daemon` | 维护持久状态、管理活跃 `run` 租约、监听电源/电量与盒盖变化、执行状态机对账、调用 `pmset -a disablesleep` / `pmset displaysleep`，并在合盖边沿通过 `launchctl asuser <uid>` 触发锁屏 |
-| **CLI 客户端** | 当前非特权用户 | `lid-awake <cmd>` | 解析参数、通过 UDS 与 daemon 通信、展示状态；执行 `run` 时在本地以当前用户身份拉起并管理子进程 |
+| **Daemon** | `root`（LaunchDaemon） | `lid-awake daemon` | 维护持久状态、管理活跃 `run` 租约（含租约级策略与按 `lease_id` 停止并终止 wrapper/子进程）、监听电源/电量与盒盖变化、执行状态机对账、调用 `pmset -a disablesleep` / `pmset displaysleep`，并在合盖边沿通过 `launchctl asuser <uid>` 触发锁屏 |
+| **CLI 客户端** | 当前非特权用户 | `lid-awake <cmd>` | 解析参数、通过 UDS 与 daemon 通信、展示状态与管理租约（`lease list` / `lease stop`）；执行 `run` 时在本地以当前用户身份拉起并管理子进程 |
 | **内部锁屏辅助入口** | 当前活跃控制台用户（由 daemon 通过 `launchctl asuser <uid>` 拉起） | `lid-awake __lock-screen` | 仅在用户图形会话内通过 `dlopen`/`dlsym` 调用 `SACLockScreenImmediate` 立即锁屏并退出，不接受任何外部命令参数 |
 
 ```
 +---------------------------+        JSON-over-UDS         +---------------------------------------+
 |  非特权 CLI (当前用户)      | <=========================>  |  lid-awake daemon (root)              |
 |  - enable/disable/status  |   /var/run/lid-awake.sock    |  - LOCAL_PEERCRED UID 校验             |
-|  - config get/set         |   (run 使用长连接维持租约)     |  - StateStore (state.json)            |
-|  - run: 本地拉起子进程      |                              |  - Reconcile & Lid-Action 状态机       |
+|  - config / lease list|stop|   (run 使用长连接维持租约)     |  - StateStore (state.json)            |
+|  - run: 本地拉起子进程      |                              |  - Reconcile & 策略合并 / Lid 状态机    |
 +---------------------------+                              |  - PowerController (pmset disablesleep|
             |                                              |                     & displaysleep)   |
             v                                              |  - SystemProbe (ioreg/pmset/displays/ |
@@ -100,7 +101,10 @@
 
 ### 2.3 安全边界
 
-1. **调用方鉴权**：daemon 监听 `/var/run/lid-awake.sock`（socket 权限 `0666` 或同组可写，由 daemon 启动时创建并清理陈旧 socket 文件），每次连接通过 `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` 获取并校验调用方有效 UID/GID，记录对端 PID（通过 `LOCAL_PEERPID`）用于租约追踪与审计。仅接受本地有效用户（UID `0` 或系统常规登录用户，拒绝匿名/无效凭证）。
+1. **调用方鉴权与租约归属隔离**：
+   - daemon 监听 `/var/run/lid-awake.sock`（socket 权限 `0666` 或同组可写，由 daemon 启动时创建并清理陈旧 socket 文件），每次连接通过 `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` 获取并校验调用方有效 UID/GID，通过 `LOCAL_PEERPID` 获取对端 PID 用于租约追踪与审计。仅接受本地有效用户（UID `0` 或系统常规登录用户，拒绝匿名/无效凭证及 `nobody`）。
+   - 租约创建（`acquire_lease`）时，daemon 仅以内核验证的 `cred.UID` 记录该租约的 `owner_uid`（绝不信任客户端 payload 自报），并在 `lease_stop` 时严格强制归属校验：**仅允许 `cred.UID == lease.owner_uid`（租约归属用户本人）或 `cred.UID == 0`（`root`）停止该租约**，非本用户请求一律拒绝（IPC `forbidden`，CLI 退出码 `3`）。
+   - daemon 按 `lease_stop` 终止目标 wrapper/子进程时，发送信号前必须校验目标进程存在且其进程属主 UID 与 `lease.owner_uid` 一致（防止极端情况下的 PID 复用误杀无关系统或他人进程）。
 2. **禁止提权执行任意命令**：
    - daemon **绝不**接受或执行客户端发来的任意命令字符串。无论是前台 `lid-awake run -- <cmd>` 还是后台 `lid-awake run --detach -- <cmd>`，子进程均必须由非特权 CLI 进程（`--detach` 时为 CLI 经 double-fork + setsid 脱离终端后的后台 wrapper 进程）直接启动，完全继承当前用户的 UID、环境变量与工作目录。
    - daemon 通过 `launchctl asuser <console_uid>` 跨会话执行锁屏或查询系统锁屏策略时，**仅允许执行硬编码的固定命令**：
@@ -118,7 +122,9 @@
 ```text
 lid-awake enable [--on ac|battery] [--for <duration>]
 lid-awake disable
-lid-awake run [--detach] -- <cmd> [args...]
+lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
+lid-awake lease list [--json]
+lid-awake lease stop <lease_id>
 lid-awake status [--json]
 lid-awake config get
 lid-awake config set min-battery <pct>
@@ -140,7 +146,7 @@ lid-awake upgrade                  # 保留命令名，MVP 报「暂未开放」
 3. **内容结构要求**：每个命令的 help 必须包含「**一行作用说明 + 至少一个典型使用示例**」。
 4. **必须写死的三句提示**：以下三项核心语义必须在对应 help 文案中显式出现，不得省略：
    - `--for` 不传 = 一直生效直到 `disable`
-   - `run` 不能带 `--for`（也不接受 `--on`）
+   - `run` 不能带 `--for`（定时保活请使用 `enable --for`；租约级策略可用 `--on` / `--display-sleep` / `--lock-on-lid-close`）
    - 不含温度保护（MVP 不提供温度护栏）
 5. **`--on battery` 语义防误读**：`enable --help` 必须明确写明 `battery` 表示「**插电和电池供电都生效**」（即「电池供电也生效」），避免用户误读为「仅电池生效、插电反而关闭」。
 6. **合盖熄屏/锁屏默认行为说明**：`enable --help` 与 `config --help` 需清晰说明保活期间合盖默认会自动熄屏（`display-sleep=1` 分钟）并锁屏（`lock-on-lid-close=on`），且可通过 `config set` 调整或关闭。
@@ -169,7 +175,7 @@ Flags:
 
 说明:
   - --for 不传 = 一直生效直到 disable。
-  - run 不能带 --for（也不能带 --on），定时保活请使用 enable --for。
+  - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖熄屏与锁屏默认开启，可通过 lid-awake config set display-sleep / lock-on-lid-close 调整或关闭。
   - 当前版本不含温度保护。
 ```
@@ -177,25 +183,54 @@ Flags:
 #### `lid-awake run --help` 规范示例
 
 ```text
-lid-awake run [--detach] -- <cmd> [args...]
+lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
   在指定命令运行期间保持合盖不睡眠，命令结束或异常终止后自动释放保活。
   子进程以当前用户身份运行；默认前台执行，传 --detach 可脱离终端后台运行。
+  可通过租约级 flag 为本次任务临时覆盖供电、合盖熄屏或锁屏策略，任务结束后自动回收，不修改全局配置。
 
 Flags:
-  --detach      后台模式：脱离控制终端（SSH 注销/终端关闭不中断任务与保活），
-                stdout/stderr 写入 ~/.lid-awake/logs/run-<lease_id>.log
-  -h, --help    显示帮助信息
+  --detach                        后台模式：脱离控制终端（SSH 注销/终端关闭不中断任务与保活），
+                                  stdout/stderr 写入 ~/.lid-awake/logs/run-<lease_id>.log
+  --on <ac|battery>               仅本次租约的供电生效条件（默认继承全局配置）
+                                    ac       仅接电源时生效
+                                    battery  插电和电池供电都生效（仍受全局低电量护栏保护）
+  --display-sleep <0..180>        仅本次租约的合盖熄屏时长（分钟，0 = 不主动熄灭；默认继承全局配置）
+  --lock-on-lid-close <on|off>    仅本次租约合盖时是否自动锁屏（默认继承全局配置）
+  -h, --help                      显示帮助信息
 
 示例:
   lid-awake run -- make -j8
-  lid-awake run -- rsync -av ./data remote:/backup
+  lid-awake run --on battery --display-sleep 0 -- make -j8
   lid-awake run --detach -- rsync -av ./data remote:/backup
+  lid-awake run --detach --on battery --lock-on-lid-close off -- ./long-job.sh
 
 说明:
-  - run 仅申请内存临时租约，不修改已 enable 的持久策略。
-  - run 不能带 --for 或 --on（误带返回退出码 2）；受当前全局供电/电量及合盖熄屏/锁屏配置约束。
+  - run 仅申请内存临时租约，不修改 ~/.lid-awake/state.json 中的持久策略。
+  - run 不能带 --for（误带返回退出码 2），定时保活请使用 enable --for。
+  - 低电量护栏（min-battery）始终全局生效；未传租约级 flag 时继承全局配置。
+  - 活跃租约可通过 lid-awake lease list 查看、lid-awake lease stop <lease_id> 停止。
   - 当前版本不含温度保护。
+```
+
+#### `lid-awake lease --help` 规范示例
+
+```text
+lid-awake lease <list|stop> [args...]
+
+  查看或停止当前活跃的 run 保活租约。
+
+子命令:
+  lease list [--json]      列出当前活跃的 run 租约（含 PID、日志路径与租约级策略覆盖）
+  lease stop <lease_id>    按 lease_id 释放指定租约并终止对应 wrapper/子进程
+
+示例:
+  lid-awake lease list
+  lid-awake lease list --json
+  lid-awake lease stop lease-2
+
+说明:
+  - lease stop 仅允许停止当前用户自己的租约（或由 root 执行）。
 ```
 
 #### `lid-awake config --help` 规范示例
@@ -277,23 +312,31 @@ lid-awake config <get|set> [key] [value]
 
 - **参数校验失败**：非整数、越界、非法枚举或未知键均返回退出码 `2`，stderr 给出明确合法值与示例命令。
 
-#### 3.3.4 `lid-awake run [--detach] -- <cmd> [args...]`
+#### 3.3.4 `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]`
 
-- **作用**：在子进程运行期间向 daemon 申请临时防睡租约（lease），子进程结束后自动释放。
+- **作用**：在子进程运行期间向 daemon 申请临时防睡租约（lease），可选携带租约级策略覆盖，子进程结束后自动释放并回收该租约策略。
 - **与 `enable` 持久策略的隔离**：
-  - `run`（无论前台还是 `--detach`）只向 daemon 申请一个**仅存内存、不落盘**的临时租约，**绝不修改** `enable` 写入的持久策略（`state.Enabled`、`state.On`、`state.ExpiresAt`、`state.MinBattery`、`state.DisplaySleep`、`state.LockOnLidClose`）。
-  - 在状态求值 `want_awake = (policy_active || has_active_leases) && guardrails_pass` 中，持久策略与 `run` 租约是独立的逻辑或关系。
-  - **与合盖熄屏/锁屏的联动**：只要存在活跃 `run` 租约且护栏通过（`want_awake == true`），即便持久策略 `enabled == false`，合盖同样受全局 `display_sleep` 与 `lock_on_lid_close` 保护；当所有租约释放且持久策略未生效（`want_awake == false`）时，daemon 立即还原 `displaysleep` 并置 `disablesleep 0`。
-  - 租约释放后，既有持久策略原样保留：未传 `--for` 的策略继续一直生效直到显式 `disable`；传了 `--for` 的策略继续按原 `expires_at` 生效直至到期。
-  - `status` 同时展示持久策略状态与活跃租约数/详情。
+  - `run`（无论前台还是 `--detach`，无论是否携带租约级策略 flag）只向 daemon 申请一个**仅存内存、不落盘**的临时租约，**绝不修改** `enable` 写入的持久策略（`state.Enabled`、`state.On`、`state.ExpiresAt`、`state.MinBattery`、`state.DisplaySleep`、`state.LockOnLidClose`）。
+  - 在状态求值 `want_awake = (policy_active || has_active_leases) && guardrails_pass` 中，持久策略与各活跃 `run` 租约作为独立需求源统一参与求值，详见 4.1 节。
+  - **租约级策略覆盖与继承规则**：
+    - `--on <ac|battery>`：仅覆写本租约的供电生效条件（`ac` 仅插电、`battery` 插电及电池均生效）。未指定时继承全局 `state.On`。
+    - `--display-sleep <0..180>`：仅覆写本租约的合盖显示睡眠分钟数（`0` 表示本租约不主动熄灭，与 `config set display-sleep` 语义及范围一致）。未指定时继承全局 `state.DisplaySleep`。
+    - `--lock-on-lid-close <on|off>`：仅覆写本租约合盖时是否自动锁屏（严格小写 `on` | `off`，与 `config set lock-on-lid-close` 语义一致）。未指定时继承全局 `state.LockOnLidClose`。
+    - **动态继承**：未指定的租约级字段在内存中保持 `null`（未覆盖），每次 `Reconcile` 时动态读取全局 `state.json` 对应字段；显式指定的字段固定为租约值，不受后续全局 `config set` / `enable` 变更影响。
+    - **全局护栏边界**：低电量滞回护栏（`min_battery` / `resume_battery`）与未来温度护栏始终**全局生效**，不可通过 `run` 租约绕过或覆盖。`--lock-on-lid-close` 触发时仍沿用既有 root daemon → `launchctl asuser <console_uid>` → `__lock-screen`（`SACLockScreenImmediate`）+ 失败回退链路，安全边界不变。
+    - **自动回收**：子进程退出、`lease stop` 停止或 UDS EOF 断开时，该租约及其策略覆盖立即从内存移除并触发 `Reconcile`；既有持久策略原样保留（未传 `--for` 的策略继续一直生效直到显式 `disable`；传了 `--for` 的策略继续按原 `expires_at` 生效直至到期）。
+  - **与合盖熄屏/锁屏的联动**：只要 `want_awake == true`，合盖熄屏与锁屏的有效条件由当前供电条件满足的持久策略（若 `policy_active`）与所有活跃租约按 4.1.2 节合并规则共同决定；当所有租约释放且持久策略未生效（`want_awake == false`）时，daemon 立即还原 `displaysleep` 并置 `disablesleep 0`。
+  - `status` 与 `lease list` 均展示活跃租约详情及各租约携带的策略覆盖字段。
 - **参数校验**：
-  - 在 `--` 之前仅接受 `--detach`（及 `-h` / `--help`）；**不接受** `--on`、`--for` 或任何其他业务 flag，误带返回退出码 `2` 并给出明确提示。
+  - 在 `--` 之前仅接受 `--detach`、`--on <ac|battery>`、`--display-sleep <0..180>`、`--lock-on-lid-close <on|off>`（均支持 `--flag value` 与 `--flag=value` 写法）以及 `-h` / `--help`。
+  - **仍不接受 `--for`**（误带返回退出码 `2`，提示定时保活请使用 `lid-awake enable --for <duration>`）；也不接受 `--min-battery`、已废弃别名（如 `--duration`/`--on-battery`/`--allow-battery`）或其他未知 flag，误带返回退出码 `2`。
+  - 租约级 flag 值非法（如 `--on foo`、`--display-sleep -1` / `181` / `abc`、`--lock-on-lid-close true` / `1`）均返回退出码 `2` 并给出合法范围与示例。
   - 必须提供 `--` 及至少一个可执行命令参数；缺少命令时返回退出码 `2`。
 - **前台默认模式（未传 `--detach`）与 `SIGHUP` 语义**：
-  1. CLI 与 daemon 建立 UDS 长连接，发送 `acquire_lease` 请求（附带客户端 PID、命令摘要、`detached: false`）。
-  2. daemon 校验 peer 凭证后登记该 lease（仅存内存，不落盘），触发 reconcile，返回 `lease_acquired`（含 `lease_id` 及当前是否受护栏限制的状态信息；若当前因 `on-battery`/`low-battery` 暂未生效，CLI 向 stderr 打印一行非阻塞警告，仍继续执行子进程）。
+  1. CLI 与 daemon 建立 UDS 长连接，发送 `acquire_lease` 请求（附带客户端 PID、命令摘要、`detached: false` 以及可选的租约 `policy` 覆盖字段）。
+  2. daemon 校验 peer 凭证后登记该 lease（记录内核验证的 `owner_uid`、PID 与 `policy`，仅存内存不落盘），触发 reconcile，返回 `lease_acquired`（含 `lease_id` 及当前是否受护栏限制的状态信息；若当前因 `on-battery`/`low-battery` 暂未生效，CLI 向 stderr 打印一行非阻塞警告，仍继续执行子进程）。
   3. CLI 以当前用户身份启动 `<cmd> [args...]`，直连当前进程的 `stdin`/`stdout`/`stderr`。
-  4. 信号处理：CLI 捕获 `SIGINT`、`SIGTERM` 并转发给子进程，等待子进程退出。**前台模式不忽略 `SIGHUP`**：当终端关闭或 SSH 会话注销时，前台 CLI 收到 `SIGHUP` 终止（并结束前台会话），UDS 连接随之断开（EOF），daemon 立即回收该 lease 并执行 reconcile；此时若无持久策略或其他活跃租约，合盖将恢复睡眠并还原 `displaysleep`。需要跨 SSH 注销/断网保活的场景必须显式使用 `--detach`。
+  4. 信号处理：CLI 捕获 `SIGINT`、`SIGTERM` 并转发给子进程，等待子进程退出。**前台模式不忽略 `SIGHUP`**：当终端关闭或 SSH 会话注销时，前台 CLI 收到 `SIGHUP` 终止（并结束前台会话），UDS 连接随之断开（EOF），daemon 立即回收该 lease（及其租约级策略）并执行 reconcile；此时若无持久策略或其他活跃租约，合盖将恢复睡眠并还原 `displaysleep`。需要跨 SSH 注销/断网保活的场景必须显式使用 `--detach`。
   5. 子进程退出后，CLI 主动关闭 UDS 连接释放租约，并退出：
      - 子进程正常退出：透传其退出码（`0..255`）。
      - 子进程被信号 `S` 终止：按 POSIX 约定返回 `128 + S`。
@@ -301,17 +344,19 @@ lid-awake config <get|set> [key] [value]
   - **进程脱离与安全边界**：
     - CLI 层通过 **double-fork + `setsid()`** 脱离控制终端（忽略 `SIGHUP`，将 `stdin` 重定向至 `/dev/null`），生成常驻后台的非特权 CLI wrapper 进程，由该 wrapper 保持与 daemon 的 UDS 长连接与 lease，并在本地以当前用户身份拉起并等待 `<cmd> [args...]`。
     - **安全边界不变**：daemon **绝不**替客户端执行任意命令；子进程仍完全由非特权 CLI 进程以当前用户的 UID、环境变量与工作目录启动。
-    - （Go 实现说明：由于 Go 运行时为多线程模型，double-fork + setsid 应通过重新 exec 自身内部入口配合 `SysProcAttr{Setsid: true}` 实现，避免多线程进程直接裸调 `fork()` 引发死锁，对外保持与标准 double-fork + setsid 等价的脱离控制终端语义。）
+    - （Go 实现说明：由于 Go 运行时为多线程模型，double-fork + setsid 应通过重新 exec 自身内部入口配合 `SysProcAttr{Setsid: true}` 实现，避免多线程进程直接裸调 `fork()` 引发死锁，对外保持与标准 double-fork + setsid 等价的脱离控制终端语义；若用户传入了租约级策略 flag，stage1/wrapper 内部启动参数需完整透传这些策略参数，使后台 wrapper 在 `acquire_lease` 时提交相同策略。）
   - **日志重定向**：
     - 后台子进程的 `stdout` 与 `stderr` 统一重定向至日志文件，默认路径：`~/.lid-awake/logs/run-<lease_id>.log`（其中 `~` 为当前执行用户家目录；目录 `~/.lid-awake/logs` 权限 `0700`，日志文件权限 `0600`）。
-    - 日志首行写入本次任务元数据（`lease_id`、`wrapper_pid`、`child_pid`、`command`、`started_at`），随后记录子进程完整输出。
+    - 日志首行写入本次任务元数据（`lease_id`、`wrapper_pid`、`child_pid`、`command`、`started_at`，有策略覆盖时一并记录），随后记录子进程完整输出。
   - **PID / Lease 标识记录与启动返回**：
-    - 后台 wrapper 建立 UDS 长连接并完成 `acquire_lease`（`detached: true`）取得 `lease_id` 后，打开日志文件、以当前用户身份启动 `<cmd> [args...]`，随后通过同一 UDS 连接发送 `update_lease` 上报 `child_pid` 与 `log_path`。
-    - 全部就绪后，原前台 CLI 向 stdout 输出启动摘要（包含 `lease_id`、wrapper PID、子进程 PID、日志路径及查看/停止命令），并立即以退出码 `0` 返回。
+    - 后台 wrapper 建立 UDS 长连接并完成 `acquire_lease`（`detached: true` 及可选 `policy`）取得 `lease_id` 后，打开日志文件、以当前用户身份启动 `<cmd> [args...]`，随后通过同一 UDS 连接发送 `update_lease` 上报 `child_pid` 与 `log_path`。
+    - 全部就绪后，原前台 CLI 向 stdout 输出启动摘要（包含 `lease_id`、wrapper PID、子进程 PID、策略覆盖摘要（若有）、日志路径及查看/停止命令），并立即以退出码 `0` 返回。
     - PID 与 lease 标识由 daemon 内存中的活跃租约表实时维护（不落盘，避免跨重启残留过期记录），伴随 UDS 连接生命周期自动清理。
   - **查看与停止方式**：
-    - 查看活跃任务（含 `lease_id`、wrapper PID、子进程 PID、命令与日志路径）：
+    - 查看活跃任务（含 `lease_id`、wrapper PID、子进程 PID、命令、日志路径与策略覆盖）：
       ```text
+      lid-awake lease list
+      lid-awake lease list --json
       lid-awake status
       lid-awake status --json
       ```
@@ -319,15 +364,15 @@ lid-awake config <get|set> [key] [value]
       ```text
       tail -f ~/.lid-awake/logs/run-<lease_id>.log
       ```
-    - 停止后台任务并释放租约（向 wrapper PID 发送 `SIGTERM`，wrapper 转发信号给子进程、待其退出后关闭 UDS 释放租约）：
+    - 停止后台任务并释放租约（推荐一等命令，详见 3.3.8 节）：
       ```text
-      kill <wrapper_pid>
+      lid-awake lease stop <lease_id>
       ```
-      若子进程无响应，可执行 `kill -9 <wrapper_pid> <child_pid>`；内核关闭 wrapper 的 UDS 连接后，daemon 立即通过 EOF 回收租约并 reconcile。
+      亦支持直接向 wrapper PID 发送信号（`kill <wrapper_pid>`，wrapper 转发信号给子进程、待其退出后关闭 UDS 释放租约）；若子进程无响应，可执行 `kill -9 <wrapper_pid> <child_pid>`，内核关闭 wrapper 的 UDS 连接后，daemon 立即通过 EOF 回收租约并 reconcile。
 - **异常与防残留保证**：
   - UDS EOF 回收兜底对前台与 `--detach` 模式同样生效：若前台 CLI 或 `--detach` wrapper 被 `SIGKILL` 强杀、终端窗口异常关闭或进程崩溃，操作系统内核会立即关闭该 UDS 连接。
-  - daemon 读到连接 EOF 后立即移除对应 lease 并执行 reconcile，若无其他生效策略或租约，立即还原 `displaysleep` 并置 `pmset -a disablesleep 0`。
-- **并发**：支持同时运行多个 `lid-awake run`（前台与 `--detach` 可任意混跑），每个进程持有独立 UDS 连接与独立 lease；所有 lease 均释放且持久策略未生效时才恢复睡眠。
+  - daemon 读到连接 EOF 后立即移除对应 lease（连同其租约级策略）并执行 reconcile，若无其他生效策略或租约，立即还原 `displaysleep` 并置 `pmset -a disablesleep 0`。
+- **并发**：支持同时运行多个 `lid-awake run`（前台与 `--detach` 可任意混跑，且可各自携带不同租约级策略），每个进程持有独立 UDS 连接与独立 lease；多租约冲突按 4.1.2 节合并规则统一求值，所有 lease 均释放且持久策略未生效时才恢复睡眠。
 - **前置错误**：若 daemon 未就绪返回退出码 `3`（不启动子进程）；若 `<cmd>` 不存在、无法启动或日志目录创建失败，先释放 lease 再返回退出码 `1`。
 
 #### 3.3.5 `lid-awake status [--json]`
@@ -341,7 +386,7 @@ lid-awake config <get|set> [key] [value]
     - 持久策略与生效条件（已开启/未开启、`--on ac` / `--on battery`、电量下限及滞回恢复值、剩余时长与到期时刻）
     - **合盖熄屏**：展示 `display_sleep` 配置值、当前生效状态（就绪 / 生效中 / 不主动熄灭 / 未激活 / 已跳过（外接屏） / 异常）以及系统当前 `displaysleep` 分钟数
     - **合盖锁屏**：展示 `lock_on_lid_close` 配置值、当前生效状态（就绪 / 已关闭 / 未激活 / 已跳过（外接屏））、系统锁屏策略（来自 `sysadminctl -screenLock status`），以及最近一次触发/回退/告警信息（若有）
-    - 活跃保活任务（`run` 租约数量及逐条明细：`lease_id`、前台/后台模式标记、PID、命令摘要；`--detach` 租约额外展示日志路径与 `kill <wrapper_pid>` 停止命令，无则显示 `无`）
+    - 活跃保活任务（`run` 租约数量及逐条明细：`lease_id`、前台/后台模式标记、PID、命令摘要、租约级策略覆盖（若有）；`--detach` 租约额外展示日志路径；停止提示为 `lid-awake lease stop <lease_id>`，无则显示 `无`）
     - 温度保护声明（固定行：`温度保护：不含（MVP 不提供）`）
 
 ##### 文本输出样例
@@ -427,16 +472,17 @@ lid-awake config <get|set> [key] [value]
 温度保护：不含（MVP 不提供）
 ```
 
-**样例 H：持久策略与 `--detach` 后台任务并存**
+**样例 H：持久策略与带策略覆盖的 `--detach` 后台任务并存**
 ```text
 合盖后：不会睡眠（持久策略：已开启；活跃保活任务：1 个）
 电源：AC 供电 · 电量 92% · 盒盖：打开 · 外接屏：无
-生效条件：仅接电源（--on ac，一直生效直到 disable）
+生效条件：仅接电源（--on ac，一直生效直到 disable；活跃租约覆盖含 --on battery）
 合盖熄屏：1 分钟后熄屏（就绪，当前系统 displaysleep=10 分钟）
 合盖锁屏：开启（就绪，系统锁屏策略：立即）
 保活任务（1 个）：
   - lease-2 [后台] PID 51024 (wrapper 51020) · rsync -av ./data remote:/backup
-    日志：~/.lid-awake/logs/run-lease-2.log · 停止：kill 51020
+    策略覆盖：--on battery, --display-sleep 0, --lock-on-lid-close off
+    日志：~/.lid-awake/logs/run-lease-2.log · 停止：lid-awake lease stop lease-2
 温度保护：不含（MVP 不提供）
 ```
 
@@ -496,7 +542,12 @@ lid-awake config <get|set> [key] [value]
         "command": "make -j8",
         "detached": false,
         "log_path": null,
-        "started_at": "2026-12-20T12:10:00Z"
+        "started_at": "2026-12-20T12:10:00Z",
+        "policy": {
+          "on": null,
+          "display_sleep": null,
+          "lock_on_lid_close": null
+        }
       },
       {
         "id": "lease-2",
@@ -505,7 +556,12 @@ lid-awake config <get|set> [key] [value]
         "command": "rsync -av ./data remote:/backup",
         "detached": true,
         "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log",
-        "started_at": "2026-12-20T12:15:00Z"
+        "started_at": "2026-12-20T12:15:00Z",
+        "policy": {
+          "on": "battery",
+          "display_sleep": 0,
+          "lock_on_lid_close": false
+        }
       }
     ]
   },
@@ -546,21 +602,21 @@ lid-awake config <get|set> [key] [value]
 - **`desired.lock_on_lid_close`**：布尔值（默认 `true`），配置的合盖是否自动锁屏开关。
 - **`effective.display_sleep`**：
   - `managed`：布尔值，当前系统 `pmset displaysleep` 是否正处于 `lid-awake` 接管覆写状态。
-  - `target_minutes`：整数，目标显示睡眠分钟数（与 `desired.display_sleep` 一致）。
+  - `target_minutes`：整数，当前合并后的有效目标显示睡眠分钟数（由生效中的持久策略与活跃租约按 4.1.2 节合并规则得出；无活跃需求源时等于全局 `desired.display_sleep`）。
   - `state`：枚举：
-    - `"disabled"`：`display_sleep == 0`（不主动控制，保留现状）。
+    - `"disabled"`：合并后的有效 `display_sleep == 0`（不主动控制，保留现状）。
     - `"inactive"`：当前不处于防睡生效态（`want_awake == false`）或 daemon 未运行。
-    - `"armed"`：`want_awake == true`、`display_sleep > 0`、无外接屏且盒盖打开（合盖后立即生效）。
-    - `"active"`：`want_awake == true`、`display_sleep > 0`、无外接屏且盒盖已合上，已施加 `pmset -a displaysleep <N>`。
+    - `"armed"`：`want_awake == true`、合并后的有效 `display_sleep > 0`、无外接屏且盒盖打开（合盖后立即生效）。
+    - `"active"`：`want_awake == true`、合并后的有效 `display_sleep > 0`、无外接屏且盒盖已合上，已施加 `pmset -a displaysleep <N>`。
     - `"skipped-external-display"`：检测到在线外接显示器，跳过覆写 `displaysleep`。
     - `"error"`：施加或还原 `pmset displaysleep` 失败（详情见 `last_error`）。
   - `drift_detected`：布尔值，在 `active` 期间是否检测到系统 `displaysleep` 被外部修改。
   - `last_error`：字符串或 `null`。
 - **`effective.lock_on_lid_close`**：
   - `state`：枚举：
-    - `"disabled"`：`lock_on_lid_close == false`。
+    - `"disabled"`：合并后的有效 `lock_on_lid_close == false`。
     - `"inactive"`：`want_awake == false` 或 daemon 未运行。
-    - `"armed"`：`want_awake == true`、`lock_on_lid_close == true` 且无外接屏（合盖边沿将触发锁屏）。
+    - `"armed"`：`want_awake == true`、合并后的有效 `lock_on_lid_close == true` 且无外接屏（合盖边沿将触发锁屏）。
     - `"skipped-external-display"`：检测到在线外接显示器，合盖将跳过锁屏。
   - `last_triggered_at`：RFC3339 UTC 字符串或 `null`，最近一次合盖锁屏尝试时间。
   - `last_method`：`"sac"` | `"fallback-displaysleepnow"` | `null`。
@@ -581,8 +637,12 @@ lid-awake config <get|set> [key] [value]
   - `mode`：`"immediate"` | `"delay"` | `"off"` | `"unknown"`。
   - `delay_seconds`：整数（仅 `mode == "delay"` 时为正整数秒数，其余为 `0`）。
 
-**既有字段说明（保持不变）**：
-- **`desired.active_leases[]`**：`id`、`pid`、`child_pid`、`command`、`detached`、`log_path`、`started_at`。
+**既有字段说明（保持向后兼容，增量扩展）**：
+- **`desired.active_leases[]`**：保留全部既有字段 `id`（即 `lease_id`）、`pid`（wrapper 进程 PID）、`child_pid`、`command`、`detached`、`log_path`、`started_at`，并增量新增 `policy` 对象：
+  - `policy.on`：`"ac"` | `"battery"` | `null`（`null` 表示未覆盖，继承全局 `desired.on`）。
+  - `policy.display_sleep`：整数 `0..180` | `null`（`null` 表示未覆盖，继承全局 `desired.display_sleep`）。
+  - `policy.lock_on_lid_close`：布尔值 | `null`（`null` 表示未覆盖，继承全局 `desired.lock_on_lid_close`）。
+  - `policy` 键始终为对象（不省略、不为 `null`），确保旧客户端忽略未知字段向后兼容、新客户端可直接稳定读取。
 - **`effective.reason` 枚举值**：`"on-battery"` | `"low-battery"` | `"expired"` | `"daemon-stopped"` | `"config-drift"` | `null`（仅归因系统防睡状态，不因单次锁屏或 `displaysleep` 告警改变 `will_sleep_on_lid_close`）。
 - **`actual.state_loaded`**：布尔值（FileVault 登录前为 `false`）。
 - **`actual.power_source`**：`"ac"` | `"battery"` | `"unknown"`。
@@ -618,54 +678,173 @@ lid-awake config <get|set> [key] [value]
 - **`lid-awake version`**：输出版本号、Git Commit、构建日期及目标平台，例如：`lid-awake v0.2.0 (commit abc1234, built 2026-12-20, darwin/arm64)`，退出码 `0`。
 - **`lid-awake upgrade`**：保留命令名，不执行任何网络请求或文件替换，输出「`upgrade` 暂未开放；如通过 Homebrew 安装，请使用 `brew upgrade lid-awake` 升级。」，返回退出码 `1`。
 
+#### 3.3.8 `lid-awake lease list [--json]` 与 `lid-awake lease stop <lease_id>`
+
+- **定位**：为活跃 `run` 租约（尤其是 `--detach` 后台租约）提供一等查询与停止入口，替代依赖手工检索 PID / 日志文件与 `kill` 的操作，且不改变既有保活与 UDS EOF 回收语义。
+- **子命令路由**：
+  - `lid-awake lease`（无子命令）与 `lid-awake lease --help` / `lid-awake help lease` 等价，输出 `lease` 帮助信息，退出码 `0`。
+  - 传入非 `list` / `stop` 的子命令返回退出码 `2` 并列出支持的子命令。
+- **`lid-awake lease list [--json]`**：
+  - **作用**：通过 IPC `lease_list` 获取并列出 daemon 当前内存中的所有活跃 `run` 租约（按 `started_at` 升序、`id` 字典序稳定排序，与 `status --json` 的 `desired.active_leases` 一致）。
+  - **参数**：仅支持 `--json` 及 `-h` / `--help`；传入其他参数返回退出码 `2`。
+  - **默认文本输出（退出码 `0`）**：
+    - 无活跃租约时输出：`当前无活跃保活租约。`
+    - 有活跃租约时逐条输出 `id`、模式（`[前台]` / `[后台]`）、`pid` / `child_pid`、`started_at`、`command`、`log_path`（后台模式）、策略覆盖（未覆盖显示 `继承全局`，有覆盖时列出覆盖项如 `--on battery, --display-sleep 0`），以及停止提示 `lid-awake lease stop <lease_id>`。
+    - 输出样例：
+      ```text
+      活跃保活租约（2 个）：
+        - lease-1 [前台] PID 48211 (wrapper 48210) · make -j8
+          启动时间：2026-12-21 20:10:00 · 策略：继承全局
+          停止：lid-awake lease stop lease-1
+        - lease-2 [后台] PID 51024 (wrapper 51020) · rsync -av ./data remote:/backup
+          启动时间：2026-12-21 20:15:00 · 策略覆盖：--on battery, --display-sleep 0, --lock-on-lid-close off
+          日志：/Users/alice/.lid-awake/logs/run-lease-2.log
+          停止：lid-awake lease stop lease-2
+      ```
+  - **`--json` 输出（退出码 `0`）**：
+    - 复用 `status --json` 中 `desired.active_leases` 的完全一致的租约条目结构（`id`、`pid`、`child_pid`、`command`、`detached`、`log_path`、`started_at`、`policy`），外层以 `schema_version` 与 `leases` 数组包装（无活跃租约时 `leases` 为空数组 `[]`，不为 `null`）：
+      ```json
+      {
+        "schema_version": 1,
+        "leases": [
+          {
+            "id": "lease-1",
+            "pid": 48210,
+            "child_pid": 48211,
+            "command": "make -j8",
+            "detached": false,
+            "log_path": null,
+            "started_at": "2026-12-21T12:10:00Z",
+            "policy": {
+              "on": null,
+              "display_sleep": null,
+              "lock_on_lid_close": null
+            }
+          },
+          {
+            "id": "lease-2",
+            "pid": 51020,
+            "child_pid": 51024,
+            "command": "rsync -av ./data remote:/backup",
+            "detached": true,
+            "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log",
+            "started_at": "2026-12-21T12:15:00Z",
+            "policy": {
+              "on": "battery",
+              "display_sleep": 0,
+              "lock_on_lid_close": false
+            }
+          }
+        ]
+      }
+      ```
+  - **依赖**：要求 daemon 已运行且调用方通过 `LOCAL_PEERCRED` 校验；daemon 不可达或凭证无效返回退出码 `3`。
+- **`lid-awake lease stop <lease_id>`**：
+  - **作用**：按 `lease_id` 经 IPC `lease_stop` 通知 daemon 释放指定活跃租约并终止对应的 CLI wrapper 与子进程，返回明确执行结果。
+  - **参数**：必须恰好提供 1 个非空 `<lease_id>`（或 `-h` / `--help`）；缺少 `<lease_id>`、参数过多或携带未知 flag 返回退出码 `2`。
+  - **鉴权规则（`LOCAL_PEERCRED`）**：
+    1. 连接层校验调用方 `LOCAL_PEERCRED` 合法性（拒绝匿名/`nobody`/无效凭证，返回 IPC `unauthorized` → CLI 退出码 **`3`**）。
+    2. 按 `lease_id` 查找活跃租约：若不存在，返回 IPC `not_found` → CLI 退出码 **`1`**，stderr 提示「未找到活跃租约 `<lease_id>`（可能已结束）。运行 `lid-awake lease list` 查看当前活跃租约。」。
+    3. 归属校验：仅允许 **`cred.UID == lease.owner_uid`（租约归属用户本人）或 `cred.UID == 0`（`root`）** 停止该租约；若属于其他用户，返回 IPC `forbidden` → CLI 退出码 **`3`**，stderr 提示「权限不足：租约 `<lease_id>` 不属于当前用户。如需强制停止，请使用管理员权限运行：`sudo lid-awake lease stop <lease_id>`」。
+  - **停止与进程终止行为**：
+    1. 鉴权通过后，daemon 立即从内存活跃租约表注销该 `lease_id` 并执行 `Reconcile`（不修改全局 `state.json`；若无其他生效持久策略或活跃租约，立即还原 `displaysleep` 并置 `disablesleep 0`）。
+    2. daemon 在发送信号前校验目标进程属主 UID 与 `lease.owner_uid` 一致（防止 PID 复用误杀），随后优先向 wrapper 进程（`lease.pid`）发送 `SIGTERM`（wrapper 捕获后转发给子进程完成清理与日志刷盘）；若 `lease.pid` 已不存在但 `lease.child_pid` 仍存活且 UID 匹配，则向 `child_pid` 发送 `SIGTERM`。
+    3. daemon 等待短宽限期（默认 `2s`）：
+       - 宽限期内进程退出：返回 `stopped: true, signal: "SIGTERM", process_exited: true`；
+       - 进程在发送前已自行退出（`ESRCH`）：仍视为幂等停止成功，返回 `stopped: true, signal: null, process_exited: true`；
+       - 宽限期满仍存活：升级发送 `SIGKILL` 给 wrapper 与记录的 `child_pid`（同样校验 UID 匹配），返回 `stopped: true, signal: "SIGKILL", process_exited: <bool>`。
+    4. daemon 主动关闭该租约关联的原长连接（并避免连接关闭清理流程重复报错）。
+    5. 若信号发送遇到非 `ESRCH` 的系统级异常：租约已释放，返回 IPC `internal_error` → CLI 退出码 `1` 并提示手动 `kill <pid>`。
+  - **成功输出（退出码 `0`）**：
+    - 清晰汇报租约已释放、信号动作及当前保活状态，例如：
+      ```text
+      已停止保活租约 lease-2（已向进程 51020 发送 SIGTERM，进程已退出）。
+      当前无其他生效策略或租约，已恢复默认合盖睡眠。
+      ```
+      若仍有持久策略或其他活跃租约在保活中，则提示「当前仍有生效的持久策略或其他活跃租约，合盖仍保持不睡眠。」。
+
 ---
 
 ## 4. 状态机、安全护栏与对账机制
 
-### 4.1 核心状态求值公式
+### 4.1 核心状态求值公式与多租约策略合并规则
 
-Daemon 在每次 `Reconcile` 时，按纯函数逻辑分别求值「系统防睡状态」与「合盖显示睡眠覆写状态」，两套状态解耦且协同：
+Daemon 在每次 `Reconcile` 时，按纯函数逻辑先构造「活跃需求源集合」、合并策略，再分别求值「系统防睡状态」与「合盖显示睡眠覆写 / 锁屏状态」，两套状态解耦且协同：
+
+#### 4.1.1 活跃需求源与租约策略解析
+
+- **活跃需求源集合 `active_sources`**：
+  - 持久策略：仅当 `policy_active = state.Enabled && (state.ExpiresAt == nil || now.Before(*state.ExpiresAt))` 为 `true` 时作为一个来源加入 `active_sources`，其解析策略为 `(state.On, state.DisplaySleep, state.LockOnLidClose)`；当 `policy_active == false` 时，持久策略**不参与**需求或策略合并，仅作为未覆写租约字段的默认继承值。
+  - 每个活跃 `run` 租约 `L ∈ activeLeases` 作为一个独立来源加入 `active_sources`，其解析策略按**未指定继承全局**规则展开：
+    - `L.effective_on = coalesce(L.Policy.On, state.On)`
+    - `L.effective_display_sleep = coalesce(L.Policy.DisplaySleep, state.DisplaySleep)`
+    - `L.effective_lock_on_lid_close = coalesce(L.Policy.LockOnLidClose, state.LockOnLidClose)`
+
+#### 4.1.2 多租约与全局策略冲突合并规则（取“更激进”一方）
+
+当 `active_sources` 存在多个来源（多租约并存，或持久策略与租约并存）且策略存在冲突时，按以下**确定性“更激进”规则**合并：
+
+| 策略维度 | 参与合并的来源范围 | 合并规则（“更激进”定义） | 示例 |
+|---|---|---|---|
+| **供电条件（`on`）** | 全部 `active_sources` | **更激进保活（`battery` 优先于 `ac`）**：只要至少一个活跃来源的 `effective_on == "battery"`，则 `effective_on = "battery"`；仅当所有活跃来源均为 `"ac"` 时，`effective_on = "ac"`。 | 持久策略 `--on ac` + 租约 `--on battery` → 合并为 `battery`（拔电不中断该租约，仍受全局低电量滞回护栏约束） |
+| **合盖显示睡眠（`display_sleep`）** | 当前供电条件满足的活跃来源 `qualifying_sources` | **更激进熄屏（最短非零时长）**：取所有 `qualifying_sources` 中**最小的正整数** `min{ d > 0 }`；仅当所有 `qualifying_sources` 均为 `0` 时，合并结果为 `0`（不主动熄灭）。 | `1` 与 `5` → `1`；`2` 与 `0` → `2`；`0` 与 `0` → `0` |
+| **合盖自动锁屏（`lock_on_lid_close`）** | 当前供电条件满足的活跃来源 `qualifying_sources` | **更激进安全（逻辑或 `OR`）**：只要任意一个 `qualifying_sources` 为 `true`（`on`），合并结果即为 `true`；仅当所有 `qualifying_sources` 均为 `false`（`off`）时才为 `false`。 | `on` 与 `off` → `on`；`off` 与 `off` → `off` |
+
+> **`qualifying_sources` 定义**：
+> - `probe.PowerSource == "ac"`：全部 `active_sources` 均满足供电条件；
+> - `probe.PowerSource == "battery"`：仅 `effective_on == "battery"` 的活跃来源满足供电条件（因此电池供电下，处于未满足状态的 `--on ac` 持久策略不会把其 `display_sleep`/`lock_on_lid_close` 强加给正在电池运行的 `--on battery` 租约）；
+> - `probe.PowerSource == "unknown"`：`qualifying_sources` 为空（保守阻断）。
+> - 当 `want_awake == false` 时（仅用于 `status --json` 的 `effective.display_sleep.target_minutes` 与 `state` 展示）：若有 `active_sources`，按全部 `active_sources` 合并得出展示用有效策略；若无 `active_sources`，回退展示全局 `state.DisplaySleep` / `state.LockOnLidClose`。
+
+#### 4.1.3 核心状态求值公式
 
 ```text
 # 1. 系统防睡（disablesleep）
-policy_active     = state.Enabled && (state.ExpiresAt == nil || now.Before(*state.ExpiresAt))
-has_active_leases = len(activeLeases) > 0
-demand_awake      = policy_active || has_active_leases
-guardrails_pass   = evalPowerAndBatteryGuardrail(state, probe, runtimeFlags) && evalThermalGuardrail(probe)
-want_awake        = demand_awake && guardrails_pass
+policy_active      = state.Enabled && (state.ExpiresAt == nil || now.Before(*state.ExpiresAt))
+has_active_leases  = len(activeLeases) > 0
+demand_awake       = policy_active || has_active_leases
+effective_on       = mergeOnPolicy(active_sources)        # any("battery") ? "battery" : "ac"
+guardrails_pass    = evalPowerAndBatteryGuardrail(effective_on, state.MinBattery, probe, runtimeFlags)
+                     && evalThermalGuardrail(probe)
+want_awake         = demand_awake && guardrails_pass
 
 # 2. 外接屏归一化（探测失败按安全默认 false 处理）
 has_external_display = (probe.ExternalDisplay == true)
 
-# 3. 合盖显示睡眠覆写（displaysleep）—— 声明式状态
+# 3. 合盖有效策略（仅在 want_awake == true 时取 qualifying_sources 合并结果）
+effective_display_sleep     = mergeDisplaySleep(qualifying_sources)     # min{d > 0}, or 0 if all 0
+effective_lock_on_lid_close = mergeLockOnLidClose(qualifying_sources)   # any(lock == true)
+
+# 4. 合盖显示睡眠覆写（displaysleep）—— 声明式状态
 want_display_sleep_override = want_awake
                               && (probe.LidState == "closed")
                               && !has_external_display
-                              && (state.DisplaySleep > 0)
+                              && (effective_display_sleep > 0)
                               && lidCloseSettled   # 通过合盖防抖稳定窗口，或启动时已处于 closed 态
 
-# 4. 合盖锁屏 —— 边沿触发动作（非声明式）
+# 5. 合盖锁屏 —— 边沿触发动作（非声明式）
 trigger_lock_on_lid_close   = want_awake
-                              && state.LockOnLidClose
+                              && effective_lock_on_lid_close
                               && !has_external_display
                               && edgeEventQualified  # 见 4.5.2 边沿 + 防抖 + 冷却规则
 ```
 
 **正交隔离原则**：
-- `policy_active` 与 `has_active_leases` 保持正交隔离：`run` 租约仅存内存，绝不修改 `state.json` 任何字段。
+- `policy_active` 与 `has_active_leases` 保持正交隔离：`run` 租约及其策略覆盖仅存内存，绝不修改 `state.json` 任何字段；租约退出、被 `lease stop` 停止或 UDS EOF 断开时随租约立即回收并触发 `Reconcile`（若合并后的 `effective_display_sleep` 发生变化：变为新的正整数时立即调用 `pmset -a displaysleep <新值>`，变为 `0` 时立即还原 `pre_override_display_sleep`）。
+- 低电量滞回护栏（`state.MinBattery`）与未来温度护栏始终**全局生效**，不可由单个租约覆盖。
 - 系统防睡（`disablesleep`）与显示睡眠（`displaysleep`）、锁屏（`SACLockScreenImmediate`）**互不阻塞**：即使 `displaysleep` 设置失败或锁屏失败，也不应撤销 `disablesleep 1`（防止意外睡眠中断正在进行的后台任务）；反之，一旦 `want_awake` 变为 `false`，必须同时撤销 `disablesleep` 与 `displaysleep` 覆写。
 
 ### 4.2 安全护栏细则
 
-#### 1. 供电护栏（`--on ac`）
-- 当 `state.On == "ac"`：
-  - `power_source == "ac"` → 通过。
-  - `power_source == "battery"` → 阻断，`reason = "on-battery"`。
-  - `power_source == "unknown"` → 保守策略，视为不通过（阻断）。
+#### 1. 供电护栏（`effective_on == "ac"`）
+- 当合并后的有效供电策略 `effective_on == "ac"`（即所有活跃需求源均为 `ac`）：
+  - `power_source == "ac"` → 通过，清除 `low_battery_paused`。
+  - `power_source == "battery"` → 阻断，清除 `low_battery_paused`，`reason = "on-battery"`。
+  - `power_source == "unknown"` → 保守策略，视为不通过（阻断，`reason = "on-battery"`）。
 
-#### 2. 低电量滞回护栏（`--on battery`）
-- 仅在 `state.On == "battery"` 且 `power_source == "battery"` 时参与判断；接通 AC 电源时总是通过并清除 `low_battery_paused` 标志。
-- 设暂停阈值为 `T_stop = state.MinBattery`（默认 `20`，范围 `5..95`），恢复阈值为 `T_resume = min(T_stop + 5, 100)`（默认 `25`）：
+#### 2. 低电量滞回护栏（`effective_on == "battery"`，全局生效）
+- 当合并后的有效供电策略 `effective_on == "battery"`（持久策略或任意活跃租约允许电池运行）且 `power_source == "battery"` 时参与判断；接通 AC 电源或 `demand_awake == false` 时总是通过并清除 `low_battery_paused` 标志；`power_source == "unknown"` 时保守阻断（`reason = "on-battery"`）。
+- 设暂停阈值为全局 `T_stop = state.MinBattery`（默认 `20`，范围 `5..95`），恢复阈值为 `T_resume = min(T_stop + 5, 100)`（默认 `25`）：
   - **正常态（`low_battery_paused == false`）**：
     - 若 `battery_percent < T_stop` → 切换为 `low_battery_paused = true`，护栏不通过，`reason = "low-battery"`。
     - 否则 → 护栏通过。
@@ -698,7 +877,7 @@ trigger_lock_on_lid_close   = want_awake
 **触发时机**：
 1. daemon 启动完成并加载 `state.json` 后立即执行一次（若 FileVault 登录前用户家目录尚不可用，则先按安全默认运行，待目录可读后立即加载并再次 reconcile）。
 2. 收到 CLI 变更请求（`enable`、`disable`、`config set`）后。
-3. `run` 租约申请或释放（含 UDS EOF 断连）时。
+3. `run` 租约申请、释放（含 UDS EOF 断连）或 `lease stop` 执行时。
 4. `expires_at` 定时器触发时。
 5. 系统电源/电量变化通知（macOS IOKit 电源事件回调）触发时。
 6. 盒盖状态变化通知（`LidEventWatcher`）及合盖防抖定时器到期时。
@@ -713,8 +892,8 @@ trigger_lock_on_lid_close   = want_awake
     - 若重施加成功，`actual.sleep_disabled` 恢复为 `true`，`effective.drift_detected` 保留提示（直到下次状态切换或显式 `disable`）；若重施加失败，`effective.awake = false` 且 `effective.reason = "config-drift"`。
   - 若 `want_awake == false && actualSleepDisabled`：
     - 调用 `powerController.SetSleepDisabled(false)` 恢复默认睡眠。
-- **显示睡眠（`displaysleep`）漂移**：
-  - 仅在 `want_display_sleep_override == true` 且已处于覆写态（`effective.display_sleep.managed == true`）时：检查当前 `pmset -g` 的 `displaysleep` 是否等于 `state.DisplaySleep`。若被外部修改（如用户或系统更新改写），标记 `effective.display_sleep.drift_detected = true` 并自动重新执行 `pmset -a displaysleep <N>`。
+- **显示睡眠（`displaysleep`）漂移与目标切换**：
+  - 仅在 `want_display_sleep_override == true` 且已处于覆写态（`effective.display_sleep.managed == true`）时：检查当前 `pmset -g` 的 `displaysleep` 是否等于当前合并后的 `effective_display_sleep`。若因租约增减或全局 `config set` 导致目标值变化，立即调用 `pmset -a displaysleep <effective_display_sleep>` 切换（不误标为外部漂移）；若目标值未变而被外部修改（如用户或系统更新改写），标记 `effective.display_sleep.drift_detected = true` 并自动重新执行 `pmset -a displaysleep <effective_display_sleep>`。
   - 在 `want_display_sleep_override == false` 时，若检测到 `display_sleep_override_active == true`（含上次 daemon 异常崩溃遗留），自动还原至保存的 `pre_override_display_sleep` 并清除覆写标记。
 - **不变量**：在 `want_awake == false` 时，系统绝不应残留 `SleepDisabled == 1`，也不应残留由 `lid-awake` 施加的 `displaysleep` 覆写。
 
@@ -724,8 +903,8 @@ trigger_lock_on_lid_close   = want_awake
 
 1. `daemon-stopped`（客户端无法连接 daemon）
 2. `expired`（持久策略刚因定时到期且无活跃租约）
-3. `on-battery`（存在防睡需求，`on == "ac"` 且当前电池供电）
-4. `low-battery`（存在防睡需求，`on == "battery"` 且触发低电量暂停）
+3. `on-battery`（存在防睡需求，合并后有效供电策略 `effective_on == "ac"` 且当前电池供电，或 `power_source == "unknown"`）
+4. `low-battery`（存在防睡需求，合并后有效供电策略 `effective_on == "battery"` 且触发全局低电量滞回暂停）
 5. `config-drift`（存在防睡需求、护栏通过，但重施加 `disablesleep 1` 失败或检测到外部漂移）
 
 ---
@@ -739,7 +918,7 @@ trigger_lock_on_lid_close   = want_awake
   - 仅靠 30 秒周期巡检会导致合盖后最长 30 秒才触发锁屏，安全与体验均不可接受。
   - Daemon 通过 `LidEventWatcher` 监听合盖事件：
     1. **主机制（macOS）**：使用 IOKit `IOServiceAddInterestNotification` 监听 `IOPMrootDomain` 状态变化（类似现有 `IOKitPowerWatcher` 的 cgo `CFRunLoop` 架构），合盖/开盖时实时发出信号触发 `Reconcile`。
-    2. **兜底轻轮询**：仅在 `want_awake == true && (state.DisplaySleep > 0 || state.LockOnLidClose)` 时，启用 `1.5s` 短周期轻轮询检测 `AppleClamshellState` 变化（不激活保活或两项均关闭时不增加额外轮询开销），防止某些 macOS 版本上 IOKit 属性通知遗漏。
+    2. **兜底轻轮询**：仅在 `want_awake == true && (effective_display_sleep > 0 || effective_lock_on_lid_close)`（或处于合盖防抖窗口内）时，启用 `1.5s` 短周期轻轮询检测 `AppleClamshellState` 变化（不激活保活或两项均关闭时不增加额外轮询开销；当全局关闭但某个活跃租约开启了熄屏或锁屏覆盖时，自动启用该轻轮询），防止某些 macOS 版本上 IOKit 属性通知遗漏。
 
 #### 4.5.2 合盖/开盖状态机与防抖规则
 
@@ -762,8 +941,10 @@ trigger_lock_on_lid_close   = want_awake
                     +------------------------------------------+
                     |             CLOSED_SETTLED               |
                     |  1. 若 want_awake && !external_display:  |
-                    |     - display_sleep > 0: 施加 displaysleep|
-                    |     - lock_on_lid_close && !in_cooldown: |
+                    |     - effective_display_sleep > 0:       |
+                    |       施加 displaysleep                  |
+                    |     - effective_lock_on_lid_close &&     |
+                    |       !in_cooldown:                      |
                     |       触发锁屏 (记录冷却起点 5s)          |
                     |  2. 持续 closed 期间不重复锁屏；           |
                     |     仅声明式维护 displaysleep 漂移自愈     |
@@ -785,14 +966,14 @@ trigger_lock_on_lid_close   = want_awake
 #### 4.5.3 显示睡眠（`pmset displaysleep`）控制与防污染还原
 
 1. **与 `disablesleep` 完全分离**：
-   - 施加：`pmset -a displaysleep <state.DisplaySleep>`（仅当 `want_display_sleep_override == true`）。
+   - 施加：`pmset -a displaysleep <effective_display_sleep>`（仅当 `want_display_sleep_override == true`）。
    - 还原：根据保存的 `pre_override_display_sleep`（`ac` / `battery`），相等时执行 `pmset -a displaysleep <v>`，不等时分别执行 `pmset -c displaysleep <ac>` 与 `pmset -b displaysleep <battery>`。
    - 整个过程**绝不修改 `disablesleep`**，两者各自独立检测与自愈。
 2. **`display-sleep = 0` 边界**：
-   - 当 `state.DisplaySleep == 0` 时，`want_display_sleep_override` 恒为 `false`。
+   - 当合并后的 `effective_display_sleep == 0` 时，`want_display_sleep_override` 恒为 `false`。
    - `lid-awake` **完全不调用** `pmset ... displaysleep ...`，完整保留用户系统原有设置。
-   - 若在已合盖覆写态下用户运行 `lid-awake config set display-sleep 0`，daemon 立即还原用户覆写前的 `displaysleep`，并将 `effective.display_sleep.state` 更新为 `"disabled"`。
-   - 注意：`display-sleep = 0` 不影响 `lock-on-lid-close=on`（两者独立配置）；若此时 `lock-on-lid-close=on` 且主锁屏 `SACLockScreenImmediate` 失败，安全回退仍会调用 `pmset displaysleepnow` 以尽量满足锁屏诉求。
+   - 若在已合盖覆写态下，因用户运行 `lid-awake config set display-sleep 0` 或唯一要求熄屏的租约释放导致 `effective_display_sleep` 变为 `0`，daemon 立即还原用户覆写前的 `displaysleep`，并将 `effective.display_sleep.state` 更新为 `"disabled"`。
+   - 注意：`effective_display_sleep == 0` 不影响 `effective_lock_on_lid_close == true`（两者独立配置与合并）；若此时需要锁屏且主锁屏 `SACLockScreenImmediate` 失败，安全回退仍会调用 `pmset displaysleepnow` 以尽量满足锁屏诉求。
 3. **崩溃防污染协议（`display_sleep_override_active`）**：
    - 为避免「daemon 施加 `displaysleep 1` 后崩溃重启，重启时误把当前的 `1` 当成用户原始值保存」这一经典缺陷，在 `/var/db/lid-awake/daemon.json` 中持久化 `display_sleep_override_active`（布尔）与 `pre_override_display_sleep`（`{"ac": int, "battery": int}`）：
      - 从未覆写态进入覆写态前：仅当 `display_sleep_override_active == false` 时，先抓取当前 `pmset -g custom` 写入 `pre_override_display_sleep` 并将 `display_sleep_override_active = true` 原子落盘，再执行 `pmset -a displaysleep <N>`。
@@ -832,8 +1013,8 @@ trigger_lock_on_lid_close   = want_awake
 - **合盖状态下拔掉外接显示器（`external_display: true → false` 且 `lid_state == closed` 且 `want_awake == true`）**：
   - 典型场景：用户合盖外接办公结束后直接拔掉外接显示器带走电脑。
   - 状态机检测到外接显示器全部断开且当前盒盖已合上时：
-    - 若 `state.DisplaySleep > 0`：立即施加 `pmset -a displaysleep <N>`。
-    - 若 `state.LockOnLidClose == true` 且未在冷却期：触发一次合盖锁屏（保护离线带走时的桌面安全）。
+    - 若 `effective_display_sleep > 0`：立即施加 `pmset -a displaysleep <effective_display_sleep>`。
+    - 若 `effective_lock_on_lid_close == true` 且未在冷却期：触发一次合盖锁屏（保护离线带走时的桌面安全）。
 - **外接屏探测失败（`external_display == null`）**：
   - 采用**安全优先（fail-safe）**策略，按「无外接显示器」处理，正常执行熄屏与锁屏。
 
@@ -922,7 +1103,7 @@ trigger_lock_on_lid_close   = want_awake
 ```
 
 - **不落盘内容**：
-  - `run` 活跃租约（随进程与连接消亡，不跨重启）。
+  - `run` 活跃租约及其租约级策略覆盖（`policy`、`owner_uid` 等，随进程与连接消亡，不跨重启、不修改 `state.json`）。
   - `low_battery_paused` 运行态（重启后根据实时电量重新评估）。
   - 合盖防抖定时器与锁屏冷却运行态（重启后重新初始化）。
 - **旧版 `state.json` 向后兼容（关键实现约束）**：
@@ -940,9 +1121,16 @@ trigger_lock_on_lid_close   = want_awake
 
 - **传输层**：Unix Domain Socket，路径 `/var/run/lid-awake.sock`。
 - **消息帧格式**：单行 JSON（以 `\n` 结尾，NDJSON）。
-- **单次请求-响应模式**：用于 `ping`、`enable`、`disable`、`status`、`config_get`、`config_set`：
+- **单次请求-响应模式**：用于 `ping`、`enable`、`disable`、`status`、`config_get`、`config_set`、`lease_list`、`lease_stop`（及内部卸载准备 `prepare_uninstall`）：
   - 请求：`{"op": "<op>", "payload": {...}}`
   - 响应：`{"ok": true, "data": {...}}` 或 `{"ok": false, "code": "<error_code>", "message": "..."}`
+  - **统一错误码集合**：
+    - `invalid_argument`：参数缺失、JSON 非法或值越界（CLI 映射为退出码 `2`）。
+    - `unauthorized`：`LOCAL_PEERCRED` 凭证提取/校验失败或调用方身份无效（CLI 映射为退出码 `3`）。
+    - `forbidden`：调用方身份有效，但无权操作目标资源，例如普通用户尝试停止他人租约（CLI 映射为退出码 `3`）。
+    - `not_found`：目标资源不存在，例如 `lease_stop` 指定的 `lease_id` 不存在或已结束（CLI 映射为退出码 `1`）。
+    - `unknown_op`：未知 IPC 操作名（CLI 映射为退出码 `1`）。
+    - `internal_error`：daemon 内部或系统调用异常（CLI 映射为退出码 `1`）。
   - **`config_set` 请求格式**：
     - 支持 `key` 为 `"min-battery"` | `"display-sleep"` | `"lock-on-lid-close"`。
     - `value` 统一支持字符串传输（如 `"20"`、`"1"`、`"0"`、`"on"`、`"off"`）；服务端对 `"min-battery"` / `"display-sleep"` 同时兼容 JSON 整数（向后兼容旧客户端），对 `"lock-on-lid-close"` 同时兼容 JSON 字符串 `"on"`/`"off"`。校验失败返回 `code: "invalid_argument"`。
@@ -952,12 +1140,38 @@ trigger_lock_on_lid_close   = want_awake
       {"op": "config_set", "payload": {"key": "lock-on-lid-close", "value": "off"}}
       ```
   - **`config_get` / `config_set` 响应 `data`**：包含 `enabled`、`on`、`min_battery`、`resume_battery`、`display_sleep`、`lock_on_lid_close`、`expires_at`、`state_loaded`。
+  - **`lease_list` 请求与响应格式（新增）**：
+    - 请求：
+      ```json
+      {"op": "lease_list"}
+      ```
+    - 响应 `data`：包含 `schema_version`（`1`）与按 `started_at` 升序、`id` 字典序排序的 `leases` 数组（无活跃租约时为 `[]`），每条租约结构与 `status --json` 的 `desired.active_leases[]` 完全一致：
+      ```json
+      {"ok": true, "data": {"schema_version": 1, "leases": [{"id": "lease-2", "pid": 51020, "child_pid": 51024, "command": "rsync -av ./data remote:/backup", "detached": true, "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log", "started_at": "2026-12-21T12:15:00Z", "policy": {"on": "battery", "display_sleep": 0, "lock_on_lid_close": false}}]}}
+      ```
+  - **`lease_stop` 请求与响应格式（新增）**：
+    - 请求：
+      ```json
+      {"op": "lease_stop", "payload": {"lease_id": "lease-2"}}
+      ```
+    - 鉴权：服务端通过 `LOCAL_PEERCRED` 获取调用方 `cred.UID`。`lease_id` 为空返回 `invalid_argument`；租约不存在返回 `not_found`；`cred.UID != lease.owner_uid && cred.UID != 0` 返回 `forbidden`。
+    - 行为：鉴权通过后立即释放租约、触发 reconcile（不改 `state.json`）、校验目标进程 UID 匹配后终止 wrapper/子进程（先 `SIGTERM`，宽限 `2s` 后按需升级 `SIGKILL`），并关闭原租约 UDS 长连接。
+    - 成功响应：
+      ```json
+      {"ok": true, "data": {"lease_id": "lease-2", "pid": 51020, "child_pid": 51024, "stopped": true, "signal": "SIGTERM", "process_exited": true, "awake": false, "reason": null}}
+      ```
 - **长连接租约模式**：用于 `run`（前台与 `--detach` 共用）：
-  1. 客户端发送 `{"op": "acquire_lease", "payload": {"pid": 51020, "command": "rsync -av ./data remote:/backup", "detached": true}}`（前台模式 `detached: false`）。
-  2. 服务端校验 `LOCAL_PEERCRED` 与 `LOCAL_PEERPID` 后创建内存租约并 reconcile，返回 `{"ok": true, "data": {"lease_id": "lease-2", "awake": true, "reason": null}}`。
-  3. 子进程启动后（`--detach` 模式必发，前台模式可选），客户端在同一 UDS 连接上发送 `{"op": "update_lease", "payload": {"lease_id": "lease-2", "child_pid": 51024, "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log"}}`，更新内存租约元数据供 `status` 展示；服务端返回 `{"ok": true}`。
-  4. 连接保持打开状态；客户端进程（或 `--detach` wrapper）在子进程退出后主动关闭连接，或异常崩溃/被 `SIGKILL` 时由内核关闭连接。
-  5. 服务端阻塞读该连接，一旦收到 EOF 或读错误，立即注销该 `lease_id` 并触发 reconcile（不修改持久策略状态）。
+  1. 客户端发送 `acquire_lease` 请求，可选携带租约级 `policy` 覆盖字段（`policy` 整体可省略或为 `null`，`policy` 内各字段独立可选，省略或 `null` 表示继承全局配置；向后兼容不含 `policy` 字段的旧版客户端）：
+     ```json
+     {"op": "acquire_lease", "payload": {"pid": 51020, "command": "rsync -av ./data remote:/backup", "detached": true, "policy": {"on": "battery", "display_sleep": 0, "lock_on_lid_close": false}}}
+     ```
+     - `policy.on`：`"ac"` | `"battery"` | `null`；非法值返回 `invalid_argument`。
+     - `policy.display_sleep`：整数 `0..180` | `null`；越界或类型非法返回 `invalid_argument`。
+     - `policy.lock_on_lid_close`：布尔值 `true` | `false` | `null`；类型非法返回 `invalid_argument`。
+  2. 服务端校验 `LOCAL_PEERCRED` 与 `LOCAL_PEERPID` 后，以内核验证的 `cred.UID` 记录 `owner_uid`（忽略任何非内核来源的身份信息）、以 `cred.PID` 记录 `pid`，创建内存租约并 reconcile，返回 `{"ok": true, "data": {"lease_id": "lease-2", "awake": true, "reason": null}}`。
+  3. 子进程启动后（`--detach` 模式必发，前台模式可选），客户端在同一 UDS 连接上发送 `{"op": "update_lease", "payload": {"lease_id": "lease-2", "child_pid": 51024, "log_path": "/Users/alice/.lid-awake/logs/run-lease-2.log"}}`，更新内存租约元数据供 `status` 与 `lease list` 展示；服务端返回 `{"ok": true}`。
+  4. 连接保持打开状态；客户端进程（或 `--detach` wrapper）在子进程退出后主动关闭连接，或异常崩溃/被 `SIGKILL` 时由内核关闭连接，或被 `lease_stop` 从服务端主动终止并关闭连接。
+  5. 服务端阻塞读该连接，一旦收到 EOF 或读错误：若该 `lease_id` 尚未被 `lease_stop` 释放，则立即注销该 `lease_id`（连同其租约级策略覆盖）并触发 reconcile（不修改持久策略状态）；若已由 `lease_stop` 提前释放，则幂等忽略，不重复报错。
 
 ---
 
@@ -967,10 +1181,10 @@ trigger_lock_on_lid_close   = want_awake
 
 | 退出码 | 含义 | 典型场景 |
 |---|---|---|
-| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效、`run --detach` 后台拉起成功立即返回、`config set` 生效） |
-| `1` | 运行时错误 | `pmset` 执行失败（含 `uninstall` 还原 `disablesleep` 或 `displaysleep` 失败）、文件 I/O 异常、daemon 内部错误、`run` 子进程启动或脱离失败、`upgrade` 暂未开放 |
-| `2` | 参数或冲突错误 | 非法 `--on` 值、非法或 `<=0` 的 `--for`、`min-battery` 超出 `5..95`、`display-sleep` 非整数或超出 `0..180`、`lock-on-lid-close` 非 `on\|off`、`config set` 未知键、`run` 误带 `--on`/`--for`、`run` 缺少命令、传入已废弃别名（如 `--duration`/`--on-battery`） |
-| `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`、daemon 未安装或未运行（UDS 不可达）、非 macOS/Apple Silicon 平台 |
+| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效、`run --detach` 后台拉起成功立即返回、`config set` 生效、`lease list` 含空列表、`lease stop` 停止成功或进程已退出时的幂等释放） |
+| `1` | 运行时错误或目标不存在 | `pmset` 执行失败（含 `uninstall` 还原 `disablesleep` 或 `displaysleep` 失败）、文件 I/O 异常、daemon 内部错误、`run` 子进程启动或脱离失败、`lease stop` 指定的 `<lease_id>` 不存在（`not_found`）或终止进程遇系统错误、`upgrade` 暂未开放 |
+| `2` | 参数或冲突错误 | 非法 `--on` 值、非法或 `<=0` 的 `--for`、`min-battery` 超出 `5..95`、`display-sleep` 非整数或超出 `0..180`、`lock-on-lid-close` 非 `on\|off`、`config set` 未知键、`run` 误带 `--for`/`--min-battery`、`run` 租约级 flag 值非法、`run` 缺少命令、`lease` 未知子命令、`lease list` 多余参数、`lease stop` 缺少或多余 `<lease_id>`、传入已废弃别名（如 `--duration`/`--on-battery`） |
+| `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`、daemon 未安装或未运行（UDS 不可达）、`LOCAL_PEERCRED` 凭证无效/无权限（`unauthorized`）、`lease stop` 尝试停止非本用户租约且非 `root`（`forbidden`）、非 macOS/Apple Silicon 平台 |
 | 子进程退出码 / `128+sig` | 前台 `run` 透传 | 前台 `lid-awake run -- <cmd>` 成功启动子进程后，严格透传子进程退出码；子进程被信号终止返回 `128 + signal`（`--detach` 模式不等待子进程，启动成功后直接返回 `0`） |
 
 ### 7.2 可执行错误信息规范
@@ -979,6 +1193,10 @@ trigger_lock_on_lid_close   = want_awake
 - 非 root 执行安装：`权限不足：安装后台服务需要管理员权限。请运行：sudo lid-awake install`
 - daemon 未运行：`后台服务未运行（无法连接 /var/run/lid-awake.sock）。请先运行：sudo lid-awake install`
 - `run` 误带 `--for`：`参数错误：run 不支持 --for 参数。定时保活请使用：lid-awake enable --for <duration>`
+- `run` 误带 `--min-battery`：`参数错误：run 不支持 --min-battery（低电量护栏全局生效）。请使用：lid-awake config set min-battery <pct>`
+- `lease stop` 租约不存在（退出码 `1`）：`未找到活跃租约 <lease_id>（可能已结束）。运行 lid-awake lease list 查看当前活跃租约。`
+- `lease stop` 停止非本用户租约（退出码 `3`）：`权限不足：租约 <lease_id> 不属于当前用户。如需强制停止，请使用管理员权限运行：sudo lid-awake lease stop <lease_id>`
+- `LOCAL_PEERCRED` 无权限/凭证无效（退出码 `3`）：`权限不足：无法验证当前本地用户身份（LOCAL_PEERCRED 校验失败）。`
 - `display-sleep` 越界：`参数错误：display-sleep 必须为 0..180 之间的整数（单位分钟，0 表示不主动熄灭）。例：lid-awake config set display-sleep 1`
 - `lock-on-lid-close` 非法值：`参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake config set lock-on-lid-close on`
 - `uninstall` 还原 `displaysleep` 失败：`恢复安装前显示睡眠设置失败：<err>。请手动执行：sudo pmset -c displaysleep <ac> && sudo pmset -b displaysleep <battery>`
@@ -1075,6 +1293,19 @@ type PowerEventWatcher interface {
     Watch(ctx context.Context) <-chan struct{}
 }
 
+// LeasePolicy holds optional per-lease policy overrides (nil means inherit global state.json).
+type LeasePolicy struct {
+    On             *OnPolicy `json:"on"`
+    DisplaySleep   *int      `json:"display_sleep"`
+    LockOnLidClose *bool     `json:"lock_on_lid_close"`
+}
+
+// LeaseTerminator abstracts verifying process owner UID (anti-PID-reuse) and stopping
+// a lease's wrapper/child process (SIGTERM with grace timeout -> SIGKILL escalation).
+type LeaseTerminator interface {
+    TerminateLeaseProcess(ctx context.Context, pid int, childPID *int, ownerUID uint32, grace time.Duration) (signal string, exited bool, err error)
+}
+
 // LidEventWatcher emits notifications when AppleClamshellState changes.
 type LidEventWatcher interface {
     Watch(ctx context.Context) <-chan struct{}
@@ -1117,13 +1348,35 @@ type LidEventWatcher interface {
      - **崩溃防污染与 `displaysleep` 漂移自愈**：
        - 模拟 `display_sleep_override_active == true`、`pre_override_display_sleep = {ac: 10, battery: 5}` 且系统当前 `displaysleep == 1` 下重启 daemon：盒盖打开时断言还原为 `{ac: 10, battery: 5}`（而非错误采样 `1`）。
        - 合盖覆写期间 mock `GetDisplaySleep()` 返回 `30`：断言标记 `effective.display_sleep.drift_detected = true` 并自动重施加 `SetDisplaySleepAll(1)`。
-   - **UDS 租约与 `--detach` 生命周期测试**：
-     - 多客户端并发（含前台与 `--detach` 混跑）申请/释放；`acquire_lease` + `update_lease` 上报与 `status` 展示；UDS EOF 断连立即回收与状态重算（并还原 `displaysleep`）。
+   - **租约级策略覆盖与多租约冲突合并测试（新增必测矩阵）**：
+     - **默认继承与无状态污染**：未传租约级 flag 的 `run` 租约动态继承全局 `state.json`（含租约运行期间修改 `config set` / `enable` 时未覆盖字段随之生效）；任意租约级覆盖增删改均不修改 `state.json`（断言 `StateStore.Save` 调用次数为 `0`）。
+     - **单租约覆盖**：
+       - `enabled=false` 或 `enabled=true (--on ac)` 时，单租约传 `--on battery`：电池供电下 `want_awake=true`；电量跌破全局 `min_battery` 仍触发低电量滞回暂停（`reason="low-battery"`），充回 `resume_battery` 自动恢复（验证低电量护栏全局生效、不可绕过）。
+       - 单租约传 `--display-sleep 0` / `--display-sleep 5` 与 `--lock-on-lid-close off` / `on`：分别验证合盖覆写时长、跳过覆写与锁屏触发/跳过（且触发锁屏仍走既有 root daemon `ScreenLocker` + 回退链路）。
+     - **多租约与持久策略冲突合并矩阵（取“更激进”规则）**：
+       - 供电 `on`：`ac` + `battery` → 电池供电下 `want_awake=true`，且仅满足供电条件的 `qualifying_sources` 参与合盖熄屏/锁屏合并（例如电池供电下，未满足的持久 `--on ac` 的 `display_sleep=1`/`lock=on` 不影响电池运行的 `--on battery --display-sleep 0 --lock-on-lid-close off` 租约）。
+       - 显示睡眠 `display_sleep`：`1` vs `5` → `1`；`2` vs `0` → `2`；`0` vs `0` → `0`；全局 `display_sleep=0` + 租约 `--display-sleep 2` → 合盖生效 `2` 且 `NeedsLidPoll() == true`。
+       - 锁屏 `lock_on_lid_close`：`on` vs `off` → `on`；`off` vs `off` → `off`。
+     - **租约回收与动态重算**：合盖态下持有更激进策略（如 `display_sleep=1` 或 `on=battery`）的租约正常退出、被 `lease stop` 停止或 UDS EOF 断开后，立即按剩余来源重新求值（`displaysleep` 从 `1` 切至 `5` 或从 `2` 还原原值，电池供电下仅剩 `--on ac` 时立即退回 `on-battery` 并置 `disablesleep 0`）。
+   - **UDS 租约、`lease list` / `lease stop` 与 `LOCAL_PEERCRED` 鉴权测试（新增）**：
+     - 多客户端并发（含前台与 `--detach` 混跑、带不同租约级 `policy`）申请/释放；`acquire_lease`（含旧客户端无 `policy` 字段向后兼容、非法 `policy` 返回 `invalid_argument`）+ `update_lease` 上报与 `status` / `lease list` 展示；UDS EOF 断连立即回收与状态重算（并还原 `displaysleep`）。
+     - `lease_list`：空列表返回 `[]`（非 `null`）、多租约按 `started_at` + `id` 稳定排序、`policy` 三态字段（覆盖值 / `null`）序列化正确。
+     - `lease_stop` 鉴权矩阵：
+       - 本用户（`cred.UID == lease.owner_uid`）允许停止；
+       - `root`（`cred.UID == 0`）允许停止任意用户租约；
+       - 其他普通用户（`cred.UID != lease.owner_uid && cred.UID != 0`）返回 `forbidden`（CLI 退出码 `3`），且租约与目标进程均不被影响；
+       - 无效/匿名 `LOCAL_PEERCRED` 返回 `unauthorized`（CLI 退出码 `3`）；
+       - 不存在的 `lease_id` 返回 `not_found`（CLI 退出码 `1`）；
+       - 空 `lease_id` 返回 `invalid_argument`（CLI 退出码 `2`）。
+     - `lease_stop` 进程终止与连接回收（注入 mock `LeaseTerminator`）：验证先释放租约并 reconcile、向匹配 UID 的 wrapper 发送 `SIGTERM`、宽限超时升级 `SIGKILL`、进程已退出（`ESRCH`）幂等成功、PID 属主 UID 不匹配时拒绝误杀（防 PID 复用）、关闭原长连接时不触发重复释放错误。
    - **`StateStore` 测试**：
      - 原子写入、属主（目标用户 `uid:gid`）与权限校验（目录 `0700` / 文件 `0600`）、缺失初始化、损坏 JSON 备份与安全降级、FileVault 登录前降级与恢复。
      - **旧版 `state.json` 向后兼容测试**：加载不含 `display_sleep` 与 `lock_on_lid_close` 的旧版 JSON，断言回填 `display_sleep=1` 与 `lock_on_lid_close=true`；加载显式包含 `"display_sleep": 0, "lock_on_lid_close": false` 的 JSON，断言保持 `0` 与 `false`。
    - **CLI 参数解析与输出测试**：
-     - 退出码 `0/1/2/3`；`config set display-sleep`（`0` / `1` / `180` / `-1` / `181` / `abc`）与 `config set lock-on-lid-close`（`on` / `off` / `true` / `1`）；拒绝废弃别名；`run` 误带 `--for`/`--on` 返回 `2`；help 三句必含文案检查；`status --json` schema（含 `desired.display_sleep` / `desired.lock_on_lid_close` / `effective.display_sleep` / `effective.lock_on_lid_close` / `actual.display_sleep_minutes` / `actual.original_display_sleep` / `actual.external_display` / `actual.screen_lock_policy`）校验。
+     - 退出码 `0/1/2/3`；`config set display-sleep`（`0` / `1` / `180` / `-1` / `181` / `abc`）与 `config set lock-on-lid-close`（`on` / `off` / `true` / `1`）；拒绝废弃别名；
+     - `run` 参数校验：接受 `--detach`、`--on ac|battery`、`--display-sleep 0..180`、`--lock-on-lid-close on|off`（含 `--flag=val`），仍拒绝 `--for` 与 `--min-battery` 返回 `2`，非法值返回 `2`；
+     - `lease` 子命令测试：`lease` / `lease --help` / `help lease`、`lease list`（空与非空）、`lease list --json` schema、`lease stop <id>`（成功 `0` / 不存在 `1` / 缺参 `2` / 非本用户 `3` / daemon 未运行 `3`）及错误提示文案；
+     - help 三句必含文案检查（更新后 `run` 不接受 `--for`）；`status --json` 向后兼容校验（既有 6 个顶层键与字段名不变，`desired.active_leases[]` 含既有字段 + 新增 `policy`）。
    - **`install` / `uninstall` 顺序与还原测试**：
      - `install` 快照 `pmset -g custom` 写入 `daemon.json.original_display_sleep`；重复 `install` 保留已有 `original_display_sleep` 不覆写。
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
@@ -1143,17 +1396,19 @@ type LidEventWatcher interface {
      - `dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login")` + `dlsym("SACLockScreenImmediate")` 符号解析链路验证（验证框架可加载且符号非空；实际触发锁屏动作通过显式环境变量门控如 `LID_AWAKE_TEST_REAL_LOCK=1` 在人工验证时开启，避免无人值守 runner 意外锁死会话）。
      - `sysadminctl -screenLock status` 与 `system_profiler SPDisplaysDataType -json` 真实系统输出解析。
      - UDS `LOCAL_PEERCRED` 真实鉴权校验。
-     - `run` 前台 `SIGHUP` 与 `--detach` 脱离控制终端集成测试。
+     - `run` 前台 `SIGHUP` 与 `--detach` 脱离控制终端集成测试，以及带租约级策略覆盖的 `run --detach --on battery --display-sleep 0 -- <cmd>` → `lease list --json` → `lease stop <lease_id>` 端到端闭环（验证真实 `LOCAL_PEERCRED`、wrapper/子进程终止、租约与策略回收且 `state.json` 未被修改）。
      - LaunchDaemon `install` → `config set` / `enable` / `status` → `uninstall` 端到端闭环，验证卸载后 `SleepDisabled == 0`、`displaysleep` 恢复为安装前原值且无残留 plist / `daemon.json` / `state.json` / socket。
 
 ---
 
 ## 10. 演进路线（Post-MVP）
 
-| 版本 | 计划项 | 说明 |
-|---|---|---|
-| **v1.1** | 温度护栏 | 接入 macOS 原生 Thermal Pressure（`Heavy` 及以上还原 `displaysleep` 并置 `disablesleep 0` 且不自动恢复），复用预留的状态机扩展点与 `status --json` 字段 |
-| **v1.1** | `run` 租约级策略覆盖 | 允许单次任务显式覆盖全局供电/熄屏/锁屏条件，与持久策略独立求值 |
-| **v2** | `reset` 命令 | 恢复全部默认配置并清理持久策略 |
-| **v2** | 菜单栏 GUI | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
-| **v2** | 独立 Release 与 `upgrade` | Apple Developer ID 签名 + Notarization，开放 `upgrade` 自更新 |
+| 版本 | 计划项 | 状态 | 说明 |
+|---|---|---|---|
+| **v1.1** | `run` 租约管理（`lease list` / `lease stop`） | 已规划（规格已纳入本基线） | 提供活跃租约一等查询与按 `lease_id` 停止入口（含 `LOCAL_PEERCRED` 归属校验与 wrapper/子进程终止），见 3.3.8 节与 6 节 |
+| **v1.1** | `run` 租约级策略覆盖 | 已规划（规格已纳入本基线） | 允许单次 `run` 在 `--` 前通过 `--on` / `--display-sleep` / `--lock-on-lid-close` 临时覆盖全局策略，按“更激进”规则与全局/多租约统一求值并在结束/EOF 时回收，见 3.3.4 节与 4.1 节 |
+| **v1.1** | 温度护栏 | 待实现 | 接入 macOS 原生 Thermal Pressure（`Heavy` 及以上还原 `displaysleep` 并置 `disablesleep 0` 且不自动恢复），复用预留的状态机扩展点与 `status --json` 字段 |
+| **v2** | `reset` 命令 | 远期规划 | 恢复全部默认配置并清理持久策略 |
+| **v2** | 菜单栏 GUI | 远期规划 | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
+| **v2** | 独立 Release 与 `upgrade` | 远期规划 | Apple Developer ID 签名 + Notarization，开放 `upgrade` 自更新 |
+| **远期探索** | Agent 活动感知（hook-only 试点） | 仅作方向记录（不入 MVP / v1.1） | 未来如需支持，仅按单工具、hook-only、用户态 helper 试点，复用现有 `run` 租约与状态机，失败回退显式 `run` |
