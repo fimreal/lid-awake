@@ -5,6 +5,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -257,6 +258,169 @@ func TestDarwinRunForegroundSIGHUPAndDetachLifecycle(t *testing.T) {
 			return err == nil && len(st.Desired.ActiveLeases) == 0 && !st.Actual.SleepDisabled
 		})
 	})
+}
+
+func TestDarwinRunDetachPolicyLeaseListAndStopE2E(t *testing.T) {
+	bin := buildBinaryForIntegration(t)
+
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+	statePath := filepath.Join(homeDir, ".lid-awake", "state.json")
+
+	// Start daemon on battery power with global default (enabled=false, on=ac, display_sleep=1, lock=true)
+	// and real OSLeaseTerminator (anti-PID-reuse UID check + SIGTERM/SIGKILL).
+	extFalse := false
+	pwr := &stubPower{}
+	disp := &stubDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}}
+	prb := &stubProbe{snap: core.SystemSnapshot{
+		PowerSource:     core.PowerBattery,
+		BatteryPercent:  80,
+		LidState:        core.LidOpen,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	}}
+	st := store.NewFileStateStore(statePath, -1, -1)
+	eng := core.NewEngine(
+		pwr,
+		prb,
+		realClock{},
+		st,
+		nil,
+		core.WithDisplayController(disp),
+		core.WithLeaseTerminator(sys.NewOSLeaseTerminator(nil)),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	d := daemon.New(eng, realClock{}, daemon.Options{
+		SocketPath:        sock,
+		ReconcileInterval: time.Hour,
+	})
+	dErr := make(chan error, 1)
+	go func() { dErr <- d.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-dErr; err != nil {
+			t.Errorf("daemon Run error: %v", err)
+		}
+	})
+
+	client := ipc.NewClient(sock)
+	waitIntegration(t, 3*time.Second, func() bool {
+		_, err := client.Ping(context.Background())
+		return err == nil
+	})
+
+	env := append(os.Environ(),
+		"HOME="+homeDir,
+		"LID_AWAKE_SOCKET="+sock,
+	)
+
+	// 1. Launch detached run with per-lease policy overrides on battery.
+	runCmd := exec.Command(bin, "run", "--detach", "--on", "battery", "--display-sleep", "0", "--lock-on-lid-close", "off", "--", "sh", "-c", "echo lease-e2e-marker; exec sleep 30")
+	runCmd.Env = env
+	outBytes, err := runCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run --detach with policy failed: %v\n%s", err, string(outBytes))
+	}
+	out := string(outBytes)
+	leaseID := extractField(t, out, `lease_id:\s*(\S+)`)
+	wrapperPIDStr := extractField(t, out, `wrapper PID:\s*(\d+)`)
+	childPIDStr := extractField(t, out, `子进程 PID:\s*(\d+)`)
+	logPath := extractField(t, out, `日志路径:\s*(\S+)`)
+	wrapperPID, _ := strconv.Atoi(wrapperPIDStr)
+	childPID, _ := strconv.Atoi(childPIDStr)
+	t.Cleanup(func() {
+		_ = syscall.Kill(wrapperPID, syscall.SIGKILL)
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+
+	if !strings.Contains(out, "--on battery, --display-sleep 0, --lock-on-lid-close off") {
+		t.Fatalf("expected policy override summary in detach output:\n%s", out)
+	}
+	if !strings.Contains(out, "lid-awake lease stop "+leaseID) {
+		t.Fatalf("expected lease stop hint in detach output:\n%s", out)
+	}
+
+	// Verify state.json was NOT created/modified by per-lease override.
+	if _, statErr := os.Stat(statePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected state.json not to be written by run lease, statErr=%v", statErr)
+	}
+
+	// 2. Verify `lease list --json` returns accurate metadata and policy.
+	listCmd := exec.Command(bin, "lease", "list", "--json")
+	listCmd.Env = env
+	listOut, err := listCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("lease list --json failed: %v\n%s", err, string(listOut))
+	}
+	var listRes core.LeaseListResult
+	if err := json.Unmarshal(listOut, &listRes); err != nil {
+		t.Fatalf("unmarshal lease list JSON: %v\n%s", err, string(listOut))
+	}
+	if listRes.SchemaVersion != 1 || len(listRes.Leases) != 1 {
+		t.Fatalf("expected 1 active lease, got %+v", listRes)
+	}
+	l := listRes.Leases[0]
+	if l.ID != leaseID || !l.Detached || l.PID != wrapperPID || l.ChildPID == nil || *l.ChildPID != childPID || l.LogPath == nil || *l.LogPath != logPath {
+		t.Fatalf("lease metadata mismatch: %+v", l)
+	}
+	if l.Policy.On == nil || *l.Policy.On != core.OnBattery ||
+		l.Policy.DisplaySleep == nil || *l.Policy.DisplaySleep != 0 ||
+		l.Policy.LockOnLidClose == nil || *l.Policy.LockOnLidClose != false {
+		t.Fatalf("lease policy mismatch: %+v", l.Policy)
+	}
+
+	// Verify SleepDisabled is active on battery due to lease override.
+	stRep, err := client.Status(context.Background())
+	if err != nil || !stRep.Actual.SleepDisabled || !stRep.Effective.Awake {
+		t.Fatalf("expected SleepDisabled=true & Awake=true on battery via lease override, got %+v (err=%v)", stRep, err)
+	}
+
+	// 3. Stop lease via `lid-awake lease stop <lease_id>` (real LOCAL_PEERCRED + real OSLeaseTerminator).
+	stopCmd := exec.Command(bin, "lease", "stop", leaseID)
+	stopCmd.Env = env
+	stopOut, err := stopCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("lease stop failed: %v\n%s", err, string(stopOut))
+	}
+	if !strings.Contains(string(stopOut), "已停止保活租约 "+leaseID) || !strings.Contains(string(stopOut), "SIGTERM") {
+		t.Fatalf("unexpected lease stop output:\n%s", string(stopOut))
+	}
+
+	// Verify real wrapper & child processes exited and SleepDisabled reverted to false.
+	waitIntegration(t, 3*time.Second, func() bool {
+		wErr := syscall.Kill(wrapperPID, 0)
+		cErr := syscall.Kill(childPID, 0)
+		st, err := client.Status(context.Background())
+		return err == nil && len(st.Desired.ActiveLeases) == 0 && !st.Actual.SleepDisabled &&
+			wErr == syscall.ESRCH && cErr == syscall.ESRCH
+	})
+
+	// Verify state.json still untouched after lease stop.
+	if _, statErr := os.Stat(statePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected state.json untouched after lease stop, statErr=%v", statErr)
+	}
+
+	// 4. Stopping the same lease again returns exit code 1 (not_found).
+	stopAgain := exec.Command(bin, "lease", "stop", leaseID)
+	stopAgain.Env = env
+	againOut, err := stopAgain.CombinedOutput()
+	var exitErr *exec.ExitError
+	if err == nil || !strings.Contains(string(againOut), "未找到活跃租约 "+leaseID) {
+		t.Fatalf("expected not_found error on second stop, err=%v out=%s", err, string(againOut))
+	}
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != ExitRuntime {
+		t.Fatalf("expected exit code 1 on second stop, got err=%v", err)
+	}
 }
 
 func TestDarwinRealSystemProbeReadOnly(t *testing.T) {

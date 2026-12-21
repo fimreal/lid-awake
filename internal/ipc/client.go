@@ -203,6 +203,24 @@ func (c *Client) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (cor
 	return c.ConfigSet(ctx, ConfigKeyLockOnLidClose, val)
 }
 
+func (c *Client) LeaseList(ctx context.Context) (core.LeaseListResult, error) {
+	var out core.LeaseListResult
+	err := c.call(ctx, OpLeaseList, nil, &out)
+	return out, err
+}
+
+func (c *Client) LeaseStop(ctx context.Context, leaseID string) (core.LeaseStopResult, error) {
+	var out core.LeaseStopResult
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		callCtx, cancel = context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+	}
+	err := c.call(callCtx, OpLeaseStop, LeaseStopRequest{LeaseID: leaseID}, &out)
+	return out, err
+}
+
 // LeaseConn holds an open long-lived UDS connection that maintains an in-memory lease.
 // Closing the connection (or process exit/SIGKILL) automatically releases the lease.
 type LeaseConn struct {

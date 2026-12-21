@@ -258,3 +258,28 @@ func ParseSystemProfilerDisplays(output string) (bool, error) {
 	}
 	return false, nil
 }
+
+// ParsePSUIDStat parses `ps -o uid=,stat= -p <pid>` output (macOS/Linux).
+// Returns (uid, alive, err): empty output means process does not exist (alive=false, err=nil);
+// zombie processes (stat containing 'Z') are treated as already exited (alive=false, err=nil).
+func ParsePSUIDStat(output string) (uid uint32, alive bool, err error) {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return 0, false, nil
+	}
+	// Take the first non-empty line in case ps emits trailing blank lines.
+	lines := strings.Split(trimmed, "\n")
+	fields := strings.Fields(lines[0])
+	if len(fields) < 2 {
+		return 0, false, fmt.Errorf("unexpected ps uid/stat output: %q", lines[0])
+	}
+	u64, convErr := strconv.ParseUint(fields[0], 10, 32)
+	if convErr != nil {
+		return 0, false, fmt.Errorf("invalid ps uid %q: %w", fields[0], convErr)
+	}
+	stat := strings.ToUpper(fields[1])
+	if strings.Contains(stat, "Z") {
+		return uint32(u64), false, nil
+	}
+	return uint32(u64), true, nil
+}

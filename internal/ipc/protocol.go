@@ -17,10 +17,13 @@ const (
 	OpConfigSet        = "config_set"
 	OpAcquireLease     = "acquire_lease"
 	OpUpdateLease      = "update_lease"
+	OpLeaseList        = "lease_list"
+	OpLeaseStop        = "lease_stop"
 	OpPrepareUninstall = "prepare_uninstall"
 
 	ErrCodeInvalidArg   = "invalid_argument"
 	ErrCodeUnauthorized = "unauthorized"
+	ErrCodeForbidden    = "forbidden"
 	ErrCodeNotFound     = "not_found"
 	ErrCodeUnknownOp    = "unknown_op"
 	ErrCodeInternal     = "internal_error"
@@ -60,15 +63,20 @@ type ConfigSetRequest struct {
 }
 
 type AcquireLeaseRequest struct {
-	PID      int    `json:"pid"`
-	Command  string `json:"command"`
-	Detached bool   `json:"detached"`
+	PID      int               `json:"pid"`
+	Command  string            `json:"command"`
+	Detached bool              `json:"detached"`
+	Policy   *core.LeasePolicy `json:"policy,omitempty"`
 }
 
 type UpdateLeaseRequest struct {
 	LeaseID  string  `json:"lease_id"`
 	ChildPID *int    `json:"child_pid,omitempty"`
 	LogPath  *string `json:"log_path,omitempty"`
+}
+
+type LeaseStopRequest struct {
+	LeaseID string `json:"lease_id"`
 }
 
 // PeerCred represents OS-verified peer credentials on a Unix domain socket.

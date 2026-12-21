@@ -50,6 +50,7 @@ type App struct {
 	ConsoleUser     core.ConsoleUserResolver
 	ScreenLocker    core.ScreenLocker
 	LidWatcher      core.LidEventWatcher
+	LeaseTerminator core.LeaseTerminator
 	LockImmediateFn func() error
 	InstallDeps     *install.Deps
 }
@@ -119,6 +120,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdDisable(ctx, rest)
 	case "run":
 		return a.cmdRun(ctx, rest)
+	case "lease":
+		return a.cmdLease(ctx, rest)
 	case "status":
 		return a.cmdStatus(ctx, rest)
 	case "config":
@@ -401,6 +404,11 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	exitCode := ExitOK
 	if err != nil {
 		if !ipc.IsDaemonUnavailable(err) {
+			var remErr *ipc.RemoteError
+			if errors.As(err, &remErr) && remErr.Code == ipc.ErrCodeUnauthorized {
+				_, _ = fmt.Fprintln(a.Stderr, "权限不足：无法验证当前本地用户身份（LOCAL_PEERCRED 校验失败）。")
+				return ExitEnvOrPerm
+			}
 			_, _ = fmt.Fprintf(a.Stderr, "查询状态失败：%v\n", err)
 			return ExitRuntime
 		}
@@ -773,6 +781,10 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 	if lidWatcher == nil {
 		lidWatcher = sys.NewLidEventWatcher()
 	}
+	leaseTerminator := a.LeaseTerminator
+	if leaseTerminator == nil {
+		leaseTerminator = sys.NewOSLeaseTerminator(nil)
+	}
 
 	overrideStore := store.NewBootstrapDisplayOverrideStore(bootstrapPath)
 
@@ -787,6 +799,7 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 		core.WithScreenLockPolicyProbe(policyProbe),
 		core.WithConsoleUserResolver(consoleUser),
 		core.WithDisplayOverrideStore(overrideStore),
+		core.WithLeaseTerminator(leaseTerminator),
 	)
 	d := daemon.New(engine, clk, daemon.Options{
 		SocketPath:        socketPath,
@@ -835,6 +848,9 @@ func (a *App) handleClientError(prefix string, err error) int {
 			_, _ = fmt.Fprintf(a.Stderr, "参数错误：%s\n", remErr.Message)
 			return ExitInvalidArg
 		case ipc.ErrCodeUnauthorized:
+			_, _ = fmt.Fprintln(a.Stderr, "权限不足：无法验证当前本地用户身份（LOCAL_PEERCRED 校验失败）。")
+			return ExitEnvOrPerm
+		case ipc.ErrCodeForbidden:
 			_, _ = fmt.Fprintf(a.Stderr, "权限不足：%s\n", remErr.Message)
 			return ExitEnvOrPerm
 		}

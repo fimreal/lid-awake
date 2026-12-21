@@ -27,18 +27,23 @@ const (
 // PeerAuthFunc validates peer credentials on every incoming UDS connection.
 type PeerAuthFunc func(cred PeerCred) error
 
+// PeerCredFunc extracts peer credentials from a UDS connection.
+type PeerCredFunc func(conn net.Conn) (PeerCred, error)
+
 // Server serves JSON-over-UDS requests against a core.Engine (spec section 6).
 type Server struct {
 	socketPath string
 	engine     *core.Engine
 	logger     *log.Logger
 	authFn     PeerAuthFunc
+	credFn     PeerCredFunc
 
-	mu       sync.Mutex
-	listener net.Listener
-	conns    map[net.Conn]struct{}
-	closed   bool
-	wg       sync.WaitGroup
+	mu         sync.Mutex
+	listener   net.Listener
+	conns      map[net.Conn]struct{}
+	leaseConns map[string]net.Conn
+	closed     bool
+	wg         sync.WaitGroup
 }
 
 // ServerOption customizes Server behavior.
@@ -51,6 +56,15 @@ func WithPeerAuth(fn PeerAuthFunc) ServerOption {
 	}
 }
 
+// WithPeerCredExtractor overrides peer credential extraction (useful in unit tests).
+func WithPeerCredExtractor(fn PeerCredFunc) ServerOption {
+	return func(s *Server) {
+		if fn != nil {
+			s.credFn = fn
+		}
+	}
+}
+
 // NewServer constructs a UDS IPC server.
 func NewServer(socketPath string, engine *core.Engine, logger *log.Logger, opts ...ServerOption) *Server {
 	s := &Server{
@@ -58,7 +72,9 @@ func NewServer(socketPath string, engine *core.Engine, logger *log.Logger, opts 
 		engine:     engine,
 		logger:     logger,
 		authFn:     ValidatePeerCred,
+		credFn:     GetPeerCred,
 		conns:      make(map[net.Conn]struct{}),
+		leaseConns: make(map[string]net.Conn),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -191,11 +207,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 		s.mu.Lock()
 		delete(s.conns, conn)
+		for leaseID := range ownedLeases {
+			if s.leaseConns[leaseID] == conn {
+				delete(s.leaseConns, leaseID)
+			}
+		}
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
 
-	cred, err := GetPeerCred(conn)
+	cred, err := s.credFn(conn)
 	if err != nil {
 		s.logf("peer credential extraction failed: %v", err)
 		_ = writeResponse(conn, Response{
@@ -236,7 +257,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, defaultReqTimeout)
-		resp := s.dispatch(reqCtx, req, cred, ownedLeases)
+		resp := s.dispatch(reqCtx, req, cred, conn, ownedLeases)
 		cancel()
 		if err := writeResponse(conn, resp); err != nil {
 			return
@@ -244,7 +265,19 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, ownedLeases map[string]struct{}) Response {
+func (s *Server) closeLeaseConn(leaseID string) {
+	s.mu.Lock()
+	conn, ok := s.leaseConns[leaseID]
+	if ok {
+		delete(s.leaseConns, leaseID)
+	}
+	s.mu.Unlock()
+	if ok && conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, conn net.Conn, ownedLeases map[string]struct{}) Response {
 	switch req.Op {
 	case OpPing:
 		return okResponse(PingResponse{
@@ -349,7 +382,11 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, owned
 		if pid <= 0 {
 			pid = p.PID
 		}
-		res, err := s.engine.AcquireLease(ctx, pid, p.Command, p.Detached)
+		var policy core.LeasePolicy
+		if p.Policy != nil {
+			policy = *p.Policy
+		}
+		res, err := s.engine.AcquireLeaseWithPolicy(ctx, pid, p.Command, p.Detached, cred.UID, policy)
 		if err != nil {
 			// Ensure lease is not kept if reconcile failed on acquire.
 			if res.LeaseID != "" {
@@ -358,6 +395,9 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, owned
 			return mapEngineError(err)
 		}
 		ownedLeases[res.LeaseID] = struct{}{}
+		s.mu.Lock()
+		s.leaseConns[res.LeaseID] = conn
+		s.mu.Unlock()
 		return okResponse(res)
 
 	case OpUpdateLease:
@@ -372,6 +412,29 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, owned
 			return mapEngineError(err)
 		}
 		return Response{OK: true}
+
+	case OpLeaseList:
+		return okResponse(s.engine.ListLeases())
+
+	case OpLeaseStop:
+		var p LeaseStopRequest
+		if len(req.Payload) == 0 {
+			return errResponse(ErrCodeInvalidArg, "missing lease_stop payload")
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("invalid lease_stop payload: %v", err))
+		}
+		if p.LeaseID == "" {
+			return errResponse(ErrCodeInvalidArg, "lease_id must not be empty")
+		}
+		res, err := s.engine.StopLease(ctx, p.LeaseID, cred.UID)
+		if err == nil || (!errors.Is(err, core.ErrInvalidArg) && !errors.Is(err, core.ErrLeaseNotFound) && !errors.Is(err, core.ErrForbidden) && !errors.Is(err, core.ErrWritesSuspended)) {
+			s.closeLeaseConn(p.LeaseID)
+		}
+		if err != nil {
+			return mapEngineError(err)
+		}
+		return okResponse(res)
 
 	case OpPrepareUninstall:
 		// Only root (in production LaunchDaemon) or the daemon's own effective UID (in tests)
@@ -440,6 +503,8 @@ func mapEngineError(err error) Response {
 		return errResponse(ErrCodeInvalidArg, err.Error())
 	case errors.Is(err, core.ErrLeaseNotFound):
 		return errResponse(ErrCodeNotFound, err.Error())
+	case errors.Is(err, core.ErrForbidden):
+		return errResponse(ErrCodeForbidden, err.Error())
 	default:
 		return errResponse(ErrCodeInternal, err.Error())
 	}

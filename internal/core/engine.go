@@ -59,6 +59,18 @@ func WithDisplayOverrideStore(s DisplayOverrideStore) EngineOption {
 	return func(e *Engine) { e.overrideStore = s }
 }
 
+func WithLeaseTerminator(t LeaseTerminator) EngineOption {
+	return func(e *Engine) { e.leaseTerminator = t }
+}
+
+func WithLeaseStopGrace(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		if d >= 0 {
+			e.leaseStopGrace = d
+		}
+	}
+}
+
 func WithLidCloseDebounce(d time.Duration) EngineOption {
 	return func(e *Engine) {
 		if d >= 0 {
@@ -119,16 +131,18 @@ type Engine struct {
 	store         StateStore
 	display       DisplayController
 	locker        ScreenLocker
-	policyProbe   ScreenLockPolicyProbe
-	consoleUser   ConsoleUserResolver
-	overrideStore DisplayOverrideStore
-	logger        *log.Logger
+	policyProbe     ScreenLockPolicyProbe
+	consoleUser     ConsoleUserResolver
+	overrideStore   DisplayOverrideStore
+	leaseTerminator LeaseTerminator
+	logger          *log.Logger
 
 	lidCloseDebounce   time.Duration
 	lockCooldown       time.Duration
 	probeTimeout       time.Duration
 	policyProbeTimeout time.Duration
 	policyTTL          time.Duration
+	leaseStopGrace     time.Duration
 
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
@@ -143,10 +157,12 @@ type Engine struct {
 	leases   map[string]*Lease
 	leaseSeq uint64
 
-	lowBatteryPaused   bool
-	lastEffectiveAwake bool
-	lastWantAwake      bool
-	driftDetected      bool
+	lowBatteryPaused            bool
+	lastEffectiveAwake          bool
+	lastWantAwake               bool
+	lastEffectiveDisplaySleep   int
+	lastEffectiveLockOnLidClose bool
+	driftDetected               bool
 	lastDriftAt        *time.Time
 	lastDriftErr       error
 	lastExpiredAt      *time.Time
@@ -207,15 +223,18 @@ func NewEngine(power PowerController, probe SystemProbe, clock Clock, store Stat
 		clock:              clock,
 		store:              store,
 		logger:             logger,
-		lidCloseDebounce:   DefaultLidCloseDebounce,
-		lockCooldown:       DefaultLockCooldown,
-		probeTimeout:       DefaultProbeTimeout,
-		policyProbeTimeout: DefaultPolicyProbeTimeout,
-		policyTTL:          DefaultPolicyProbeTTL,
-		bgCtx:              bgCtx,
-		bgCancel:           bgCancel,
-		state:              DefaultState(now),
-		leases:             make(map[string]*Lease),
+		lidCloseDebounce:            DefaultLidCloseDebounce,
+		lockCooldown:                DefaultLockCooldown,
+		probeTimeout:                DefaultProbeTimeout,
+		policyProbeTimeout:          DefaultPolicyProbeTimeout,
+		policyTTL:                   DefaultPolicyProbeTTL,
+		leaseStopGrace:              DefaultLeaseStopGrace,
+		bgCtx:                       bgCtx,
+		bgCancel:                    bgCancel,
+		state:                       DefaultState(now),
+		lastEffectiveDisplaySleep:   DefaultDisplaySleep,
+		lastEffectiveLockOnLidClose: DefaultLockOnLidClose,
+		leases:                      make(map[string]*Lease),
 		lastSnapshot: SystemSnapshot{
 			PowerSource:     PowerUnknown,
 			LidState:        LidUnknown,
@@ -411,7 +430,7 @@ func (e *Engine) notifyLidPollLocked() {
 }
 
 func (e *Engine) needsLidPollLocked() bool {
-	return (e.lastWantAwake && (e.state.DisplaySleep > 0 || e.state.LockOnLidClose)) ||
+	return (e.lastWantAwake && (e.lastEffectiveDisplaySleep > 0 || e.lastEffectiveLockOnLidClose)) ||
 		e.lidPhase == lidPhaseClosingDebounce
 }
 
@@ -721,8 +740,21 @@ func (e *Engine) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (Con
 	return view, nil
 }
 
-// AcquireLease registers a new in-memory lease without modifying persistent policy (spec section 3.3.4, 4.1).
+// AcquireLease registers a new in-memory lease inheriting global policy without modifying persistent policy (spec section 3.3.4, 4.1).
 func (e *Engine) AcquireLease(ctx context.Context, pid int, command string, detached bool) (LeaseAcquireResult, error) {
+	return e.AcquireLeaseWithPolicy(ctx, pid, command, detached, 0, LeasePolicy{})
+}
+
+// AcquireLeaseWithPolicy registers a new in-memory lease with kernel-verified ownerUID and optional per-lease
+// policy overrides without modifying persistent policy (spec section 2.3, 3.3.4, 4.1).
+func (e *Engine) AcquireLeaseWithPolicy(ctx context.Context, pid int, command string, detached bool, ownerUID uint32, policy LeasePolicy) (LeaseAcquireResult, error) {
+	if policy.On != nil && !policy.On.Valid() {
+		return LeaseAcquireResult{}, fmt.Errorf("%w: invalid lease policy on %q (must be ac or battery)", ErrInvalidArg, *policy.On)
+	}
+	if policy.DisplaySleep != nil && !ValidateDisplaySleep(*policy.DisplaySleep) {
+		return LeaseAcquireResult{}, fmt.Errorf("%w: invalid lease policy display_sleep %d (must be %d..%d)", ErrInvalidArg, *policy.DisplaySleep, DisplaySleepMin, DisplaySleepMax)
+	}
+
 	e.mu.Lock()
 	if e.writesSuspended {
 		e.mu.Unlock()
@@ -739,6 +771,8 @@ func (e *Engine) AcquireLease(ctx context.Context, pid int, command string, deta
 		Command:   command,
 		Detached:  detached,
 		StartedAt: e.clock.Now().UTC(),
+		Policy:    policy.Clone(),
+		OwnerUID:  ownerUID,
 	}
 	e.leases[id] = lease
 	e.mu.Unlock()
@@ -754,6 +788,97 @@ func (e *Engine) AcquireLease(ctx context.Context, pid int, command string, deta
 		Awake:   report.Effective.Awake,
 		Reason:  report.Effective.Reason,
 	}, err
+}
+
+// ListLeases returns all currently active in-memory run leases sorted stably by started_at then id (spec section 3.3.8 & 6).
+func (e *Engine) ListLeases() LeaseListResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return LeaseListResult{
+		SchemaVersion: SchemaVersion,
+		Leases:        e.sortedLeasesLocked(),
+	}
+}
+
+// StopLease validates ownership (owner_uid or root), immediately releases the lease from memory and reconciles
+// without altering persisted state, then terminates the lease's wrapper/child process (spec section 2.3, 3.3.8 & 6).
+func (e *Engine) StopLease(ctx context.Context, leaseID string, callerUID uint32) (LeaseStopResult, error) {
+	if leaseID == "" {
+		return LeaseStopResult{}, fmt.Errorf("%w: lease_id must not be empty", ErrInvalidArg)
+	}
+
+	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return LeaseStopResult{}, ErrWritesSuspended
+	}
+	lease, ok := e.leases[leaseID]
+	if !ok {
+		e.mu.Unlock()
+		return LeaseStopResult{}, fmt.Errorf("%w: %s", ErrLeaseNotFound, leaseID)
+	}
+	if callerUID != lease.OwnerUID && callerUID != 0 {
+		e.mu.Unlock()
+		return LeaseStopResult{}, fmt.Errorf("%w: lease %s does not belong to caller uid %d", ErrForbidden, leaseID, callerUID)
+	}
+
+	pid := lease.PID
+	var childPID *int
+	if lease.ChildPID != nil {
+		v := *lease.ChildPID
+		childPID = &v
+	}
+	ownerUID := lease.OwnerUID
+	terminator := e.leaseTerminator
+	grace := e.leaseStopGrace
+
+	delete(e.leases, leaseID)
+
+	now := e.clock.Now().UTC()
+	policyActive := e.state.Enabled && (e.state.ExpiresAt == nil || now.Before(*e.state.ExpiresAt))
+
+	var (
+		report       StatusReport
+		pendingLock  *pendingLockTask
+		reconcileErr error
+	)
+	if !policyActive && len(e.leases) == 0 {
+		report, pendingLock, reconcileErr = e.reconcileWithSnapshotLocked(ctx, SystemSnapshot{}, 0, false)
+		e.mu.Unlock()
+	} else {
+		e.mu.Unlock()
+		snap, seq := e.sampleSnapshot(ctx)
+		e.mu.Lock()
+		report, pendingLock, reconcileErr = e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+		e.mu.Unlock()
+	}
+	report, reconcileErr = e.finishPendingLock(report, pendingLock, reconcileErr)
+
+	res := LeaseStopResult{
+		LeaseID:       leaseID,
+		PID:           pid,
+		ChildPID:      childPID,
+		Stopped:       true,
+		ProcessExited: true,
+		Awake:         report.Effective.Awake,
+		Reason:        report.Effective.Reason,
+	}
+
+	if terminator != nil {
+		sigStr, exited, termErr := terminator.TerminateLeaseProcess(ctx, pid, childPID, ownerUID, grace)
+		res.ProcessExited = exited
+		if sigStr != "" {
+			s := sigStr
+			res.Signal = &s
+		}
+		if termErr != nil {
+			res.Stopped = false
+			return res, fmt.Errorf("租约 %s 已释放，但终止进程 %d 失败（可尝试手动执行：kill %d）：%w", leaseID, pid, pid, termErr)
+		}
+	}
+
+	return res, reconcileErr
 }
 
 // UpdateLease updates child_pid and/or log_path metadata on an active in-memory lease.
@@ -785,8 +910,14 @@ func (e *Engine) DropLease(leaseID string) {
 }
 
 // ReleaseLease removes an in-memory lease and reconciles immediately without altering persisted policy.
+// If the lease was already released (e.g. via StopLease), it is an idempotent no-op (spec section 6).
 func (e *Engine) ReleaseLease(ctx context.Context, leaseID string) (StatusReport, error) {
 	e.mu.Lock()
+	if _, exists := e.leases[leaseID]; !exists {
+		report := e.buildSuspendedStatusReportLocked()
+		e.mu.Unlock()
+		return report, nil
+	}
 	delete(e.leases, leaseID)
 	if e.writesSuspended {
 		report := e.buildSuspendedStatusReportLocked()
@@ -886,12 +1017,116 @@ func (e *Engine) NextExpiry() *time.Time {
 	return nil
 }
 
+type resolvedSource struct {
+	on             OnPolicy
+	displaySleep   int
+	lockOnLidClose bool
+}
+
+func (e *Engine) activeSourcesLocked(now time.Time) (bool, []resolvedSource) {
+	policyActive := e.state.Enabled && (e.state.ExpiresAt == nil || now.Before(*e.state.ExpiresAt))
+	sources := make([]resolvedSource, 0, len(e.leases)+1)
+	if policyActive {
+		sources = append(sources, resolvedSource{
+			on:             e.state.On,
+			displaySleep:   e.state.DisplaySleep,
+			lockOnLidClose: e.state.LockOnLidClose,
+		})
+	}
+	for _, l := range e.leases {
+		on := e.state.On
+		if l.Policy.On != nil {
+			on = *l.Policy.On
+		}
+		ds := e.state.DisplaySleep
+		if l.Policy.DisplaySleep != nil {
+			ds = *l.Policy.DisplaySleep
+		}
+		lk := e.state.LockOnLidClose
+		if l.Policy.LockOnLidClose != nil {
+			lk = *l.Policy.LockOnLidClose
+		}
+		sources = append(sources, resolvedSource{
+			on:             on,
+			displaySleep:   ds,
+			lockOnLidClose: lk,
+		})
+	}
+	return policyActive, sources
+}
+
+// mergeOnPolicy implements spec section 4.1.2: battery takes precedence over ac.
+func mergeOnPolicy(sources []resolvedSource, fallback OnPolicy) OnPolicy {
+	if len(sources) == 0 {
+		return fallback
+	}
+	for _, s := range sources {
+		if s.on == OnBattery {
+			return OnBattery
+		}
+	}
+	return OnAC
+}
+
+// qualifyingSources filters active_sources to those whose on-policy is satisfied by current power (spec section 4.1.2).
+func qualifyingSources(sources []resolvedSource, power PowerSource) []resolvedSource {
+	switch power {
+	case PowerAC:
+		return sources
+	case PowerBattery:
+		out := make([]resolvedSource, 0, len(sources))
+		for _, s := range sources {
+			if s.on == OnBattery {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// mergeDisplaySleep implements spec section 4.1.2: minimum positive integer across sources, or 0 if all are 0.
+func mergeDisplaySleep(sources []resolvedSource, fallback int) int {
+	if len(sources) == 0 {
+		return fallback
+	}
+	minPos := 0
+	for _, s := range sources {
+		if s.displaySleep > 0 {
+			if minPos == 0 || s.displaySleep < minPos {
+				minPos = s.displaySleep
+			}
+		}
+	}
+	return minPos
+}
+
+// mergeLockOnLidClose implements spec section 4.1.2: logical OR across sources.
+func mergeLockOnLidClose(sources []resolvedSource, fallback bool) bool {
+	if len(sources) == 0 {
+		return fallback
+	}
+	for _, s := range sources {
+		if s.lockOnLidClose {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) buildSuspendedStatusReportLocked() StatusReport {
 	now := e.clock.Now().UTC()
-	policyActive := e.state.Enabled && (e.state.ExpiresAt == nil || now.Before(*e.state.ExpiresAt))
+	policyActive, activeSources := e.activeSourcesLocked(now)
 	demandAwake := policyActive || len(e.leases) > 0
 	hasExternalDisplay := e.lastSnapshot.ExternalDisplay != nil && *e.lastSnapshot.ExternalDisplay
-	return e.buildStatusReportLocked(demandAwake, false, nil, false, false, hasExternalDisplay, e.lastSleepDisabled)
+	effectiveDS := e.state.DisplaySleep
+	effectiveLock := e.state.LockOnLidClose
+	if len(activeSources) > 0 {
+		effectiveDS = mergeDisplaySleep(activeSources, e.state.DisplaySleep)
+		effectiveLock = mergeLockOnLidClose(activeSources, e.state.LockOnLidClose)
+	}
+	return e.buildStatusReportLocked(demandAwake, false, nil, false, false, hasExternalDisplay, e.lastSleepDisabled, effectiveDS, effectiveLock)
 }
 
 func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap SystemSnapshot, seq uint64, useSampled bool) (StatusReport, *pendingLockTask, error) {
@@ -916,10 +1151,11 @@ func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap Sy
 		e.notifyExpiresLocked()
 	}
 
-	// 2. Demand evaluation (spec section 4.1).
-	policyActive := e.state.Enabled && (e.state.ExpiresAt == nil || now.Before(*e.state.ExpiresAt))
+	// 2. Active sources & demand evaluation (spec section 4.1.1 & 4.1.2).
+	policyActive, activeSources := e.activeSourcesLocked(now)
 	hasActiveLeases := len(e.leases) > 0
 	demandAwake := policyActive || hasActiveLeases
+	effectiveOn := mergeOnPolicy(activeSources, e.state.On)
 
 	// 3. Apply sampled snapshot if fresh (discard out-of-order stale snapshots).
 	if useSampled && seq >= e.lastAppliedProbeSeq {
@@ -937,16 +1173,34 @@ func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap Sy
 		guardrailReason *Reason
 	)
 	if demandAwake {
-		powerPass, guardrailReason = e.evalPowerAndBatteryGuardrailLocked(snap)
+		powerPass, guardrailReason = e.evalPowerAndBatteryGuardrailLocked(snap, effectiveOn)
 	} else {
 		e.lowBatteryPaused = false
 	}
 	thermalPass := evalThermalGuardrail(snap)
 	guardrailsPass := powerPass && thermalPass
 
-	// 5. Want awake.
+	// 5. Want awake & merged lid policies (spec section 4.1.2 & 4.1.3).
 	wantAwake := demandAwake && guardrailsPass
 	e.lastWantAwake = wantAwake
+
+	var (
+		effectiveDisplaySleep   int
+		effectiveLockOnLidClose bool
+	)
+	if wantAwake {
+		qual := qualifyingSources(activeSources, snap.PowerSource)
+		effectiveDisplaySleep = mergeDisplaySleep(qual, e.state.DisplaySleep)
+		effectiveLockOnLidClose = mergeLockOnLidClose(qual, e.state.LockOnLidClose)
+	} else if len(activeSources) > 0 {
+		effectiveDisplaySleep = mergeDisplaySleep(activeSources, e.state.DisplaySleep)
+		effectiveLockOnLidClose = mergeLockOnLidClose(activeSources, e.state.LockOnLidClose)
+	} else {
+		effectiveDisplaySleep = e.state.DisplaySleep
+		effectiveLockOnLidClose = e.state.LockOnLidClose
+	}
+	e.lastEffectiveDisplaySleep = effectiveDisplaySleep
+	e.lastEffectiveLockOnLidClose = effectiveLockOnLidClose
 
 	// 6. Read actual SleepDisabled and apply / heal drift (spec section 4.3).
 	var actionErr error
@@ -1006,12 +1260,12 @@ func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap Sy
 
 	// 8. Declarative display sleep override & drift healing (spec section 4.5.3 & 4.3).
 	// Never blocks or revokes disablesleep 1/0.
-	wantDisplaySleepOverride := wantAwake && lidCloseSettled && !hasExternalDisplay && e.state.DisplaySleep > 0
-	e.reconcileDisplaySleepLocked(ctx, wantDisplaySleepOverride)
+	wantDisplaySleepOverride := wantAwake && lidCloseSettled && !hasExternalDisplay && effectiveDisplaySleep > 0
+	e.reconcileDisplaySleepLocked(ctx, wantDisplaySleepOverride, effectiveDisplaySleep)
 
 	// 9. Edge-triggered screen lock evaluation (spec section 4.5.2, 4.5.4, 4.5.5).
 	var pendingLock *pendingLockTask
-	if wantAwake && e.state.LockOnLidClose {
+	if wantAwake && effectiveLockOnLidClose {
 		if edgeTriggered && hasExternalDisplay {
 			t := now
 			out := LockOutcomeSkippedExternalDisplay
@@ -1052,7 +1306,7 @@ func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap Sy
 	e.notifyLidPollLocked()
 
 	// 11. Build StatusReport.
-	report := e.buildStatusReportLocked(demandAwake, guardrailsPass, guardrailReason, wantAwake, wantDisplaySleepOverride, hasExternalDisplay, actualSleepDisabled)
+	report := e.buildStatusReportLocked(demandAwake, guardrailsPass, guardrailReason, wantAwake, wantDisplaySleepOverride, hasExternalDisplay, actualSleepDisabled, effectiveDisplaySleep, effectiveLockOnLidClose)
 	return report, pendingLock, actionErr
 }
 
@@ -1165,7 +1419,7 @@ func (e *Engine) advanceLidStateLocked(now time.Time, observed LidState, hasExte
 	return false, false
 }
 
-func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride bool) {
+func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride bool, targetMinutes int) {
 	if e.display == nil {
 		e.lastDisplaySleepMinutes = nil
 		if !wantOverride {
@@ -1194,7 +1448,7 @@ func (e *Engine) reconcileDisplaySleepLocked(ctx context.Context, wantOverride b
 			return
 		}
 
-		target := e.state.DisplaySleep
+		target := targetMinutes
 		if !e.displayOverrideActive || e.displayRestoredPendingClear {
 			// Capture a restorable pre-override baseline AND persist it BEFORE calling pmset displaysleep (spec section 4.5.3).
 			var (
@@ -1620,6 +1874,8 @@ func (e *Engine) buildStatusReportLocked(
 	wantDisplaySleepOverride bool,
 	hasExternalDisplay bool,
 	actualSleepDisabled bool,
+	effectiveDisplaySleep int,
+	effectiveLockOnLidClose bool,
 ) StatusReport {
 	effectiveAwake := wantAwake && actualSleepDisabled && e.lastDriftErr == nil
 
@@ -1641,7 +1897,7 @@ func (e *Engine) buildStatusReportLocked(
 	switch {
 	case e.displayLastErr != nil:
 		dispState = DisplaySleepError
-	case e.state.DisplaySleep == 0:
+	case effectiveDisplaySleep == 0:
 		dispState = DisplaySleepDisabled
 	case !wantAwake:
 		dispState = DisplaySleepInactive
@@ -1662,7 +1918,7 @@ func (e *Engine) buildStatusReportLocked(
 	// Compute effective.lock_on_lid_close.state (spec section 3.3.5).
 	var lockState LockState
 	switch {
-	case !e.state.LockOnLidClose:
+	case !effectiveLockOnLidClose:
 		lockState = LockStateDisabled
 	case !wantAwake:
 		lockState = LockStateInactive
@@ -1709,7 +1965,7 @@ func (e *Engine) buildStatusReportLocked(
 			LastDriftAt:   driftAtCopy,
 			DisplaySleep: EffectiveDisplaySleep{
 				Managed:       e.displayManaged,
-				TargetMinutes: e.state.DisplaySleep,
+				TargetMinutes: effectiveDisplaySleep,
 				State:         dispState,
 				DriftDetected: e.displayDriftDetected,
 				LastError:     dispErrStr,
@@ -1787,14 +2043,14 @@ func (e *Engine) effectiveLockStatusLocked(state LockState) EffectiveLockOnLidCl
 	}
 }
 
-func (e *Engine) evalPowerAndBatteryGuardrailLocked(snap SystemSnapshot) (bool, *Reason) {
+func (e *Engine) evalPowerAndBatteryGuardrailLocked(snap SystemSnapshot, effectiveOn OnPolicy) (bool, *Reason) {
 	// Whenever plugged into AC, clear low_battery_paused (spec section 4.2.2).
 	if snap.PowerSource == PowerAC {
 		e.lowBatteryPaused = false
 		return true, nil
 	}
 
-	switch e.state.On {
+	switch effectiveOn {
 	case OnAC:
 		// Both battery and unknown are conservatively blocked.
 		e.lowBatteryPaused = false
@@ -1848,6 +2104,7 @@ func (e *Engine) sortedLeasesLocked() []Lease {
 			s := *l.LogPath
 			cp.LogPath = &s
 		}
+		cp.Policy = l.Policy.Clone()
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {

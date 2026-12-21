@@ -115,12 +115,17 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 					}
 				}
 				b.WriteString(fmt.Sprintf("  - %s [%s] %s · %s\n", lease.ID, mode, pidPart, lease.Command))
+				if overrides := FormatLeasePolicyOverrides(lease.Policy); overrides != "" {
+					b.WriteString(fmt.Sprintf("    策略覆盖：%s\n", overrides))
+				}
 				if lease.Detached {
 					logStr := ""
 					if lease.LogPath != nil {
 						logStr = *lease.LogPath
 					}
-					b.WriteString(fmt.Sprintf("    日志：%s · 停止：kill %d\n", logStr, lease.PID))
+					b.WriteString(fmt.Sprintf("    日志：%s · 停止：lid-awake lease stop %s\n", logStr, lease.ID))
+				} else {
+					b.WriteString(fmt.Sprintf("    停止：lid-awake lease stop %s\n", lease.ID))
 				}
 			}
 		}
@@ -133,7 +138,7 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 
 func formatDisplaySleepLine(report core.StatusReport) string {
 	ds := report.Effective.DisplaySleep
-	cfgMins := report.Desired.DisplaySleep
+	cfgMins := ds.TargetMinutes
 	curStr := "未知"
 	if report.Actual.DisplaySleepMinutes != nil {
 		curStr = fmt.Sprintf("%d 分钟", *report.Actual.DisplaySleepMinutes)
@@ -233,17 +238,34 @@ func formatPolicyLine(d core.DesiredStatus, now time.Time) string {
 		cond = "仅接电源（--on ac）"
 	}
 
+	leaseBatteryOverride := false
+	for _, l := range d.ActiveLeases {
+		if l.Policy.On != nil && *l.Policy.On == core.OnBattery {
+			leaseBatteryOverride = true
+			break
+		}
+	}
+
 	if !d.Enabled {
+		if leaseBatteryOverride && d.On != core.OnBattery {
+			return fmt.Sprintf("生效条件：未开启（配置：%s；活跃租约覆盖含 --on battery）", cond)
+		}
 		return fmt.Sprintf("生效条件：未开启（配置：%s）", cond)
 	}
 	if d.ExpiresAt == nil {
 		if d.On == core.OnAC {
+			if leaseBatteryOverride {
+				return "生效条件：仅接电源（--on ac，一直生效直到 disable；活跃租约覆盖含 --on battery）"
+			}
 			return "生效条件：仅接电源（--on ac，一直生效直到 disable）"
 		}
 		return fmt.Sprintf("生效条件：插电及电池供电（--on battery，下限 %d%% / 恢复 %d%%，一直生效直到 disable）", d.MinBattery, d.ResumeBattery)
 	}
 	rem := d.ExpiresAt.Sub(now)
 	expLocal := d.ExpiresAt.Local().Format("2006-01-02 15:04")
+	if leaseBatteryOverride && d.On != core.OnBattery {
+		return fmt.Sprintf("生效条件：%s · 到期：%s（剩余 %s；活跃租约覆盖含 --on battery）", cond, expLocal, formatRemainingCN(rem))
+	}
 	return fmt.Sprintf("生效条件：%s · 到期：%s（剩余 %s）", cond, expLocal, formatRemainingCN(rem))
 }
 
@@ -309,6 +331,77 @@ func FormatConfigText(cfg core.ConfigView) string {
 		b.WriteString("expires_at:         null (一直生效直到 disable)\n")
 	} else {
 		b.WriteString(fmt.Sprintf("expires_at:         %s\n", cfg.ExpiresAt.UTC().Format(time.RFC3339)))
+	}
+	return b.String()
+}
+
+// FormatLeasePolicyOverrides renders non-nil per-lease policy overrides as CLI flags (e.g. "--on battery, --display-sleep 0").
+// Returns empty string when all fields inherit global configuration.
+func FormatLeasePolicyOverrides(p core.LeasePolicy) string {
+	var parts []string
+	if p.On != nil {
+		parts = append(parts, fmt.Sprintf("--on %s", *p.On))
+	}
+	if p.DisplaySleep != nil {
+		parts = append(parts, fmt.Sprintf("--display-sleep %d", *p.DisplaySleep))
+	}
+	if p.LockOnLidClose != nil {
+		val := "off"
+		if *p.LockOnLidClose {
+			val = "on"
+		}
+		parts = append(parts, fmt.Sprintf("--lock-on-lid-close %s", val))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// FormatLeaseListJSON serializes LeaseListResult as formatted JSON matching spec section 3.3.8.
+func FormatLeaseListJSON(res core.LeaseListResult) (string, error) {
+	if res.SchemaVersion == 0 {
+		res.SchemaVersion = core.SchemaVersion
+	}
+	if res.Leases == nil {
+		res.Leases = []core.Lease{}
+	}
+	b, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b) + "\n", nil
+}
+
+// FormatLeaseListText renders human-readable `lid-awake lease list` output matching spec section 3.3.8.
+func FormatLeaseListText(res core.LeaseListResult) string {
+	if len(res.Leases) == 0 {
+		return "当前无活跃保活租约。\n"
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("活跃保活租约（%d 个）：\n", len(res.Leases)))
+	for _, lease := range res.Leases {
+		mode := "前台"
+		if lease.Detached {
+			mode = "后台"
+		}
+		pidPart := fmt.Sprintf("PID %d", lease.PID)
+		if lease.ChildPID != nil && *lease.ChildPID > 0 {
+			if lease.Detached {
+				pidPart = fmt.Sprintf("PID %d (wrapper %d)", *lease.ChildPID, lease.PID)
+			} else {
+				pidPart = fmt.Sprintf("PID %d (cli %d)", *lease.ChildPID, lease.PID)
+			}
+		}
+		b.WriteString(fmt.Sprintf("  - %s [%s] %s · %s\n", lease.ID, mode, pidPart, lease.Command))
+
+		startedStr := lease.StartedAt.Local().Format("2006-01-02 15:04:05")
+		if overrides := FormatLeasePolicyOverrides(lease.Policy); overrides != "" {
+			b.WriteString(fmt.Sprintf("    启动时间：%s · 策略覆盖：%s\n", startedStr, overrides))
+		} else {
+			b.WriteString(fmt.Sprintf("    启动时间：%s · 策略：继承全局\n", startedStr))
+		}
+		if lease.Detached && lease.LogPath != nil && *lease.LogPath != "" {
+			b.WriteString(fmt.Sprintf("    日志：%s\n", *lease.LogPath))
+		}
+		b.WriteString(fmt.Sprintf("    停止：lid-awake lease stop %s\n", lease.ID))
 	}
 	return b.String()
 }

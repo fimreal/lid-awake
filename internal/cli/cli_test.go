@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"git.epurs.com/agentteams/lid-awake/internal/core"
 	"git.epurs.com/agentteams/lid-awake/internal/daemon"
 	"git.epurs.com/agentteams/lid-awake/internal/install"
+	"git.epurs.com/agentteams/lid-awake/internal/ipc"
 	"git.epurs.com/agentteams/lid-awake/internal/store"
 )
 
@@ -142,7 +144,7 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 	}
 
 	// Subcommand help equivalence: help <cmd> == <cmd> --help == <cmd> -h.
-	for _, cmd := range []string{"enable", "disable", "run", "status", "config", "install", "uninstall", "version", "upgrade"} {
+	for _, cmd := range []string{"enable", "disable", "run", "lease", "status", "config", "install", "uninstall", "version", "upgrade"} {
 		ch, outH, _ := runCLI(app, "help", cmd)
 		cf, outF, _ := runCLI(app, cmd, "--help")
 		cs, outS, _ := runCLI(app, cmd, "-h")
@@ -155,6 +157,12 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 		if !strings.Contains(outH, "示例:") {
 			t.Fatalf("%s help must include usage example", cmd)
 		}
+	}
+	// `lid-awake lease` (no args) == `lid-awake lease --help`.
+	cl0, outL0, _ := runCLI(app, "lease")
+	_, outLH, _ := runCLI(app, "lease", "--help")
+	if cl0 != 0 || outL0 != outLH {
+		t.Fatalf("`lease` (no args) must match `lease --help` (code=%d)", cl0)
 	}
 
 	// enable --help must clarify --on battery means AC + battery.
@@ -170,13 +178,18 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 		}
 	}
 
-	// run --help must state run does not modify enable and rejects --for/--on.
+	// run --help must state run does not modify state.json, accepts lease-level flags, and rejects --for.
 	_, rHelp, _ := runCLI(app, "run", "--help")
 	for _, must := range []string{
-		"不修改已 enable 的持久策略",
+		"不修改 ~/.lid-awake/state.json 中的持久策略",
 		"run 不能带 --for",
 		"不含温度保护",
 		"--detach",
+		"--on <ac|battery>",
+		"--display-sleep <0..180>",
+		"--lock-on-lid-close <on|off>",
+		"lid-awake lease list",
+		"lid-awake lease stop <lease_id>",
 	} {
 		if !strings.Contains(rHelp, must) {
 			t.Fatalf("run --help missing %q", must)
@@ -205,12 +218,31 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		{"enable", "--display-sleep", "1"},
 		{"enable", "--lock-on-lid-close", "on"},
 		{"run", "--for", "1h", "--", "echo", "hi"},
-		{"run", "--on", "battery", "--", "echo", "hi"},
+		{"run", "--for=1h", "--", "echo", "hi"},
+		{"run", "--min-battery", "30", "--", "echo", "hi"},
+		{"run", "--min-battery=30", "--", "echo", "hi"},
+		{"run", "--duration", "1h", "--", "echo", "hi"},
+		{"run", "--on-battery", "--", "echo", "hi"},
+		{"run", "--allow-battery", "--", "echo", "hi"},
 		{"run", "--detach", "--for", "1h", "--", "echo", "hi"},
-		{"run", "--detach", "--on", "ac", "--", "echo", "hi"},
+		{"run", "--on", "invalid", "--", "echo", "hi"},
+		{"run", "--on=invalid", "--", "echo", "hi"},
+		{"run", "--on"},
+		{"run", "--display-sleep", "-1", "--", "echo", "hi"},
+		{"run", "--display-sleep=181", "--", "echo", "hi"},
+		{"run", "--display-sleep", "abc", "--", "echo", "hi"},
+		{"run", "--lock-on-lid-close", "true", "--", "echo", "hi"},
+		{"run", "--lock-on-lid-close=1", "--", "echo", "hi"},
+		{"run", "--lock-on-lid-close", "ON", "--", "echo", "hi"},
 		{"run"},
 		{"run", "--"},
 		{"run", "echo", "missing-dashdash"},
+		{"lease", "unknown"},
+		{"lease", "list", "extra"},
+		{"lease", "list", "--bad"},
+		{"lease", "stop"},
+		{"lease", "stop", "lease-1", "extra"},
+		{"lease", "stop", "--bad"},
 		{"config", "set", "unknown-key", "20"},
 		{"config", "set", "min-battery", "4"},
 		{"config", "set", "min-battery", "96"},
@@ -604,4 +636,233 @@ func TestCLIUninstallOutputMatchesActualRestoreResult(t *testing.T) {
 			t.Fatalf("expected stdout to report skipped without snapshot, got: %q", stdout)
 		}
 	})
+}
+
+func TestCLILeaseCommandsAndRunPolicyOverrides(t *testing.T) {
+	sock, pwr, prb, statePath := startTestDaemon(t, core.SystemSnapshot{
+		PowerSource:     core.PowerBattery,
+		BatteryPercent:  80,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalNominal,
+	})
+	app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
+
+	// 1. Empty `lease list` (text and JSON).
+	code, out, stderr := runCLI(app, "lease", "list")
+	if code != ExitOK || !strings.Contains(out, "当前无活跃保活租约") {
+		t.Fatalf("empty lease list: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	code, jsonOut, stderr := runCLI(app, "lease", "list", "--json")
+	if code != ExitOK {
+		t.Fatalf("empty lease list --json: code=%d stderr=%q", code, stderr)
+	}
+	var emptyList map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &emptyList); err != nil {
+		t.Fatalf("invalid lease list JSON: %v\n%s", err, jsonOut)
+	}
+	if leases, ok := emptyList["leases"].([]any); !ok || len(leases) != 0 {
+		t.Fatalf("expected leases:[], got %s", jsonOut)
+	}
+
+	// 2. `lease stop` nonexistent -> exit 1 with actionable message.
+	code, _, stderr = runCLI(app, "lease", "stop", "lease-404")
+	if code != ExitRuntime || !strings.Contains(stderr, "未找到活跃租约 lease-404") || !strings.Contains(stderr, "lid-awake lease list") {
+		t.Fatalf("lease stop not_found: code=%d stderr=%q", code, stderr)
+	}
+
+	// 3. `run` accepts --on, --display-sleep, --lock-on-lid-close (both space and = forms),
+	//    keeps awake on battery, and does NOT modify state.json.
+	beforeState, _ := os.ReadFile(statePath)
+	code, out, stderr = runCLI(app, "run", "--on", "battery", "--display-sleep=0", "--lock-on-lid-close", "off", "--", "sh", "-c", "echo policy-ok")
+	if code != ExitOK || strings.TrimSpace(out) != "policy-ok" {
+		t.Fatalf("run with policy overrides: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	afterState, _ := os.ReadFile(statePath)
+	if string(beforeState) != string(afterState) {
+		t.Fatalf("run with policy overrides modified state.json")
+	}
+
+	// 4. Active lease visible in `lease list`, `lease list --json`, `status`, `status --json`, then stopped via `lease stop`.
+	client := ipc.NewClient(sock)
+	onBatt := core.OnBattery
+	dsZero := 0
+	lockOff := false
+	lConn, err := client.OpenLease(context.Background(), ipc.AcquireLeaseRequest{
+		PID:      os.Getpid(),
+		Command:  "rsync -av ./data remote:/backup",
+		Detached: true,
+		Policy: &core.LeasePolicy{
+			On:             &onBatt,
+			DisplaySleep:   &dsZero,
+			LockOnLidClose: &lockOff,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenLease: %v", err)
+	}
+	defer lConn.Close()
+	childPID := 99999
+	logPath := "/Users/alice/.lid-awake/logs/run-" + lConn.Result.LeaseID + ".log"
+	_ = lConn.Update(&childPID, &logPath)
+
+	// Text `lease list` shows overrides, log path, and stop command.
+	code, listText, stderr := runCLI(app, "lease", "list")
+	if code != ExitOK {
+		t.Fatalf("lease list: code=%d stderr=%q", code, stderr)
+	}
+	for _, want := range []string{
+		lConn.Result.LeaseID,
+		"[后台]",
+		"--on battery, --display-sleep 0, --lock-on-lid-close off",
+		logPath,
+		"lid-awake lease stop " + lConn.Result.LeaseID,
+	} {
+		if !strings.Contains(listText, want) {
+			t.Fatalf("lease list text missing %q:\n%s", want, listText)
+		}
+	}
+
+	// JSON `lease list --json` schema matches spec section 3.3.8.
+	code, listJSON, stderr := runCLI(app, "lease", "list", "--json")
+	if code != ExitOK {
+		t.Fatalf("lease list --json: code=%d stderr=%q", code, stderr)
+	}
+	var listRes core.LeaseListResult
+	if err := json.Unmarshal([]byte(listJSON), &listRes); err != nil {
+		t.Fatalf("unmarshal lease list JSON: %v\n%s", err, listJSON)
+	}
+	if listRes.SchemaVersion != 1 || len(listRes.Leases) != 1 || listRes.Leases[0].ID != lConn.Result.LeaseID {
+		t.Fatalf("unexpected LeaseListResult: %+v", listRes)
+	}
+	if listRes.Leases[0].Policy.On == nil || *listRes.Leases[0].Policy.On != core.OnBattery ||
+		listRes.Leases[0].Policy.DisplaySleep == nil || *listRes.Leases[0].Policy.DisplaySleep != 0 ||
+		listRes.Leases[0].Policy.LockOnLidClose == nil || *listRes.Leases[0].Policy.LockOnLidClose != false {
+		t.Fatalf("unexpected lease policy in JSON: %+v", listRes.Leases[0].Policy)
+	}
+
+	// `status --json` backward compatibility: exact 6 top-level keys + active_leases[].policy.
+	code, stJSON, _ := runCLI(app, "status", "--json")
+	if code != ExitOK {
+		t.Fatalf("status --json: code=%d", code)
+	}
+	var rawStatus map[string]any
+	if err := json.Unmarshal([]byte(stJSON), &rawStatus); err != nil {
+		t.Fatalf("unmarshal status JSON: %v", err)
+	}
+	if len(rawStatus) != 6 {
+		t.Fatalf("expected 6 top-level keys in status --json, got %d: %v", len(rawStatus), rawStatus)
+	}
+	desMap := rawStatus["desired"].(map[string]any)
+	leasesArr := desMap["active_leases"].([]any)
+	firstLease := leasesArr[0].(map[string]any)
+	for _, k := range []string{"id", "pid", "child_pid", "command", "detached", "log_path", "started_at", "policy"} {
+		if _, ok := firstLease[k]; !ok {
+			t.Fatalf("status desired.active_leases[0] missing key %q", k)
+		}
+	}
+
+	// `status` text displays policy overrides and `lid-awake lease stop <id>`.
+	code, stText, _ := runCLI(app, "status")
+	if code != ExitOK {
+		t.Fatalf("status text: code=%d", code)
+	}
+	for _, want := range []string{
+		"合盖后：不会睡眠",
+		"活跃租约覆盖含 --on battery",
+		"策略覆盖：--on battery, --display-sleep 0, --lock-on-lid-close off",
+		"lid-awake lease stop " + lConn.Result.LeaseID,
+	} {
+		if !strings.Contains(stText, want) {
+			t.Fatalf("status text missing %q:\n%s", want, stText)
+		}
+	}
+
+	// `lease stop <id>` succeeds (exit 0) and restores default sleep.
+	code, stopOut, stderr := runCLI(app, "lease", "stop", lConn.Result.LeaseID)
+	if code != ExitOK {
+		t.Fatalf("lease stop: code=%d out=%q stderr=%q", code, stopOut, stderr)
+	}
+	if !strings.Contains(stopOut, "已停止保活租约 "+lConn.Result.LeaseID) || !strings.Contains(stopOut, "已恢复默认合盖睡眠") {
+		t.Fatalf("unexpected lease stop output:\n%s", stopOut)
+	}
+
+	// Daemon stopped -> `lease list` and `lease stop` return exit 3.
+	stoppedApp := &App{SocketPath: filepath.Join(t.TempDir(), "missing.sock")}
+	if code, _, stderr := runCLI(stoppedApp, "lease", "list"); code != ExitEnvOrPerm || !strings.Contains(stderr, "sudo lid-awake install") {
+		t.Fatalf("lease list when stopped: code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runCLI(stoppedApp, "lease", "stop", "lease-1"); code != ExitEnvOrPerm || !strings.Contains(stderr, "sudo lid-awake install") {
+		t.Fatalf("lease stop when stopped: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestCLILeaseStopForbiddenAndUnauthorizedExitCodes(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+
+	pwr := &stubPower{}
+	prb := &stubProbe{snap: core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  90,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalNominal,
+	}}
+	eng := core.NewEngine(pwr, prb, realClock{}, nil, nil)
+	_, _ = eng.Init(context.Background())
+
+	var mu sync.Mutex
+	curCred := ipc.PeerCred{UID: 501, GID: 20, PID: 1000, Valid: true}
+	setCred := func(c ipc.PeerCred) {
+		mu.Lock()
+		curCred = c
+		mu.Unlock()
+	}
+
+	srv := ipc.NewServer(sock, eng, nil, ipc.WithPeerCredExtractor(func(_ net.Conn) (ipc.PeerCred, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return curCred, nil
+	}))
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// UID 501 acquires a lease.
+	client := ipc.NewClient(sock)
+	lConn, err := client.OpenLease(context.Background(), ipc.AcquireLeaseRequest{Command: "sleep 30"})
+	if err != nil {
+		t.Fatalf("OpenLease: %v", err)
+	}
+	defer lConn.Close()
+
+	app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
+
+	// UID 502 tries `lease stop` -> exit 3 with forbidden actionable prompt.
+	setCred(ipc.PeerCred{UID: 502, GID: 20, PID: 2000, Valid: true})
+	code, _, stderr := runCLI(app, "lease", "stop", lConn.Result.LeaseID)
+	if code != ExitEnvOrPerm || !strings.Contains(stderr, "不属于当前用户") || !strings.Contains(stderr, "sudo lid-awake lease stop "+lConn.Result.LeaseID) {
+		t.Fatalf("forbidden lease stop: code=%d stderr=%q", code, stderr)
+	}
+
+	// Invalid LOCAL_PEERCRED -> exit 3 with unauthorized message (or connection closed).
+	setCred(ipc.PeerCred{Valid: false})
+	code, _, stderr = runCLI(app, "lease", "stop", lConn.Result.LeaseID)
+	if code != ExitEnvOrPerm && code != ExitRuntime {
+		t.Fatalf("unauthorized lease stop: unexpected code=%d stderr=%q", code, stderr)
+	}
+	if code == ExitEnvOrPerm && !strings.Contains(stderr, "LOCAL_PEERCRED") {
+		t.Fatalf("unauthorized lease stop missing LOCAL_PEERCRED hint: %q", stderr)
+	}
+
+	// Root (UID 0) succeeds -> exit 0.
+	setCred(ipc.PeerCred{UID: 0, GID: 0, PID: 1, Valid: true})
+	code, out, stderr := runCLI(app, "lease", "stop", lConn.Result.LeaseID)
+	if code != ExitOK || !strings.Contains(out, "已停止保活租约 "+lConn.Result.LeaseID) {
+		t.Fatalf("root lease stop: code=%d out=%q stderr=%q", code, out, stderr)
+	}
 }

@@ -23,6 +23,7 @@ const (
 	DefaultPolicyProbeTimeout = 2 * time.Second
 	DefaultPolicyProbeTTL     = 30 * time.Second
 	DefaultStatusPolicyWait   = 50 * time.Millisecond
+	DefaultLeaseStopGrace     = 2 * time.Second
 
 	ThermalNotSupportedNote = "MVP 不含温度保护（预留 v1.1）"
 )
@@ -192,15 +193,76 @@ func DefaultState(now time.Time) PersistedState {
 	}
 }
 
+// LeasePolicy holds optional per-lease policy overrides (nil means inherit global state.json) (spec section 3.3.4 & 9.1).
+type LeasePolicy struct {
+	On             *OnPolicy `json:"on"`
+	DisplaySleep   *int      `json:"display_sleep"`
+	LockOnLidClose *bool     `json:"lock_on_lid_close"`
+}
+
+// Clone returns a deep copy of LeasePolicy.
+func (p LeasePolicy) Clone() LeasePolicy {
+	var out LeasePolicy
+	if p.On != nil {
+		v := *p.On
+		out.On = &v
+	}
+	if p.DisplaySleep != nil {
+		v := *p.DisplaySleep
+		out.DisplaySleep = &v
+	}
+	if p.LockOnLidClose != nil {
+		v := *p.LockOnLidClose
+		out.LockOnLidClose = &v
+	}
+	return out
+}
+
+// HasOverrides reports whether any per-lease policy override field is set.
+func (p LeasePolicy) HasOverrides() bool {
+	return p.On != nil || p.DisplaySleep != nil || p.LockOnLidClose != nil
+}
+
+// ValidateLeasePolicy checks that any non-nil fields in LeasePolicy have valid values.
+func ValidateLeasePolicy(p LeasePolicy) error {
+	if p.On != nil && !p.On.Valid() {
+		return ErrInvalidArg
+	}
+	if p.DisplaySleep != nil && !ValidateDisplaySleep(*p.DisplaySleep) {
+		return ErrInvalidArg
+	}
+	return nil
+}
+
 // Lease represents an in-memory run lease (never persisted to disk).
 type Lease struct {
-	ID        string    `json:"id"`
-	PID       int       `json:"pid"`
-	ChildPID  *int      `json:"child_pid"`
-	Command   string    `json:"command"`
-	Detached  bool      `json:"detached"`
-	LogPath   *string   `json:"log_path"`
-	StartedAt time.Time `json:"started_at"`
+	ID        string      `json:"id"`
+	PID       int         `json:"pid"`
+	ChildPID  *int        `json:"child_pid"`
+	Command   string      `json:"command"`
+	Detached  bool        `json:"detached"`
+	LogPath   *string     `json:"log_path"`
+	StartedAt time.Time   `json:"started_at"`
+	Policy    LeasePolicy `json:"policy"`
+	OwnerUID  uint32      `json:"-"`
+}
+
+// LeaseListResult matches spec section 3.3.8 & 6 `lease_list` / `lease list --json` schema.
+type LeaseListResult struct {
+	SchemaVersion int     `json:"schema_version"`
+	Leases        []Lease `json:"leases"`
+}
+
+// LeaseStopResult matches spec section 3.3.8 & 6 `lease_stop` response schema.
+type LeaseStopResult struct {
+	LeaseID       string  `json:"lease_id"`
+	PID           int     `json:"pid"`
+	ChildPID      *int    `json:"child_pid"`
+	Stopped       bool    `json:"stopped"`
+	Signal        *string `json:"signal"`
+	ProcessExited bool    `json:"process_exited"`
+	Awake         bool    `json:"awake"`
+	Reason        *Reason `json:"reason"`
 }
 
 // SystemSnapshot is the read-only snapshot returned by SystemProbe.
