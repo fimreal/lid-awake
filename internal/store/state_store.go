@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"git.epurs.com/multica_agents/lid-awake/internal/core"
+	"git.epurs.com/agentteams/lid-awake/internal/core"
 )
 
 const (
