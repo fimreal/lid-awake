@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"git.epurs.com/multica_agents/lid-awake/internal/core"
+	"git.epurs.com/agentteams/lid-awake/internal/core"
 )
 
 // FormatStatusJSON serializes StatusReport as formatted JSON matching spec section 3.3.5.

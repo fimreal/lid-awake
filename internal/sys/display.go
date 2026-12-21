@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"git.epurs.com/multica_agents/lid-awake/internal/core"
+	"git.epurs.com/agentteams/lid-awake/internal/core"
 )
 
 // PMSetDisplayController implements core.DisplayController via macOS `pmset` (spec section 4.5.3 & 9.1).

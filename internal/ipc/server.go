@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"git.epurs.com/multica_agents/lid-awake/internal/core"
-	"git.epurs.com/multica_agents/lid-awake/internal/version"
+	"git.epurs.com/agentteams/lid-awake/internal/core"
+	"git.epurs.com/agentteams/lid-awake/internal/version"
 )
 
 const (

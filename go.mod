@@ -1,3 +1,3 @@
-module git.epurs.com/multica_agents/lid-awake
+module git.epurs.com/agentteams/lid-awake
 
 go 1.24

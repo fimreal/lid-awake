@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 
-	"git.epurs.com/multica_agents/lid-awake/internal/cli"
+	"git.epurs.com/agentteams/lid-awake/internal/cli"
 )
 
 func main() {
