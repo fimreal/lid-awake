@@ -804,3 +804,120 @@ func TestUninstallWithActivePolicyClosedLidAndRunLease(t *testing.T) {
 		t.Fatalf("final displaysleep must be {15, 5} after uninstall, got %+v (events=%v)", finalDisplayProfile, recorded)
 	}
 }
+
+type stubDaemonTerminator struct {
+	mu    sync.Mutex
+	calls []int
+}
+
+func (s *stubDaemonTerminator) TerminateLeaseProcess(_ context.Context, pid int, _ *int, _ uint32, _ time.Duration) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, pid)
+	return "SIGTERM", true, nil
+}
+
+func TestDaemonLeaseStopAndPerLeasePolicyLifecycle(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+
+	extFalse := false
+	pwr := &fakePower{}
+	prb := &fakeProbe{snap: core.SystemSnapshot{
+		PowerSource:     core.PowerBattery,
+		BatteryPercent:  80,
+		LidState:        core.LidClosed,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	}}
+	disp := &fakeDisplay{current: 10, profile: core.DisplaySleepProfile{AC: 10, Battery: 5}}
+	term := &stubDaemonTerminator{}
+
+	eng := core.NewEngine(
+		pwr,
+		prb,
+		realClock{},
+		nil,
+		nil,
+		core.WithDisplayController(disp),
+		core.WithLeaseTerminator(term),
+	)
+	d := New(eng, realClock{}, Options{
+		SocketPath:        sock,
+		ReconcileInterval: time.Hour,
+		LidPollInterval:   time.Hour,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- d.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+
+	client := ipc.NewClient(sock)
+	waitDaemon(t, 2*time.Second, func() bool {
+		_, err := client.Ping(context.Background())
+		return err == nil
+	})
+
+	// Configure global display_sleep=0, lock=false (NeedsLidPoll should be false).
+	if _, err := client.ConfigSetDisplaySleep(context.Background(), 0); err != nil {
+		t.Fatalf("ConfigSetDisplaySleep: %v", err)
+	}
+	if _, err := client.ConfigSetLockOnLidClose(context.Background(), false); err != nil {
+		t.Fatalf("ConfigSetLockOnLidClose: %v", err)
+	}
+	if eng.NeedsLidPoll() {
+		t.Fatalf("expected NeedsLidPoll=false initially")
+	}
+
+	// Open lease overriding --on battery --display-sleep 2 while lid is closed on battery.
+	onBatt := core.OnBattery
+	dsTwo := 2
+	leaseConn, err := client.OpenLease(context.Background(), ipc.AcquireLeaseRequest{
+		PID:      9001,
+		Command:  "sleep 30",
+		Detached: true,
+		Policy: &core.LeasePolicy{
+			On:           &onBatt,
+			DisplaySleep: &dsTwo,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenLease: %v", err)
+	}
+	defer leaseConn.Close()
+
+	if !leaseConn.Result.Awake || !pwr.disabled || disp.current != 2 || !eng.NeedsLidPoll() {
+		t.Fatalf("expected awake=true, displaysleep=2, NeedsLidPoll=true; got res=%+v disabled=%v disp=%d poll=%v",
+			leaseConn.Result, pwr.disabled, disp.current, eng.NeedsLidPoll())
+	}
+
+	// Verify lease_list shows the lease and its policy.
+	list, err := client.LeaseList(context.Background())
+	if err != nil || len(list.Leases) != 1 || list.Leases[0].Policy.DisplaySleep == nil || *list.Leases[0].Policy.DisplaySleep != 2 {
+		t.Fatalf("unexpected LeaseList: (%+v, %v)", list, err)
+	}
+
+	// Stop lease via lease_stop -> releases lease, restores displaysleep & SleepDisabled=false, invokes terminator.
+	stopRes, err := client.LeaseStop(context.Background(), leaseConn.Result.LeaseID)
+	if err != nil {
+		t.Fatalf("LeaseStop: %v", err)
+	}
+	if !stopRes.Stopped || stopRes.Awake || pwr.disabled || disp.current != 10 || eng.NeedsLidPoll() {
+		t.Fatalf("expected full restore after LeaseStop: res=%+v disabled=%v disp=%d poll=%v",
+			stopRes, pwr.disabled, disp.current, eng.NeedsLidPoll())
+	}
+	term.mu.Lock()
+	termCalls := len(term.calls)
+	term.mu.Unlock()
+	if termCalls != 1 {
+		t.Fatalf("expected 1 terminator call, got %d", termCalls)
+	}
+}

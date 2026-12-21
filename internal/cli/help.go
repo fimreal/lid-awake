@@ -13,7 +13,8 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
 可用命令:
   enable     开启持久合盖防睡策略（默认仅接电源生效，合盖默认熄屏并锁屏）
   disable    关闭持久合盖防睡策略，恢复默认合盖睡眠
-  run        在指定命令运行期间临时保活（支持 --detach 后台运行）
+  run        在指定命令运行期间临时保活（支持 --detach 与租约级策略覆盖）
+  lease      查看或停止当前活跃的 run 保活租约（lease list / lease stop）
   status     查看当前合盖是否会睡眠、供电/电量、熄屏/锁屏状态与活跃保活任务
   config     查看或修改持久配置（min-battery / display-sleep / lock-on-lid-close）
   install    安装并启动后台服务（需要 sudo）
@@ -29,12 +30,15 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
   lid-awake config set display-sleep 2
   lid-awake config set lock-on-lid-close off
   lid-awake run -- make -j8
+  lid-awake run --on battery --display-sleep 0 -- make -j8
   lid-awake run --detach -- rsync -av ./data remote:/backup
+  lid-awake lease list
+  lid-awake lease stop lease-1
   lid-awake status
 
 说明:
   - --for 不传 = 一直生效直到 disable。
-  - run 不能带 --for（也不接受 --on），定时保活请使用 enable --for。
+  - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖保活期间默认自动熄屏（1 分钟）并锁屏，可通过 config set display-sleep / lock-on-lid-close 调整或关闭。
   - 当前版本不含温度保护（MVP 不提供温度护栏）。
   - 使用 "lid-awake help <command>" 或 "lid-awake <command> --help" 查看子命令详情。
@@ -61,7 +65,7 @@ Flags:
 
 说明:
   - --for 不传 = 一直生效直到 disable。
-  - run 不能带 --for（也不能带 --on），定时保活请使用 enable --for。
+  - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖熄屏与锁屏默认开启，可通过 lid-awake config set display-sleep / lock-on-lid-close 调整或关闭。
   - 当前版本不含温度保护。
 `
@@ -82,25 +86,54 @@ Flags:
   - 当前版本不含温度保护。
 `
 
-const runHelp = `lid-awake run [--detach] -- <cmd> [args...]
+const runHelp = `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
   在指定命令运行期间保持合盖不睡眠，命令结束或异常终止后自动释放保活。
   子进程以当前用户身份运行；默认前台执行，传 --detach 可脱离终端后台运行。
+  可通过租约级 flag 为本次任务临时覆盖供电、合盖熄屏或锁屏策略，任务结束后自动回收，不修改全局配置。
 
 Flags:
-  --detach      后台模式：脱离控制终端（SSH 注销/终端关闭不中断任务与保活），
-                stdout/stderr 写入 ~/.lid-awake/logs/run-<lease_id>.log
-  -h, --help    显示帮助信息
+  --detach                        后台模式：脱离控制终端（SSH 注销/终端关闭不中断任务与保活），
+                                  stdout/stderr 写入 ~/.lid-awake/logs/run-<lease_id>.log
+  --on <ac|battery>               仅本次租约的供电生效条件（默认继承全局配置）
+                                    ac       仅接电源时生效
+                                    battery  插电和电池供电都生效（仍受全局低电量护栏保护）
+  --display-sleep <0..180>        仅本次租约的合盖熄屏时长（分钟，0 = 不主动熄灭；默认继承全局配置）
+  --lock-on-lid-close <on|off>    仅本次租约合盖时是否自动锁屏（默认继承全局配置）
+  -h, --help                      显示帮助信息
 
 示例:
   lid-awake run -- make -j8
-  lid-awake run -- rsync -av ./data remote:/backup
+  lid-awake run --on battery --display-sleep 0 -- make -j8
   lid-awake run --detach -- rsync -av ./data remote:/backup
+  lid-awake run --detach --on battery --lock-on-lid-close off -- ./long-job.sh
 
 说明:
-  - run 仅申请内存临时租约，不修改已 enable 的持久策略（--for 不传 = 一直生效直到 disable）。
-  - run 不能带 --for 或 --on（误带返回退出码 2）；受当前全局供电/电量及合盖熄屏/锁屏配置约束。
+  - run 仅申请内存临时租约，不修改 ~/.lid-awake/state.json 中的持久策略（--for 不传 = 一直生效直到 disable）。
+  - run 不能带 --for（误带返回退出码 2），定时保活请使用 enable --for。
+  - 低电量护栏（min-battery）始终全局生效；未传租约级 flag 时继承全局配置。
+  - 活跃租约可通过 lid-awake lease list 查看、lid-awake lease stop <lease_id> 停止。
   - 当前版本不含温度保护。
+`
+
+const leaseHelp = `lid-awake lease <list|stop> [args...]
+
+  查看或停止当前活跃的 run 保活租约。
+
+子命令:
+  lease list [--json]      列出当前活跃的 run 租约（含 PID、日志路径与租约级策略覆盖）
+  lease stop <lease_id>    按 lease_id 释放指定租约并终止对应 wrapper/子进程
+
+Flags:
+  -h, --help               显示帮助信息
+
+示例:
+  lid-awake lease list
+  lid-awake lease list --json
+  lid-awake lease stop lease-2
+
+说明:
+  - lease stop 仅允许停止当前用户自己的租约（或由 root 执行）。
 `
 
 const statusHelp = `lid-awake status [--json]
@@ -205,6 +238,8 @@ func CommandHelp(cmd string) (string, error) {
 		return disableHelp, nil
 	case "run":
 		return runHelp, nil
+	case "lease":
+		return leaseHelp, nil
 	case "status":
 		return statusHelp, nil
 	case "config":

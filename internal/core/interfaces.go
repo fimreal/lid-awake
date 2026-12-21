@@ -15,6 +15,8 @@ var (
 	ErrInvalidArg = errors.New("invalid argument")
 	// ErrLeaseNotFound indicates a lease ID does not exist.
 	ErrLeaseNotFound = errors.New("lease not found")
+	// ErrForbidden indicates an authenticated caller is not permitted to operate on the target resource.
+	ErrForbidden = errors.New("forbidden")
 	// ErrWritesSuspended indicates daemon system writes are suspended (e.g. during uninstall/shutdown).
 	ErrWritesSuspended = errors.New("daemon system writes suspended")
 )
@@ -88,4 +90,10 @@ type PowerEventWatcher interface {
 // LidEventWatcher emits notifications when AppleClamshellState changes (spec section 9.1).
 type LidEventWatcher interface {
 	Watch(ctx context.Context) <-chan struct{}
+}
+
+// LeaseTerminator abstracts verifying process owner UID (anti-PID-reuse) and stopping
+// a lease's wrapper/child process (SIGTERM with grace timeout -> SIGKILL escalation) (spec section 9.1).
+type LeaseTerminator interface {
+	TerminateLeaseProcess(ctx context.Context, pid int, childPID *int, ownerUID uint32, grace time.Duration) (signal string, exited bool, err error)
 }
