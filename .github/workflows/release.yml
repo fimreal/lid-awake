@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and release macOS arm64
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          commit_short="${COMMIT:0:7}"
+          build_date="$(date -u +%Y-%m-%d)"
+          echo "Building lid-awake ${VERSION} (${commit_short}, ${build_date})"
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 make build \
+            VERSION="${VERSION}" \
+            COMMIT="${commit_short}" \
+            BUILD_DATE="${build_date}"
+          file bin/lid-awake
+
+      - name: Ad-hoc code sign
+        run: |
+          codesign --force --sign - bin/lid-awake
+          codesign --verify --verbose bin/lid-awake
+
+      - name: Package
+        id: package
+        run: |
+          archive="lid-awake_${GITHUB_REF_NAME}_darwin_arm64.tar.gz"
+          mkdir -p package/lid-awake dist
+          cp bin/lid-awake package/lid-awake/
+          cp README.md LICENSE package/lid-awake/
+          tar -czf "dist/${archive}" -C package/lid-awake .
+          (cd dist && shasum -a 256 "${archive}" > SHA256SUMS)
+          echo "archive=dist/${archive}" >> "${GITHUB_OUTPUT}"
+          echo "checksums=dist/SHA256SUMS" >> "${GITHUB_OUTPUT}"
+          cat dist/SHA256SUMS
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          prev_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          {
+            echo "## 变更"
+            if [ -n "${prev_tag}" ]; then
+              echo "From ${prev_tag} to ${TAG}:"
+              git log --no-merges --pretty='- %h %s' "${prev_tag}..${TAG}"
+            else
+              git log --no-merges --pretty='- %h %s' -n 20 "${TAG}"
+            fi
+            echo
+            echo "## 安装与校验"
+            echo '```sh'
+            echo "shasum -a 256 -c SHA256SUMS"
+            echo "tar -xzf lid-awake_${TAG}_darwin_arm64.tar.gz"
+            echo "cd lid-awake"
+            echo "./lid-awake version"
+            echo '```'
+            echo
+            echo "## 签名说明"
+            echo "本构建未签名、未公证（仅做 ad-hoc 签名），首次运行需右键打开，或在终端执行："
+            echo '```sh'
+            echo 'xattr -d com.apple.quarantine ./lid-awake'
+            echo '```'
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksums }}
+          fail_on_unmatched_files: true
