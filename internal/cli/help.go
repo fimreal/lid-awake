@@ -20,7 +20,7 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
   install    安装并启动后台服务（需要 sudo）
   uninstall  恢复默认合盖睡眠与原始 displaysleep 并卸载后台服务（需要 sudo）
   version    显示版本与构建信息
-  upgrade    升级工具（MVP 暂未开放）
+  upgrade    从 GitHub Release 自更新或回退至指定版本（别名：update）
   help       显示命令帮助
 
 示例:
@@ -211,12 +211,28 @@ const versionHelp = `lid-awake version
   lid-awake version
 `
 
-const upgradeHelp = `lid-awake upgrade
+const upgradeHelp = `lid-awake upgrade [tag]
 
-  升级 lid-awake（MVP 暂未开放自更新，请通过 Homebrew 升级）。
+  从 GitHub Release（fimreal/lid-awake）查询目标版本、校验 SHA256SUMS 并原子替换当前二进制，
+  同时在同目录保留 .bak 旧版本副本以便回滚（支持别名 update）。
+
+参数:
+  [tag]         可选，指定目标版本标签（如 v0.2.0），支持升级与降级回退；
+                不传时默认查询最新稳定 Release
+
+Flags:
+  -h, --help    显示帮助信息
 
 示例:
-  brew upgrade lid-awake
+  lid-awake upgrade
+  lid-awake upgrade v0.2.0
+
+说明:
+  - 如通过 Homebrew 安装，请使用 brew upgrade lid-awake 升级。
+  - 升级不修改 ~/.lid-awake 配置与状态，也不会自动执行 sudo lid-awake install。
+  - 若升级期间后台服务正在运行，升级后会提示手动重启 daemon 以切换至新版本。
+  - Release 产物当前仅做 ad-hoc 签名（未公证），首次运行如遇 Gatekeeper 拦截，
+    请右键打开或执行：xattr -d com.apple.quarantine <二进制路径>
 `
 
 const daemonHelp = `lid-awake daemon [flags]
@@ -250,7 +266,7 @@ func CommandHelp(cmd string) (string, error) {
 		return uninstallHelp, nil
 	case "version":
 		return versionHelp, nil
-	case "upgrade":
+	case "upgrade", "update":
 		return upgradeHelp, nil
 	case "daemon":
 		return daemonHelp, nil

@@ -38,6 +38,10 @@ lid-awake run --detach -- rsync -av ./data remote:/backup
 lid-awake status
 lid-awake status --json
 
+# 从 GitHub Release 自更新（或升/降到指定版本）
+lid-awake upgrade
+lid-awake upgrade v0.2.0
+
 # 卸载（强制先恢复 pmset -a disablesleep 0）
 sudo lid-awake uninstall
 ```
