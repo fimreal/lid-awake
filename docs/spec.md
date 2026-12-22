@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
-- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236
+- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新）
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -35,21 +35,20 @@
 ### 1.3 范围与不做项
 
 **当前规格包含**：
-- 核心命令：`enable`、`disable`、`run`、`lease list`、`lease stop`、`status`、`config get`、`config set <min-battery|display-sleep|lock-on-lid-close>`、`install`、`uninstall`、`help`、`version`。
+- 核心命令：`enable`、`disable`、`run`、`lease list`、`lease stop`、`status`、`config get`、`config set <min-battery|display-sleep|lock-on-lid-close>`、`install`、`uninstall`、`help`、`version`、`upgrade`（别名 `update`）。
 - 架构：单二进制双角色（root LaunchDaemon + 非特权 CLI，经 UDS 通信），运行期免密。
 - 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配，全局生效）；`enable --for` 绝对到期时间；`run` 租约仅存内存不干扰持久策略、基于 UDS EOF 防崩溃残留，并支持 `--detach` 脱离终端后台运行（SSH 断开不丢失租约）。
 - `run` 租约管理与租约级策略覆盖：提供 `lease list [--json]` 与 `lease stop <lease_id>` 作为活跃租约的一等观测与停止入口（基于 `LOCAL_PEERCRED` 校验归属，仅允许本人或 `root` 停止，释放租约并终止对应 wrapper/子进程）；支持 `run` 在 `--` 前通过 `--on ac|battery`、`--display-sleep <0..180>`、`--lock-on-lid-close on|off` 声明租约级策略覆盖，在统一状态机中与全局策略和多租约按“更激进”规则合并求值，租约结束/UDS EOF 时随租约回收，不修改全局 `state.json`。
 - 合盖自动熄屏与锁屏（默认开启，可配置、可关闭）：合盖 `open → closed` 边沿检测与防抖、独立 `displaysleep` 控屏（默认 `1` 分钟，`0` = 不主动熄灭保留现状）、`SACLockScreenImmediate` 锁屏（默认 `on`）与 `pmset displaysleepnow` 失败回退、外接显示器自动跳过保护、卸载时连同 `disablesleep` 一并还原安装前 `displaysleep`。
-- 分发：Homebrew tap 为主，`go install` 作为开发者构建方式。
+- 分发与自更新：Homebrew tap 为主，GitHub Release（`fimreal/lid-awake`，`darwin/arm64` ad-hoc 签名包 + `SHA256SUMS`）配合 `lid-awake upgrade [tag]` 提供自更新能力，`go install` 作为开发者构建方式。
 
 **明确不做（Out of Scope）**：
 - `reset` 命令（推迟至 v2）。
-- `upgrade` 自更新实现（保留命令名，调用时明确提示「暂未开放」）。
 - 登录时自动开启防睡（仅在用户曾显式 `enable` 且未过期时由 daemon 开机恢复）。
 - 温度护栏实现（推迟至 v1.1；状态机与 `status --json` 中预留扩展点，并在 `help` / `status` 中明确声明「不含温度保护」）。
 - 新增运行模式（如 auto/continuous/limited）或 Agent 活动感知（现有 `enable` / `enable --for` / `run` 三种生命周期已覆盖主要场景；Agent 活动感知留作远期探索）。
 - 菜单栏 GUI（后续复用同一 daemon 与 UDS 协议）。
-- 独立签名的 release 二进制安装包（需 Apple Developer ID 签名与 Notarization，留待后续）。
+- Apple Developer ID 正式签名与 Notarization 公证包（当前 GitHub Release 产物仅做 ad-hoc 签名，正式签名与公证留待后续）。
 
 ---
 
@@ -134,7 +133,7 @@ lid-awake install
 lid-awake uninstall
 lid-awake help [cmd] / --help / -h
 lid-awake version
-lid-awake upgrade                  # 保留命令名，MVP 报「暂未开放」
+lid-awake upgrade [tag]            # 对接 GitHub Release 自更新（别名：update）
 ```
 
 > 内部命令：`lid-awake daemon`（仅供 LaunchDaemon 调用）、`lid-awake __lock-screen`（仅供 daemon 经 `launchctl asuser` 在控制台用户会话内触发锁屏）、`lid-awake __detach-stage1` / `__detach-wrapper`（仅供 `run --detach` 内部脱离终端使用）。以上内部命令不在面向用户的根 help 常用命令列表中突出推荐。
@@ -673,10 +672,46 @@ lid-awake config <get|set> [key] [value]
   4. 删除 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`、`/var/run/lid-awake.sock`、`/var/db/lid-awake/daemon.json`（及空目录 `/var/db/lid-awake`），以及该管理员用户家目录下的 `~/.lid-awake/state.json`（及空目录 `~/.lid-awake`）。
   5. 输出卸载完成确认（明确说明已恢复默认合盖睡眠与原始 `displaysleep` 设置）。
 
-#### 3.3.7 `lid-awake version` 与 `lid-awake upgrade`
+#### 3.3.7 `lid-awake version` 与 `lid-awake upgrade [tag]`
 
 - **`lid-awake version`**：输出版本号、Git Commit、构建日期及目标平台，例如：`lid-awake v0.2.0 (commit abc1234, built 2026-12-20, darwin/arm64)`，退出码 `0`。
-- **`lid-awake upgrade`**：保留命令名，不执行任何网络请求或文件替换，输出「`upgrade` 暂未开放；如通过 Homebrew 安装，请使用 `brew upgrade lid-awake` 升级。」，返回退出码 `1`。
+- **`lid-awake upgrade [tag]`**（亦接受 `update` 作为别名）：
+  - **作用**：对接 GitHub 仓库 `fimreal/lid-awake` 的 Releases（对齐 QEST-249 `.github/workflows/release.yml` 产物规范），查询目标版本、下载并校验 `SHA256SUMS`、原子替换当前可执行文件，并保留旧版本副本以便回滚。
+  - **参数**：
+    - 不带 `tag`：查询最新稳定 Release（`GET https://api.github.com/repos/fimreal/lid-awake/releases/latest`）。
+    - 带 `tag`（如 `v0.2.0`）：查询指定标签 Release（`GET https://api.github.com/repos/fimreal/lid-awake/releases/tags/<tag>`），**支持升级与降级（回退）**。
+    - `tag` 必须为非空合法标签字符串（禁止包含 `/`、`\`、`..`、空白或控制字符）；传入非法 `tag`、多余位置参数或未知 flag 返回退出码 `2`。
+    - 支持 `-h` / `--help` 输出帮助并返回退出码 `0`。
+  - **前置环境与安装方式检查**：
+    1. **平台校验**：当前 Release 仅提供 Apple Silicon macOS（`darwin/arm64`）产物；在非 `darwin/arm64` 平台运行时返回退出码 `3` 并说明原因。
+    2. **Homebrew 安装检测**：解析当前二进制路径及其符号链接真实路径（`filepath.EvalSymlinks`），若位于 Homebrew 托管目录（如 `/opt/homebrew/Cellar/`、`/usr/local/Cellar/`、`/opt/homebrew/opt/lid-awake/`、`/usr/local/opt/lid-awake/` 或路径包含 `/Cellar/lid-awake/`），**拒绝自行覆写二进制**，输出提示「检测到当前 `lid-awake` 通过 Homebrew 安装，请使用 `brew upgrade lid-awake` 升级。」，返回退出码 `3`。
+  - **版本对比逻辑（`internal/version`）**：
+    - 解析并比较当前构建的 `Version`（及 `Commit`）与目标 Release 的 `tag_name`（及有效 16 进制 commit SHA）：
+    - **不带 `tag`（升级至最新）**：
+      - 当前为正式版本且与 `latest` 相等（或非 dirty 构建且 commit 匹配）：输出「当前已是最新版本（`<version>`），无需更新。」且**不下载任何产物**，返回退出码 `0`。
+      - 当前为可比较语义版本且高于 `latest`：不自动降级、不下载，输出提示「当前版本（`<cur>`）已高于最新 Release（`<latest>`）；如需切换至指定版本，请运行 `lid-awake upgrade <tag>`。」，返回退出码 `0`。
+      - 当前版本低于 `latest`，或为开发/脏构建（如 `v0.1.0-dev`、`-dirty`、非精确 tag 的 commit 构建）：执行下载升级。
+    - **带 `tag`（指定版本升/降级）**：
+      - 若当前已是完全相同的目标版本（且非 `-dirty`）：输出「当前已是目标版本 `<tag>`，无需重复下载。」且不下载，返回退出码 `0`。
+      - 目标版本低于当前版本时允许降级（回退），并在输出中标明「降级」。
+  - **产物匹配、下载与校验（对齐 QEST-249）**：
+    - 压缩包资产名：`lid-awake_<tag>_darwin_arm64.tar.gz`（其中 `<tag>` 为 Release `tag_name`）。
+    - 校验文件资产名：`SHA256SUMS`（`shasum -a 256` 标准格式：`<64位hex>  <filename>`）。
+    - Release 缺少匹配 `darwin_arm64` 压缩包或缺少 `SHA256SUMS`：返回退出码 `1`，提示检查对应 Release 资产列表。
+    - 网络/API 请求支持环境变量 `GITHUB_TOKEN`（可选，避免未认证 60 次/小时限流；绝不输出令牌内容）；发生网络不可达、超时、HTTP 404（目标 tag 不存在）、HTTP 403/429（API 限流）或 5xx 时，返回退出码 `1` 并给出可执行排查提示。
+    - 下载压缩包与 `SHA256SUMS` 后，计算压缩包 SHA-256 并与 `SHA256SUMS` 中对应条目标记严格比对（大小写不敏感）；若条目缺失或哈希不一致，**立即中止并清理临时文件，绝不修改现有二进制**，返回退出码 `1`。
+    - 从已校验通过的 `.tar.gz` 中安全提取 `lid-awake` 普通文件（拦截路径穿越 `..` / 绝对路径，并限制最大解压体积防止炸弹包）。
+  - **权限校验、原子替换与旧副本备份**：
+    1. **写权限检查**：在解析后的目标二进制所在目录创建临时文件探针；若无写权限（`EACCES` / `EPERM` / 只读文件系统），在下载前或替换前返回退出码 `3`，提示「权限不足：无法写入 `<dir>`。请使用管理员权限运行：`sudo lid-awake upgrade [tag]`」。
+    2. **旧副本备份**：替换前在目标同目录将当前旧二进制原子备份为 `<target>.bak`（写入同目录临时备份文件 → 保留原权限 → `fsync` → `rename` 至 `<target>.bak`），确保替换失败时旧二进制完好且升级后可随时手动回滚（`mv <target>.bak <target>`）。
+    3. **同目录原子替换**：将新二进制写入目标同目录临时文件（`.lid-awake-upgrade-*.tmp`）→ 继承原权限并确保可执行位（至少 `0755`）→ `fsync` → `os.Rename(tmp, target)` → 对父目录尽力 `fsync`。
+    4. **用户数据保护**：整个升级流程**绝不删除或修改** `~/.lid-awake`（`state.json`、`logs/`）与 `/var/db/lid-awake/daemon.json`。
+  - **Daemon 运行态提示与不自动 `install`**：
+    - `upgrade` **绝不自动执行 `lid-awake install`**，也不自动重启 LaunchDaemon。
+    - 升级前通过 UDS `ping` 检测 daemon 是否正在运行：若检测到 daemon 正在运行，虽采用同目录 `rename` 原子替换（避免覆写正在执行的 inode），但后台进程仍运行旧版二进制；CLI 必须显式给出提示，建议升级完成后按需重启后台服务（如 `sudo launchctl kickstart -k system/com.lid-awake.daemon` 或 `sudo lid-awake install`）以生效新版本，并说明不会影响 `~/.lid-awake` 配置与状态。
+  - **macOS 签名与 Gatekeeper 提示**：
+    - GitHub Release 产物当前仅做 ad-hoc 签名（未 Apple Developer ID 签名/未公证，见 QEST-249），替换后首次运行可能触发 macOS Gatekeeper 拦截。
+    - 升级成功输出中必须明确包含：升级前后版本、目标二进制路径、旧版本备份路径及回滚命令，以及 Gatekeeper 解除提示（在 Finder 右键打开，或在终端执行 `xattr -d com.apple.quarantine <target>`）。
 
 #### 3.3.8 `lid-awake lease list [--json]` 与 `lid-awake lease stop <lease_id>`
 
@@ -1181,10 +1216,10 @@ trigger_lock_on_lid_close   = want_awake
 
 | 退出码 | 含义 | 典型场景 |
 |---|---|---|
-| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效、`run --detach` 后台拉起成功立即返回、`config set` 生效、`lease list` 含空列表、`lease stop` 停止成功或进程已退出时的幂等释放） |
-| `1` | 运行时错误或目标不存在 | `pmset` 执行失败（含 `uninstall` 还原 `disablesleep` 或 `displaysleep` 失败）、文件 I/O 异常、daemon 内部错误、`run` 子进程启动或脱离失败、`lease stop` 指定的 `<lease_id>` 不存在（`not_found`）或终止进程遇系统错误、`upgrade` 暂未开放 |
-| `2` | 参数或冲突错误 | 非法 `--on` 值、非法或 `<=0` 的 `--for`、`min-battery` 超出 `5..95`、`display-sleep` 非整数或超出 `0..180`、`lock-on-lid-close` 非 `on\|off`、`config set` 未知键、`run` 误带 `--for`/`--min-battery`、`run` 租约级 flag 值非法、`run` 缺少命令、`lease` 未知子命令、`lease list` 多余参数、`lease stop` 缺少或多余 `<lease_id>`、传入已废弃别名（如 `--duration`/`--on-battery`） |
-| `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`、daemon 未安装或未运行（UDS 不可达）、`LOCAL_PEERCRED` 凭证无效/无权限（`unauthorized`）、`lease stop` 尝试停止非本用户租约且非 `root`（`forbidden`）、非 macOS/Apple Silicon 平台 |
+| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效、`run --detach` 后台拉起成功立即返回、`config set` 生效、`lease list` 含空列表、`lease stop` 停止成功或进程已退出时的幂等释放、`upgrade` 升级/降级成功或已是最新无需下载） |
+| `1` | 运行时错误或目标不存在 | `pmset` 执行失败（含 `uninstall` 还原 `disablesleep` 或 `displaysleep` 失败）、文件 I/O 异常、daemon 内部错误、`run` 子进程启动或脱离失败、`lease stop` 指定的 `<lease_id>` 不存在（`not_found`）或终止进程遇系统错误、`upgrade` 网络不可达/GitHub API 失败（含 404/403/5xx）/无匹配产物/SHA256 校验失败/解包或替换 I/O 失败、`reset` 暂未开放 |
+| `2` | 参数或冲突错误 | 非法 `--on` 值、非法或 `<=0` 的 `--for`、`min-battery` 超出 `5..95`、`display-sleep` 非整数或超出 `0..180`、`lock-on-lid-close` 非 `on\|off`、`config set` 未知键、`run` 误带 `--for`/`--min-battery`、`run` 租约级 flag 值非法、`run` 缺少命令、`lease` 未知子命令、`lease list` 多余参数、`lease stop` 缺少或多余 `<lease_id>`、`upgrade` 非法 `tag`/多余参数/未知 flag、传入已废弃别名（如 `--duration`/`--on-battery`） |
+| `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`、daemon 未安装或未运行（UDS 不可达）、`LOCAL_PEERCRED` 凭证无效/无权限（`unauthorized`）、`lease stop` 尝试停止非本用户租约且非 `root`（`forbidden`）、`upgrade` 目标二进制目录无写权限或检测到 Homebrew 安装、非 macOS/Apple Silicon 平台 |
 | 子进程退出码 / `128+sig` | 前台 `run` 透传 | 前台 `lid-awake run -- <cmd>` 成功启动子进程后，严格透传子进程退出码；子进程被信号终止返回 `128 + signal`（`--detach` 模式不等待子进程，启动成功后直接返回 `0`） |
 
 ### 7.2 可执行错误信息规范
@@ -1200,17 +1235,25 @@ trigger_lock_on_lid_close   = want_awake
 - `display-sleep` 越界：`参数错误：display-sleep 必须为 0..180 之间的整数（单位分钟，0 表示不主动熄灭）。例：lid-awake config set display-sleep 1`
 - `lock-on-lid-close` 非法值：`参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake config set lock-on-lid-close on`
 - `uninstall` 还原 `displaysleep` 失败：`恢复安装前显示睡眠设置失败：<err>。请手动执行：sudo pmset -c displaysleep <ac> && sudo pmset -b displaysleep <battery>`
+- `upgrade` Homebrew 安装检测（退出码 `3`）：`检测到当前 lid-awake 通过 Homebrew 安装（<path>），请使用 brew upgrade lid-awake 升级。`
+- `upgrade` 目标目录权限不足（退出码 `3`）：`权限不足：无法写入 <dir>。请使用管理员权限运行：sudo lid-awake upgrade [tag]`
+- `upgrade` 网络或 GitHub API 失败（退出码 `1`）：`查询 GitHub Release 失败（<原因>）。请检查网络连接或稍后重试（如触发 API 限流，可设置 GITHUB_TOKEN 环境变量后重试）。`
+- `upgrade` 找不到匹配产物（退出码 `1`）：`Release <tag> 缺少适配产物 <asset> 或 SHA256SUMS，请检查 https://github.com/fimreal/lid-awake/releases 确认发布资产。`
+- `upgrade` SHA256 校验失败（退出码 `1`）：`校验失败：<asset> 的 SHA256 与 SHA256SUMS 不一致（已中止替换，当前二进制未修改）。请重新尝试或手动核验 Release 页面。`
 
 ---
 
 ## 8. 分发与版本管理
 
-1. **MVP 主渠道（Homebrew Tap）**：
+1. **Homebrew Tap**：
    - 提供自定义 Homebrew tap（如 `brew tap <owner>/tap && brew install lid-awake`）。
-   - Formula 的 `caveats` 中明确提示用户执行 `sudo lid-awake install` 注册 LaunchDaemon，以及卸载前执行 `sudo lid-awake uninstall`。
-2. **开发者构建**：支持 `go install`，供开发与本地源码验证。
-3. **版本信息注入**：构建时通过 Go `-ldflags` 注入 `version`、`commit`、`buildDate`，由 `lid-awake version` 输出。
-4. **自更新与独立包（远期）**：砍掉自更新（`upgrade` 提示暂未开放）；未来提供独立 GitHub/Gitea Release 二进制包时，需配套 Apple Developer ID 签名与 Notarization。
+   - Formula 的 `caveats` 中明确提示用户执行 `sudo lid-awake install` 注册 LaunchDaemon，以及卸载前执行 `sudo lid-awake uninstall`。通过 Homebrew 安装的实例应使用 `brew upgrade lid-awake` 升级。
+2. **GitHub Release 与 `upgrade` 自更新**：
+   - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。
+   - 非 Homebrew 安装的二进制可通过 `lid-awake upgrade [tag]` 查询 Release、校验 SHA256 并原子替换升级/回退，保留 `.bak` 副本，替换后提示 Gatekeeper 解除方式与按需重启 daemon（不自动执行 `install`）。
+3. **开发者构建**：支持 `go install` 与 `make build`，供开发与本地源码验证。
+4. **版本信息注入**：构建时通过 Go `-ldflags` 注入 `version`、`commit`、`buildDate`，由 `lid-awake version` 输出并参与 `upgrade` 版本对比。
+5. **正式代码签名与公证（远期）**：待具备 Apple Developer ID 后，为 GitHub Release 二进制补齐正式签名与 Notarization 公证，消除首次运行 Gatekeeper 拦截。
 
 ---
 
@@ -1310,6 +1353,30 @@ type LeaseTerminator interface {
 type LidEventWatcher interface {
     Watch(ctx context.Context) <-chan struct{}
 }
+
+// ReleaseSource queries release metadata (latest or by tag) from GitHub Releases.
+type ReleaseSource interface {
+    LatestRelease(ctx context.Context) (Release, error)
+    ReleaseByTag(ctx context.Context, tag string) (Release, error)
+}
+
+// AssetDownloader downloads release archives and SHA256SUMS files.
+type AssetDownloader interface {
+    Download(ctx context.Context, url string, maxBytes int64) ([]byte, error)
+}
+
+// BinaryReplacer resolves target binary path, checks Homebrew/permissions,
+// backs up the old binary, and atomically replaces it with the new binary.
+type BinaryReplacer interface {
+    Resolve(exePath string) (resolvedPath string, err error)
+    CheckWritable(resolvedPath string) error
+    Replace(resolvedPath string, newBinary []byte) (ReplaceResult, error)
+}
+
+// DaemonChecker detects whether the local LaunchDaemon is currently running.
+type DaemonChecker interface {
+    IsDaemonRunning(ctx context.Context) bool
+}
 ```
 
 ### 9.2 分层测试要求
@@ -1380,6 +1447,15 @@ type LidEventWatcher interface {
    - **`install` / `uninstall` 顺序与还原测试**：
      - `install` 快照 `pmset -g custom` 写入 `daemon.json.original_display_sleep`；重复 `install` 保留已有 `original_display_sleep` 不覆写。
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
+   - **`upgrade` 自更新与 `internal/version` 版本对比测试（新增）**：
+     - **`internal/version` 版本对比**：语义版本解析与比较（`v0.1.0 < v0.2.0`、`v0.2.0-dev < v0.2.0`、`v0.2.0 == 0.2.0`）、`-dirty` / 开发版始终触发升级、commit SHA 匹配判定、不带 `tag` 时高于 latest 不自动降级、带 `tag` 时允许降级回退。
+     - **网络交互与端到端 mock / `httptest` 单测**：
+       - 不带 `tag` 查询 `/repos/fimreal/lid-awake/releases/latest` 成功下载、校验 `SHA256SUMS`、解压并原子替换、生成 `.bak` 备份、不触碰 `~/.lid-awake/state.json`；
+       - 带 `tag` 查询 `/repos/fimreal/lid-awake/releases/tags/<tag>` 支持升级与降级（回退）；
+       - 已是最新版本 / 已是目标版本时返回退出码 `0` 且断言 `AssetDownloader` 零调用；
+       - 异常边界全覆盖：无网络/连接拒绝（退出码 `1`）、API 404（tag 不存在，退出码 `1`）、API 403/429 限流（退出码 `1`）、缺少 `darwin_arm64.tar.gz` 或 `SHA256SUMS`（退出码 `1`）、SHA256 校验失败（退出码 `1`，断言不替换旧二进制）、tar.gz 路径穿越或缺失 `lid-awake` 二进制（退出码 `1`）；
+       - 环境与边界保护：目标目录无写权限（退出码 `3`，提示 `sudo lid-awake upgrade`）、Homebrew 路径检测（`/opt/homebrew/Cellar/...`、`/usr/local/Cellar/...` 返回退出码 `3` 并提示 `brew upgrade lid-awake`）、非 `darwin/arm64` 平台（退出码 `3`）、非法 tag / 多余参数（退出码 `2`）；
+       - daemon 运行态提示：当 `DaemonChecker.IsDaemonRunning()` 返回 `true` 时，输出明确的 daemon 重启提示且不自动调用 `install`；输出包含 Gatekeeper `xattr -d com.apple.quarantine` 与备份回滚提示。
 
 2. **解析器 Fixture 测试（Linux CI 可运行）**：
    - 在 `internal/sys/testdata/` 中保存真实 Apple Silicon macOS 输出样本并对解析函数做全覆盖单测：
@@ -1398,6 +1474,7 @@ type LidEventWatcher interface {
      - UDS `LOCAL_PEERCRED` 真实鉴权校验。
      - `run` 前台 `SIGHUP` 与 `--detach` 脱离控制终端集成测试，以及带租约级策略覆盖的 `run --detach --on battery --display-sleep 0 -- <cmd>` → `lease list --json` → `lease stop <lease_id>` 端到端闭环（验证真实 `LOCAL_PEERCRED`、wrapper/子进程终止、租约与策略回收且 `state.json` 未被修改）。
      - LaunchDaemon `install` → `config set` / `enable` / `status` → `uninstall` 端到端闭环，验证卸载后 `SleepDisabled == 0`、`displaysleep` 恢复为安装前原值且无残留 plist / `daemon.json` / `state.json` / socket。
+     - `upgrade` macOS 本地原子文件替换集成测试（隔离于临时目录，通过 `httptest` 模拟 GitHub Releases 服务）：验证真实二进制符号链接解析、同目录临时文件 + `os.Rename` 原子替换、原可执行权限保留、旧二进制 `.bak` 备份生成与回滚可用性，以及 `~/.lid-awake/state.json` 完好未受影响。
 
 ---
 
@@ -1405,10 +1482,11 @@ type LidEventWatcher interface {
 
 | 版本 | 计划项 | 状态 | 说明 |
 |---|---|---|---|
-| **v1.1** | `run` 租约管理（`lease list` / `lease stop`） | 已规划（规格已纳入本基线） | 提供活跃租约一等查询与按 `lease_id` 停止入口（含 `LOCAL_PEERCRED` 归属校验与 wrapper/子进程终止），见 3.3.8 节与 6 节 |
-| **v1.1** | `run` 租约级策略覆盖 | 已规划（规格已纳入本基线） | 允许单次 `run` 在 `--` 前通过 `--on` / `--display-sleep` / `--lock-on-lid-close` 临时覆盖全局策略，按“更激进”规则与全局/多租约统一求值并在结束/EOF 时回收，见 3.3.4 节与 4.1 节 |
+| **v1.1** | `run` 租约管理（`lease list` / `lease stop`） | 已实现（规格已纳入本基线） | 提供活跃租约一等查询与按 `lease_id` 停止入口（含 `LOCAL_PEERCRED` 归属校验与 wrapper/子进程终止），见 3.3.8 节与 6 节 |
+| **v1.1** | `run` 租约级策略覆盖 | 已实现（规格已纳入本基线） | 允许单次 `run` 在 `--` 前通过 `--on` / `--display-sleep` / `--lock-on-lid-close` 临时覆盖全局策略，按“更激进”规则与全局/多租约统一求值并在结束/EOF 时回收，见 3.3.4 节与 4.1 节 |
+| **v1.1** | `upgrade` 自更新（对接 GitHub Release） | 已规划（规格已纳入本基线） | 对接 `fimreal/lid-awake` GitHub Release（`darwin_arm64.tar.gz` + `SHA256SUMS`），支持 latest / 指定 tag 升降级、SHA256 校验、原子替换与 `.bak` 备份，见 3.3.7 节 |
 | **v1.1** | 温度护栏 | 待实现 | 接入 macOS 原生 Thermal Pressure（`Heavy` 及以上还原 `displaysleep` 并置 `disablesleep 0` 且不自动恢复），复用预留的状态机扩展点与 `status --json` 字段 |
 | **v2** | `reset` 命令 | 远期规划 | 恢复全部默认配置并清理持久策略 |
 | **v2** | 菜单栏 GUI | 远期规划 | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
-| **v2** | 独立 Release 与 `upgrade` | 远期规划 | Apple Developer ID 签名 + Notarization，开放 `upgrade` 自更新 |
+| **v2** | Apple Developer ID 签名与 Notarization | 远期规划 | 为 GitHub Release 产物补齐 Apple Developer ID 正式签名与 Notarization 公证，消除首次运行 Gatekeeper 拦截 |
 | **远期探索** | Agent 活动感知（hook-only 试点） | 仅作方向记录（不入 MVP / v1.1） | 未来如需支持，仅按单工具、hook-only、用户态 helper 试点，复用现有 `run` 租约与状态机，失败回退显式 `run` |
