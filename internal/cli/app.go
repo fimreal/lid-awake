@@ -53,6 +53,7 @@ type App struct {
 	LeaseTerminator core.LeaseTerminator
 	LockImmediateFn func() error
 	InstallDeps     *install.Deps
+	UpgradeDeps     *UpgradeDeps
 }
 
 // NewApp returns an App configured with production defaults.
@@ -132,8 +133,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdUninstall(ctx, rest)
 	case "version":
 		return a.cmdVersion(rest)
-	case "upgrade":
-		return a.cmdUpgrade(rest)
+	case "upgrade", "update":
+		return a.cmdUpgrade(ctx, rest)
 	case "reset":
 		return a.cmdReset(rest)
 	case "daemon":
@@ -612,17 +613,6 @@ func (a *App) cmdVersion(args []string) int {
 	}
 	_, _ = fmt.Fprintln(a.Stdout, version.String())
 	return ExitOK
-}
-
-func (a *App) cmdUpgrade(args []string) int {
-	for _, arg := range args {
-		if arg == "-h" || arg == "--help" {
-			_, _ = io.WriteString(a.Stdout, upgradeHelp)
-			return ExitOK
-		}
-	}
-	_, _ = fmt.Fprintln(a.Stderr, "upgrade 暂未开放；如通过 Homebrew 安装，请使用 brew upgrade lid-awake 升级。")
-	return ExitRuntime
 }
 
 func (a *App) cmdReset(args []string) int {

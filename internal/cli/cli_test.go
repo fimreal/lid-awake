@@ -1,10 +1,16 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +23,7 @@ import (
 	"git.epurs.com/agentteams/lid-awake/internal/install"
 	"git.epurs.com/agentteams/lid-awake/internal/ipc"
 	"git.epurs.com/agentteams/lid-awake/internal/store"
+	"git.epurs.com/agentteams/lid-awake/internal/upgrade"
 )
 
 type stubPower struct {
@@ -144,7 +151,7 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 	}
 
 	// Subcommand help equivalence: help <cmd> == <cmd> --help == <cmd> -h.
-	for _, cmd := range []string{"enable", "disable", "run", "lease", "status", "config", "install", "uninstall", "version", "upgrade"} {
+	for _, cmd := range []string{"enable", "disable", "run", "lease", "status", "config", "install", "uninstall", "version", "upgrade", "update"} {
 		ch, outH, _ := runCLI(app, "help", cmd)
 		cf, outF, _ := runCLI(app, cmd, "--help")
 		cs, outS, _ := runCLI(app, cmd, "-h")
@@ -256,6 +263,10 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		{"config", "set", "lock-on-lid-close", "ON"},
 		{"config", "set", "lock-on-lid-close", "yes"},
 		{"__lock-screen", "extra-arg"},
+		{"upgrade", "--unknown-flag"},
+		{"upgrade", "v0.2.0", "extra"},
+		{"upgrade", "../escape"},
+		{"upgrade", "v0.2.0/evil"},
 		{"unknown-cmd"},
 	}
 
@@ -269,11 +280,6 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 	// version -> exit 0
 	if code, out, _ := runCLI(app, "version"); code != ExitOK || !strings.Contains(out, "lid-awake") {
 		t.Fatalf("version: code=%d out=%q", code, out)
-	}
-
-	// upgrade -> exit 1 ("暂未开放")
-	if code, _, stderr := runCLI(app, "upgrade"); code != ExitRuntime || !strings.Contains(stderr, "暂未开放") {
-		t.Fatalf("upgrade: code=%d stderr=%q", code, stderr)
 	}
 
 	// reset -> exit 1 ("暂未开放")
@@ -864,5 +870,211 @@ func TestCLILeaseStopForbiddenAndUnauthorizedExitCodes(t *testing.T) {
 	code, out, stderr := runCLI(app, "lease", "stop", lConn.Result.LeaseID)
 	if code != ExitOK || !strings.Contains(out, "已停止保活租约 "+lConn.Result.LeaseID) {
 		t.Fatalf("root lease stop: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+}
+
+type cliMockReplacer struct {
+	resolved    string
+	writableErr error
+	replaceErr  error
+	replaced    []byte
+}
+
+func (m *cliMockReplacer) Resolve(p string) (string, error) {
+	if m.resolved != "" {
+		return m.resolved, nil
+	}
+	return p, nil
+}
+func (m *cliMockReplacer) CheckWritable(_ string) error { return m.writableErr }
+func (m *cliMockReplacer) Replace(resolved string, data []byte) (upgrade.ReplaceResult, error) {
+	if m.replaceErr != nil {
+		return upgrade.ReplaceResult{}, m.replaceErr
+	}
+	m.replaced = append([]byte(nil), data...)
+	return upgrade.ReplaceResult{TargetPath: resolved, BackupPath: resolved + ".bak"}, nil
+}
+
+type cliMockDaemonChecker struct{ running bool }
+
+func (c cliMockDaemonChecker) IsDaemonRunning(_ context.Context) bool { return c.running }
+
+func makeCLITestArchive(t *testing.T, binContent []byte) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "./lid-awake", Mode: 0o755, Size: int64(len(binContent))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(binContent); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), hex.EncodeToString(sum[:])
+}
+
+func TestCLIUpgradeCommand(t *testing.T) {
+	archiveV3, hashV3 := makeCLITestArchive(t, []byte("binary-v0.3.0"))
+	archiveV2, hashV2 := makeCLITestArchive(t, []byte("binary-v0.2.0"))
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/fimreal/lid-awake/releases/latest":
+			_ = json.NewEncoder(w).Encode(upgrade.Release{
+				TagName: "v0.3.0",
+				Assets: []upgrade.ReleaseAsset{
+					{Name: "lid-awake_v0.3.0_darwin_arm64.tar.gz", BrowserDownloadURL: srv.URL + "/v3.tar.gz"},
+					{Name: "SHA256SUMS", BrowserDownloadURL: srv.URL + "/v3.sums"},
+				},
+			})
+		case "/repos/fimreal/lid-awake/releases/tags/v0.2.0":
+			_ = json.NewEncoder(w).Encode(upgrade.Release{
+				TagName: "v0.2.0",
+				Assets: []upgrade.ReleaseAsset{
+					{Name: "lid-awake_v0.2.0_darwin_arm64.tar.gz", BrowserDownloadURL: srv.URL + "/v2.tar.gz"},
+					{Name: "SHA256SUMS", BrowserDownloadURL: srv.URL + "/v2.sums"},
+				},
+			})
+		case "/repos/fimreal/lid-awake/releases/tags/v0.9.9-badhash":
+			_ = json.NewEncoder(w).Encode(upgrade.Release{
+				TagName: "v0.9.9-badhash",
+				Assets: []upgrade.ReleaseAsset{
+					{Name: "lid-awake_v0.9.9-badhash_darwin_arm64.tar.gz", BrowserDownloadURL: srv.URL + "/v3.tar.gz"},
+					{Name: "SHA256SUMS", BrowserDownloadURL: srv.URL + "/bad.sums"},
+				},
+			})
+		case "/repos/fimreal/lid-awake/releases/tags/v0.9.9-noasset":
+			_ = json.NewEncoder(w).Encode(upgrade.Release{TagName: "v0.9.9-noasset"})
+		case "/repos/fimreal/lid-awake/releases/tags/v0.9.9-missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+		case "/v3.tar.gz":
+			_, _ = w.Write(archiveV3)
+		case "/v3.sums":
+			_, _ = w.Write([]byte(hashV3 + "  lid-awake_v0.3.0_darwin_arm64.tar.gz\n"))
+		case "/v2.tar.gz":
+			_, _ = w.Write(archiveV2)
+		case "/v2.sums":
+			_, _ = w.Write([]byte(hashV2 + "  lid-awake_v0.2.0_darwin_arm64.tar.gz\n"))
+		case "/bad.sums":
+			_, _ = w.Write([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  lid-awake_v0.9.9-badhash_darwin_arm64.tar.gz\n"))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	newDeps := func(curVer string, rep *cliMockReplacer, daemonRunning bool) *UpgradeDeps {
+		return &UpgradeDeps{
+			Source:         &upgrade.GitHubReleaseSource{BaseURL: srv.URL, HTTPClient: srv.Client()},
+			Downloader:     &upgrade.HTTPAssetDownloader{HTTPClient: srv.Client()},
+			Replacer:       rep,
+			Daemon:         cliMockDaemonChecker{running: daemonRunning},
+			CurrentVersion: curVer,
+			ExecutablePath: "/usr/local/bin/lid-awake",
+			GOOS:           "darwin",
+			GOARCH:         "arm64",
+		}
+	}
+
+	// 1. Upgrade to latest with running daemon prints backup, Gatekeeper, and daemon restart hints.
+	rep := &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}
+	app := &App{UpgradeDeps: newDeps("v0.2.0", rep, true)}
+	code, out, stderr := runCLI(app, "upgrade")
+	if code != ExitOK {
+		t.Fatalf("upgrade latest: code=%d stderr=%q", code, stderr)
+	}
+	for _, want := range []string{
+		"已完成升级：v0.2.0 -> v0.3.0",
+		"SHA256 校验：通过",
+		"/usr/local/bin/lid-awake.bak",
+		"~/.lid-awake 配置与状态未修改",
+		"检测到后台服务正在运行",
+		"xattr -d com.apple.quarantine /usr/local/bin/lid-awake",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("upgrade output missing %q:\n%s", want, out)
+		}
+	}
+	if string(rep.replaced) != "binary-v0.3.0" {
+		t.Fatalf("unexpected replaced binary: %q", string(rep.replaced))
+	}
+
+	// 2. `update` alias works identically for downgrade/rollback to explicit tag.
+	repDown := &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}
+	appDown := &App{UpgradeDeps: newDeps("v0.3.0", repDown, false)}
+	code, out, stderr = runCLI(appDown, "update", "v0.2.0")
+	if code != ExitOK || !strings.Contains(out, "已完成降级：v0.3.0 -> v0.2.0") || strings.Contains(out, "检测到后台服务正在运行") {
+		t.Fatalf("update downgrade: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// 3. Already up-to-date -> exit 0 without replacing.
+	repSame := &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}
+	appSame := &App{UpgradeDeps: newDeps("v0.3.0", repSame, false)}
+	code, out, _ = runCLI(appSame, "upgrade")
+	if code != ExitOK || !strings.Contains(out, "已是最新版本") || len(repSame.replaced) != 0 {
+		t.Fatalf("up-to-date: code=%d out=%q replaced=%d", code, out, len(repSame.replaced))
+	}
+
+	// 4. Ahead of latest without tag -> exit 0 without downgrade.
+	repAhead := &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}
+	appAhead := &App{UpgradeDeps: newDeps("v0.5.0", repAhead, false)}
+	code, out, _ = runCLI(appAhead, "upgrade")
+	if code != ExitOK || !strings.Contains(out, "已高于最新 Release") || len(repAhead.replaced) != 0 {
+		t.Fatalf("ahead-of-latest: code=%d out=%q", code, out)
+	}
+
+	// 5. SHA256 mismatch -> exit 1, binary untouched.
+	repBad := &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}
+	appBad := &App{UpgradeDeps: newDeps("v0.2.0", repBad, false)}
+	code, _, stderr = runCLI(appBad, "upgrade", "v0.9.9-badhash")
+	if code != ExitRuntime || !strings.Contains(stderr, "校验失败") || len(repBad.replaced) != 0 {
+		t.Fatalf("checksum mismatch: code=%d stderr=%q", code, stderr)
+	}
+
+	// 6. Missing asset -> exit 1.
+	code, _, stderr = runCLI(&App{UpgradeDeps: newDeps("v0.2.0", &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}, false)}, "upgrade", "v0.9.9-noasset")
+	if code != ExitRuntime || !strings.Contains(stderr, "缺少适配产物") {
+		t.Fatalf("missing asset: code=%d stderr=%q", code, stderr)
+	}
+
+	// 7. 404 tag not found -> exit 1.
+	code, _, stderr = runCLI(&App{UpgradeDeps: newDeps("v0.2.0", &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}, false)}, "upgrade", "v0.9.9-missing")
+	if code != ExitRuntime || !strings.Contains(stderr, "404") {
+		t.Fatalf("not found: code=%d stderr=%q", code, stderr)
+	}
+
+	// 8. Homebrew installation -> exit 3 with `brew upgrade lid-awake`.
+	repBrew := &cliMockReplacer{resolved: "/opt/homebrew/Cellar/lid-awake/0.2.0/bin/lid-awake"}
+	code, _, stderr = runCLI(&App{UpgradeDeps: newDeps("v0.2.0", repBrew, false)}, "upgrade")
+	if code != ExitEnvOrPerm || !strings.Contains(stderr, "brew upgrade lid-awake") {
+		t.Fatalf("homebrew: code=%d stderr=%q", code, stderr)
+	}
+
+	// 9. Permission denied -> exit 3 with `sudo lid-awake upgrade`.
+	repPerm := &cliMockReplacer{
+		resolved:    "/usr/local/bin/lid-awake",
+		writableErr: &upgrade.Error{Kind: upgrade.ErrPermission, Path: "/usr/local/bin"},
+	}
+	code, _, stderr = runCLI(&App{UpgradeDeps: newDeps("v0.3.0", repPerm, false)}, "upgrade", "v0.2.0")
+	if code != ExitEnvOrPerm || !strings.Contains(stderr, "sudo lid-awake upgrade v0.2.0") {
+		t.Fatalf("permission denied: code=%d stderr=%q", code, stderr)
+	}
+
+	// 10. Unsupported platform -> exit 3.
+	depsLinux := newDeps("v0.2.0", &cliMockReplacer{resolved: "/usr/local/bin/lid-awake"}, false)
+	depsLinux.GOOS = "linux"
+	depsLinux.GOARCH = "amd64"
+	code, _, stderr = runCLI(&App{UpgradeDeps: depsLinux}, "upgrade")
+	if code != ExitEnvOrPerm || !strings.Contains(stderr, "暂不支持自更新") {
+		t.Fatalf("unsupported platform: code=%d stderr=%q", code, stderr)
 	}
 }
