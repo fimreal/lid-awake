@@ -1254,27 +1254,28 @@ trigger_lock_on_lid_close   = want_awake
 ## 8. 分发与版本管理
 
 1. **Homebrew Tap**：
-   - 一等安装方式为自定义 tap：`brew tap fimreal/tap && brew install lid-awake`。采用 Formula 而非 cask，因为发布物是 CLI tarball，且无需 GUI 应用包。
+   - 一等安装方式为自定义 Gitea tap：`brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake`。采用 Formula 而非 cask，因为发布物是 CLI tarball，且无需 GUI 应用包。
    - 平台约束与本规格保持一致：Formula 声明 `depends_on :macos` 与 `depends_on arch: :arm64`（仅限 Apple Silicon macOS），并提供 `test do` 块校验 `lid-awake version` 输出包含当前版本号。
    - Formula 只负责安装与管理二进制，不在 `install` 或 `post_install` 中调用特权操作。安装后用户显式运行 `sudo lid-awake install` 注册 root LaunchDaemon 并快照 `original_display_sleep`；仅该命令获得必要的管理员权限，符合最小化 sudo 暴露原则。
    - Formula 的 `caveats` 明确提示服务安装、升级与卸载边界：
      - 安装服务：`sudo lid-awake install`；
      - 升级：通过 `brew upgrade lid-awake` 更新二进制；Homebrew 升级只替换 Cellar 下的二进制，不代替服务管理——由于 `com.lid-awake.daemon.plist` 记录解析后的二进制路径，若已安装后台服务，升级后需再执行 `sudo lid-awake install` 更新 plist 指向并重启 daemon（重装保护会保留既有 `original_display_sleep`）；
      - 卸载：卸载前必须先运行 `sudo lid-awake uninstall`（按固定顺序恢复 `disablesleep 0`、还原 `original_display_sleep` 并清理 LaunchDaemon 与状态文件），再运行 `brew uninstall lid-awake`。
-   - **Tap 仓库与路径约定**：Homebrew tap 仓库为 GitHub `fimreal/homebrew-tap`，Formula 路径固定为 `Formula/lid-awake.rb`。本仓库维护的 `Formula/lid-awake.rb` 作为同步模板与基准定义（保留全部平台约束、无提权 `install`、`caveats` 与 `test do` 安全边界）。
+   - **Tap 仓库与路径约定**：Homebrew tap 仓库位于 Gitea `agentteams/homebrew-tap`（`https://git.epurs.com/agentteams/homebrew-tap.git`，public，默认分支 `main`），Formula 路径固定为 `Formula/lid-awake.rb`。本仓库维护的 `Formula/lid-awake.rb` 作为同步模板与基准定义（保留全部平台约束、无提权 `install`、`caveats` 与 `test do` 安全边界）。
    - **Release 自动同步触发条件、唯一来源与失败处理**：
-     - **触发条件**：`.github/workflows/release.yml` 在推送 `v*` tag 完成构建、打包生成 `SHA256SUMS` 并成功执行 `Create GitHub Release` **之后**，自动将更新后的 Formula 同步提交至 `fimreal/homebrew-tap` 的 `Formula/lid-awake.rb`。
+     - **触发条件**：`.github/workflows/release.yml` 在推送 `v*` tag 完成构建、打包生成 `SHA256SUMS` 并成功执行 `Create GitHub Release` **之后**，自动将更新后的 Formula 同步提交至 Gitea `agentteams/homebrew-tap`（`main` 分支）的 `Formula/lid-awake.rb`。
      - **版本号、URL 与 SHA256 唯一来源**：
        - `version` 取自当前发布 tag 去掉前导 `v`（`${GITHUB_REF_NAME#v}`）；
-       - `url` 指向本次 Release 的 `darwin/arm64` 资产：`https://github.com/fimreal/lid-awake/releases/download/${GITHUB_REF_NAME}/lid-awake_${GITHUB_REF_NAME}_darwin_arm64.tar.gz`；
+       - `url` 仍指向 GitHub Release（`fimreal/lid-awake`）本次发布的 `darwin/arm64` 资产：`https://github.com/fimreal/lid-awake/releases/download/${GITHUB_REF_NAME}/lid-awake_${GITHUB_REF_NAME}_darwin_arm64.tar.gz`；
        - `sha256` **唯一来源**为本次 Release 产出的 `SHA256SUMS` 文件中对应 `lid-awake_${GITHUB_REF_NAME}_darwin_arm64.tar.gz` 的 64 位小写十六进制校验和（不得保留 `0.0.0` 或占位 checksum，不得凭本地另行构建猜测或硬编码校验和）。同步渲染时仅更新 `url`、`version`、`sha256` 三个字段，不得修改 `Formula/lid-awake.rb` 的核心安装/卸载安全边界。
      - **失败处理（禁止静默跳过）**：
-       - 跨仓推送依赖仓库 secret `HOMEBREW_TAP_TOKEN`（需对 `fimreal/homebrew-tap` 具备 `contents: write` 权限）。若缺少 `HOMEBREW_TAP_TOKEN`（为空），工作流必须输出明确报错提示并以非零退出码失败，**不得静默跳过**；
-       - `SHA256SUMS` 缺失、目标资产条目缺失、摘要格式非法、同资产存在冲突摘要、Formula 模板/安全边界校验失败、或 `fimreal/homebrew-tap` 克隆/推送失败时，均须显式报错并使步骤失败。
-     - **凭据安全与幂等提交**：
-       - 同步过程严禁将 `HOMEBREW_TAP_TOKEN` 打印至日志或拼入 git remote URL（不开启 `set -x`、不 `echo` token），通过 `actions/checkout@v4` 的 `token` 参数托管凭据并在任务结束自动清理；
-       - 渲染写入目标仓库 `Formula/lid-awake.rb` 后通过 `git status --porcelain -- Formula/lid-awake.rb` 判定差异（同时覆盖首次新增与已有文件更新）：无变化时幂等跳过 commit/push 并正常退出，有变化时提交并推送。
-     - **发布前置项**：首次启用自动同步前，需先创建 GitHub 仓库 `fimreal/homebrew-tap` 并在 `fimreal/lid-awake` 配置 `HOMEBREW_TAP_TOKEN` secret。
+       - 跨平台推送鉴权依赖 GitHub 仓库 secret `HOMEBREW_TAP_TOKEN`（需为对 Gitea `agentteams/homebrew-tap` 具备 `write:repository` 写权限的 Gitea PAT）。若缺少 `HOMEBREW_TAP_TOKEN`（为空或纯空白），工作流必须输出明确报错提示并以非零退出码失败，**不得静默跳过**；
+       - `SHA256SUMS` 缺失、目标资产条目缺失、摘要格式非法、同资产存在冲突摘要、Formula 模板/安全边界校验失败、或 Gitea `agentteams/homebrew-tap` 克隆/推送失败时，均须显式报错并使步骤失败。
+     - **Gitea 检出方式、凭据安全与幂等提交**：
+       - 因 GitHub Actions 的 `actions/checkout@v4` 不支持指定外部 Gitea 仓库 URL（无 `repository-url` 输入且面向 GitHub / GHES 服务端），同步步骤直接使用 `git clone` 与 `git push` 对接 `https://git.epurs.com/agentteams/homebrew-tap.git`；
+       - 认证通过环境变量 `GIT_CONFIG_COUNT=1`、`GIT_CONFIG_KEY_0=http.https://git.epurs.com/.extraHeader`、`GIT_CONFIG_VALUE_0="Authorization: token ${HOMEBREW_TAP_TOKEN}"` 配合 `GIT_TERMINAL_PROMPT=0` 仅作用域内传递，token 不拼入 remote URL、不写入 `.git/config`、不出现在命令参数或日志中（不开启 `set -x`、不 `echo`/`printf` token）；
+       - 渲染写入目标仓库 `Formula/lid-awake.rb` 后通过 `git status --porcelain -- Formula/lid-awake.rb` 判定差异（同时覆盖首次新增与已有文件更新）：无变化时幂等跳过 commit/push 并正常退出，有变化时提交并推送至 `main`。
+     - **发布前置项**：Gitea 仓库 `https://git.epurs.com/agentteams/homebrew-tap.git` 已就绪（`main` 分支已含 `Formula/lid-awake.rb`）；启用自动同步前，需在 GitHub `fimreal/lid-awake` 仓库 Secrets 中配置具备该 Gitea 仓库写权限的 `HOMEBREW_TAP_TOKEN` PAT。
 2. **GitHub Release 与 `upgrade` 自更新**：
    - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。
    - 非 Homebrew 安装的二进制可通过 `lid-awake upgrade [tag]` 查询 Release、校验 SHA256 并原子替换升级/回退，保留 `.bak` 副本，替换后提示 Gatekeeper 解除方式与按需重启 daemon（不自动执行 `install`）。Homebrew 托管路径仍由 CLI 检测并以退出码 `3` 拒绝自更新，提示 `brew upgrade lid-awake`；`update` 别名保持相同语义，不得覆写 Formula 管理的文件。
@@ -1479,7 +1480,7 @@ type DaemonChecker interface {
    - **Homebrew 分发与自动同步约束测试**：
      - Formula 契约校验：验证 `Formula/lid-awake.rb` 的发布 URL 与 `version` 严格匹配（非 `0.0.0` 占位）、`sha256` 为合法 64 位小写十六进制真实校验和（非占位符）、声明 `depends_on :macos` 与 `depends_on arch: :arm64`、不包含 `post_install` 或在 `install` 中执行特权操作、`caveats` 明确给出 `sudo lid-awake install`、`brew upgrade lid-awake` 与 `sudo lid-awake uninstall` 边界且包含 `test do` 校验块；
      - `SHA256SUMS` 提取与 Formula 渲染单测：本地验证从 `SHA256SUMS` 提取目标 `darwin/arm64` 压缩包摘要（覆盖标准双空格、`*`、`./`、路径前缀与大写归一化），验证缺失资产、非法摘要、同资产冲突摘要、非法 tag 及模板字段缺失/重复或安全边界被破坏时明确报错，验证渲染仅更新 `url`/`version`/`sha256` 且原样保留安装/卸载安全边界；
-     - Release 工作流契约测试：静态校验 `.github/workflows/release.yml` 中 tap 同步步骤严格位于 `Create GitHub Release` 之后、以本次 `SHA256SUMS` 为唯一校验和来源、指向 `fimreal/homebrew-tap` 的 `Formula/lid-awake.rb`、缺少 `HOMEBREW_TAP_TOKEN` 时显式失败不静默跳过、不向日志或 URL 泄露 token 且具备无 diff 幂等提交保护；
+     - Release 工作流与文档一致性测试：静态校验 `.github/workflows/release.yml` 中 tap 同步步骤严格位于 `Create GitHub Release` 之后、以本次 `SHA256SUMS` 为唯一校验和来源、指向 Gitea `https://git.epurs.com/agentteams/homebrew-tap.git` 的 `Formula/lid-awake.rb`、缺少 `HOMEBREW_TAP_TOKEN` 时显式失败不静默跳过、通过 `http.https://git.epurs.com/.extraHeader` 环境变量传参且不向日志/URL/磁盘泄露 token、具备无 diff 幂等提交保护；同时验证 `README.md` 与 `docs/spec.md` 的 Homebrew tap 入口及仓库地址一致且 `README.md` 保持精简；
      - Homebrew 与自更新互斥：验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写（`Replace` 调用次数为 `0`）、返回退出码 `3` 并提示 `brew upgrade lid-awake`。首次 tap 仓库或 `HOMEBREW_TAP_TOKEN` 尚未配置时记录为发布前置项，不伪称端到端验证通过。
    - **`upgrade` 自更新与 `internal/version` 版本对比测试（新增）**：
      - **`internal/version` 版本对比**：语义版本解析与比较（`v0.1.0 < v0.2.0`、`v0.2.0-dev < v0.2.0`、`v0.2.0 == 0.2.0`）、`-dirty` / 开发版始终触发升级、commit SHA 匹配判定、不带 `tag` 时高于 latest 不自动降级、带 `tag` 时允许降级回退。
