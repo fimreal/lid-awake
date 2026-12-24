@@ -76,7 +76,9 @@ jobs:
             echo
             echo "## Homebrew"
             echo '```sh'
-            echo "brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake"
+            echo "brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git"
+            echo "brew trust --formula agentteams/tap/lid-awake   # 或 brew trust agentteams/tap"
+            echo "brew install lid-awake"
             echo "sudo lid-awake install"
             echo '```'
             echo "This release workflow automatically synchronizes \`Formula/lid-awake.rb\` to Gitea \`agentteams/homebrew-tap\` (\`https://git.epurs.com/agentteams/homebrew-tap.git\`) using \`version: ${TAG#v}\`, the \`darwin/arm64\` archive URL, and the checksum from \`SHA256SUMS\`."
