@@ -14,7 +14,14 @@
 `lid-awake` 通过 `pmset -a disablesleep 1/0` 关闭/恢复系统睡眠，并在合盖保活时通过 `pmset -a displaysleep <分钟>` 临时覆盖显示睡眠计时器（默认 1 分钟）。这些设置**作用于整台电脑**（所有供电模式），而不仅限于本工具。
 
 > [!CAUTION]
-> 部分异常场景下原设置**可能无法自动备份或自动还原**，例如：安装时读取 `displaysleep` 失败；后台服务被强杀/崩溃或异常断电；`pmset` 执行失败；安装后你手动改过 `displaysleep`。请务必在安装前记录原值，并熟知下方手动恢复命令。
+> 部分异常场景下原设置**可能无法自动备份或自动还原**，例如：安装时读取 `displaysleep` 失败；后台服务被强杀/崩溃或异常断电；`pmset` 执行失败。请务必在安装前记录原值，并熟知下方手动恢复命令。
+>
+> 注意：若安装后你手动改过 `displaysleep`，卸载会按安装前快照还原，覆盖你后来的修改，卸载后请按需重新设置。
+>
+> [!WARNING]
+> **当前版本不含温度保护**：合盖运行时请确保机身放在通风良好的硬质表面，**切勿在合盖防睡状态下将笔记本放入背包、被褥等密闭保温环境运行高负载任务**。
+>
+> **锁屏提示**：GitHub Release 预编译包以 `CGO_ENABLED=0` 交叉编译，合盖锁屏会走 `pmset displaysleepnow` 回退路径。建议在「系统设置 → 锁定屏幕」中把「屏幕保护程序启动或显示器关闭后需要密码」设为**立即**；若设为延迟或关闭，`lid-awake status` 会给出警告。
 
 **安装前记录原始配置：**
 
@@ -39,7 +46,7 @@ sudo pmset -b displaysleep 5
 pmset -g && pmset -g custom
 ```
 
-**卸载行为**：`sudo lid-awake uninstall` 会先强制执行 `sudo pmset -a disablesleep 0`，再尽力还原安装时备份的 `displaysleep`（若备份缺失则跳过覆盖并提示你手动设置）。详见 [docs/spec.md](docs/spec.md) 中的安装/卸载与安全护栏章节。
+**卸载行为**：`sudo lid-awake uninstall` 会先强制执行 `sudo pmset -a disablesleep 0`，再尽力还原安装时备份的 `displaysleep`（若备份缺失则跳过覆盖并提示你手动设置）。卸载**不会自动删除** `~/.lid-awake/logs/`、`/var/log/lid-awake.log`、二进制及 `.bak` 备份，可按需手动清理。详见 [docs/spec.md](docs/spec.md) 中的安装/卸载与安全护栏章节。
 
 ## 快速安装
 
@@ -91,7 +98,7 @@ lid-awake config set display-sleep 2      # 合盖后几分钟熄屏（0..180，
 lid-awake config set lock-on-lid-close off # 合盖时是否自动锁屏（on/off，默认 on）
 
 # 维护
-lid-awake upgrade [tag]                   # 升级到最新或指定版本（自动校验 SHA256SUMS，保留 .bak 备份）
+sudo lid-awake upgrade [tag]              # 升级到最新或指定版本（自动校验 SHA256SUMS，保留 .bak 备份）
 sudo lid-awake uninstall                  # 卸载服务，先恢复 disablesleep 0 并尽力还原 displaysleep
 ```
 
