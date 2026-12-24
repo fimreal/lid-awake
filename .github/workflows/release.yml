@@ -76,10 +76,10 @@ jobs:
             echo
             echo "## Homebrew"
             echo '```sh'
-            echo "brew tap fimreal/tap && brew install lid-awake"
+            echo "brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake"
             echo "sudo lid-awake install"
             echo '```'
-            echo "This release workflow automatically synchronizes \`Formula/lid-awake.rb\` to \`fimreal/homebrew-tap\` using \`version: ${TAG#v}\`, the \`darwin/arm64\` archive URL, and the checksum from \`SHA256SUMS\`."
+            echo "This release workflow automatically synchronizes \`Formula/lid-awake.rb\` to Gitea \`agentteams/homebrew-tap\` (\`https://git.epurs.com/agentteams/homebrew-tap.git\`) using \`version: ${TAG#v}\`, the \`darwin/arm64\` archive URL, and the checksum from \`SHA256SUMS\`."
             echo
             echo "## 签名说明"
             echo "本构建未做 Apple Developer ID 签名与公证（仅由 Go 链接器写入 ad-hoc 签名），首次运行需右键打开，或在终端执行："
@@ -109,25 +109,28 @@ jobs:
           trimmed="${HOMEBREW_TAP_TOKEN:-}"
           trimmed="${trimmed//[[:space:]]/}"
           if [ -z "${trimmed}" ]; then
-            echo "::error::Missing required secret HOMEBREW_TAP_TOKEN. Configure a GitHub token with contents:write access to fimreal/homebrew-tap in repository secrets to sync Formula/lid-awake.rb." >&2
+            echo "::error::Missing required secret HOMEBREW_TAP_TOKEN. Configure a Gitea Personal Access Token with write:repository access to https://git.epurs.com/agentteams/homebrew-tap.git in repository secrets to sync Formula/lid-awake.rb." >&2
             exit 1
           fi
 
-      - name: Checkout Homebrew tap
-        uses: actions/checkout@v4
-        with:
-          repository: fimreal/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: .homebrew-tap
-          fetch-depth: 1
-
-      - name: Sync Formula to Homebrew tap
+      - name: Sync Formula to Gitea Homebrew tap
+        # actions/checkout@v4 targets GitHub / GHES and does not support arbitrary Gitea repository URLs,
+        # so clone and push directly with git using env-scoped http.<host>.extraHeader (never in URL, argv, .git/config, or logs).
         env:
           TAG: ${{ github.ref_name }}
           CHECKSUMS_PATH: ${{ steps.package.outputs.checksums }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO_URL: https://git.epurs.com/agentteams/homebrew-tap.git
+          TAP_BRANCH: main
         run: |
           set -euo pipefail
-          go run ./scripts/sync-formula \
+          rm -rf .homebrew-tap
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://git.epurs.com/.extraHeader" \
+          GIT_CONFIG_VALUE_0="Authorization: token ${HOMEBREW_TAP_TOKEN}" \
+            git clone --depth 1 --branch "${TAP_BRANCH}" "${TAP_REPO_URL}" .homebrew-tap
+          env -u HOMEBREW_TAP_TOKEN go run ./scripts/sync-formula \
             -tag "${TAG}" \
             -checksums "${CHECKSUMS_PATH}" \
             -template Formula/lid-awake.rb \
@@ -137,11 +140,15 @@ jobs:
           fi
           cd .homebrew-tap
           if [ -z "$(git status --porcelain -- Formula/lid-awake.rb)" ]; then
-            echo "Formula/lid-awake.rb in fimreal/homebrew-tap is already up to date for ${TAG}; skipping commit."
+            echo "Formula/lid-awake.rb in agentteams/homebrew-tap is already up to date for ${TAG}; skipping commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/lid-awake.rb
           git commit -m "lid-awake ${TAG#v}"
-          git push origin HEAD
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://git.epurs.com/.extraHeader" \
+          GIT_CONFIG_VALUE_0="Authorization: token ${HOMEBREW_TAP_TOKEN}" \
+            git push origin "HEAD:${TAP_BRANCH}"
