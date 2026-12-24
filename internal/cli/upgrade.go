@@ -131,7 +131,11 @@ func (a *App) printUpgradeResult(res upgrade.Result, explicitTag bool) {
 		action = "降级"
 	}
 
-	_, _ = fmt.Fprintf(a.Stdout, "已完成%s：%s -> %s\n", action, res.CurrentVersion, res.TargetTag)
+	if res.Decision == version.DecisionDowngrade {
+		a.warn("正在执行降级：这会安装较旧版本，若需恢复请使用 upgrade <tag>。")
+	}
+
+	_, _ = fmt.Fprintf(a.Stdout, "✓ 已完成%s：%s -> %s\n", action, res.CurrentVersion, res.TargetTag)
 	_, _ = fmt.Fprintf(a.Stdout, "二进制路径：%s\n", res.TargetPath)
 	_, _ = fmt.Fprintf(a.Stdout, "SHA256 校验：通过（%s）\n", res.SHA256)
 	if res.BackupPath != "" {
@@ -140,6 +144,7 @@ func (a *App) printUpgradeResult(res upgrade.Result, explicitTag bool) {
 	_, _ = fmt.Fprintln(a.Stdout, "用户配置保留：~/.lid-awake 配置与状态未修改。")
 
 	if res.DaemonRunning {
+		a.warn("检测到后台服务正在运行，仍会继续使用旧版二进制；升级后需要手动重启服务。")
 		_, _ = fmt.Fprintln(a.Stdout, "")
 		_, _ = fmt.Fprintln(a.Stdout, "注意：检测到后台服务正在运行（仍执行旧版二进制）。本次升级采用原子替换且不会自动执行 install 或重启服务；")
 		_, _ = fmt.Fprintln(a.Stdout, "升级完成后请按需手动重启后台服务以切换至新版本：")
@@ -147,10 +152,14 @@ func (a *App) printUpgradeResult(res upgrade.Result, explicitTag bool) {
 		_, _ = fmt.Fprintln(a.Stdout, "  或：sudo lid-awake install")
 	}
 
+	a.warn("GitHub Release 产物目前未正式签名/未公证（仅 ad-hoc 签名）；首次运行可能被 macOS Gatekeeper 拦截。")
 	_, _ = fmt.Fprintln(a.Stdout, "")
-	_, _ = fmt.Fprintln(a.Stdout, "签名提示：GitHub Release 产物目前未正式签名/未公证（仅做 ad-hoc 签名），首次运行如被 macOS Gatekeeper 拦截，")
-	_, _ = fmt.Fprintln(a.Stdout, "请在 Finder 中右键打开，或在终端执行：")
+	_, _ = fmt.Fprintln(a.Stdout, "签名提示：首次运行如被 macOS Gatekeeper 拦截，请在 Finder 中右键打开，或在终端执行：")
 	_, _ = fmt.Fprintf(a.Stdout, "  xattr -d com.apple.quarantine %s\n", res.TargetPath)
+}
+
+func (a *App) warn(message string) {
+	_, _ = fmt.Fprintf(a.Stderr, "警告：%s\n", message)
 }
 
 func (a *App) handleUpgradeError(targetTag string, err error) int {
