@@ -50,7 +50,14 @@ pmset -g && pmset -g custom
 
 ## 快速安装
 
-**Homebrew**：`brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake`，安装后执行 `sudo lid-awake install` 注册后台服务。
+**Homebrew**（Homebrew 6.0+ 需先信任第三方 tap；用完整名 `brew install agentteams/tap/lid-awake` 也会自动信任单个 formula，信任整个 tap 则后续 `brew upgrade` 不再报信任错）：
+
+```bash
+brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git
+brew trust --formula agentteams/tap/lid-awake   # 或 brew trust agentteams/tap
+brew install lid-awake
+sudo lid-awake install
+```
 
 从 [GitHub Releases](https://github.com/fimreal/lid-awake/releases) 下载同一版本的压缩包与 `SHA256SUMS`（示例 `v0.1.2`）：
 

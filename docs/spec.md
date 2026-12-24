@@ -1254,7 +1254,7 @@ trigger_lock_on_lid_close   = want_awake
 ## 8. 分发与版本管理
 
 1. **Homebrew Tap**：
-   - 一等安装方式为自定义 Gitea tap：`brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake`。采用 Formula 而非 cask，因为发布物是 CLI tarball，且无需 GUI 应用包。
+   - 一等安装方式为自定义 Gitea tap：`brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git`，在 Homebrew 6.0+ 下需显式信任非官方 tap/formula（`brew trust --formula agentteams/tap/lid-awake` 或 `brew trust agentteams/tap`，后者可避免后续 `brew upgrade` 再次报信任错；直接使用完整名 `brew install agentteams/tap/lid-awake` 也会自动信任单个 formula），随后执行 `brew install lid-awake` 与 `sudo lid-awake install`。采用 Formula 而非 cask，因为发布物是 CLI tarball，且无需 GUI 应用包。
    - 平台约束与本规格保持一致：Formula 声明 `depends_on :macos` 与 `depends_on arch: :arm64`（仅限 Apple Silicon macOS），并提供 `test do` 块校验 `lid-awake version` 输出包含当前版本号。
    - Formula 只负责安装与管理二进制，不在 `install` 或 `post_install` 中调用特权操作。安装后用户显式运行 `sudo lid-awake install` 注册 root LaunchDaemon 并快照 `original_display_sleep`；仅该命令获得必要的管理员权限，符合最小化 sudo 暴露原则。
    - Formula 的 `caveats` 明确提示服务安装、升级与卸载边界：
