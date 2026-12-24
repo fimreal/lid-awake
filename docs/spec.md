@@ -281,7 +281,7 @@ lid-awake config <get|set> [key] [value]
   - 将持久状态 `enabled` 置为 `false`，清空 `expires_at`；**保留** `on`、`min_battery`、`display_sleep` 与 `lock_on_lid_close` 配置。
   - daemon 立即执行 reconcile：
     - 若当前无活跃 `run` 租约，立即执行 `pmset -a disablesleep 0`，并在之前接管过 `displaysleep` 时立即还原用户原有 `displaysleep` 值。
-    - 若仍有活跃 `run` 租约，`disablesleep` 与合盖熄屏/锁屏保护保持由租约驱动，CLI 明确提示「已关闭持久策略，但当前仍有 N 个 `run` 任务正在保活，任务结束后将恢复合盖睡眠」。
+    - 若仍有活跃 `run` 租约，`disablesleep` 与合盖熄屏/锁屏保护保持由租约驱动，CLI 明确提示「已关闭持久策略，但当前仍有 N 个 `run` 任务正在保活，任务结束后将恢复合盖睡眠」。本次 reconcile 的其他非阻塞告警（例如 `displaysleep` 恢复/读取失败）仍须输出到 `stderr`，不得因活跃租约提示提前返回而丢失；命令退出码保持 `0`。
 - **幂等性**：在已关闭状态下重复执行 `disable` 仍返回退出码 `0`，且确保无活跃租约时 `SleepDisabled == 0` 且未残留 `displaysleep` 覆写。
 
 #### 3.3.3 `lid-awake config get` 与 `lid-awake config set <key> <value>`
@@ -648,7 +648,15 @@ lid-awake config <get|set> [key] [value]
 - **`actual.lid_state`**：`"open"` | `"closed"` | `"unknown"`。
 - **`actual.thermal_pressure`**：`"nominal"` | `"moderate"` | `"heavy"` | `"trapping"` | `"sleeping"` | `"unknown"`。
 
-#### 3.3.6 `lid-awake install` 与 `lid-awake uninstall`
+### 3.4 终端输出与告警约定
+
+- 人类可读文本输出先用结论首行回答命令/状态结果，状态标记使用 `✓`（成功）或 `!`（需留意），并保持字段和值对齐的样式。
+- 不使用 ANSI 转义序列；在非 TTY/管道以及设置 `NO_COLOR` 时不得产生颜色污染。
+- 所有非阻塞告警，包括系统设置改动/读取失败、锁屏回退/失败、SleepDisabled 漂移重施加失败、低电量暂停、仍有活跃租约及 Homebrew/Gatekeeper 提示，均写入 `stderr`。
+- `--json` 模式必须为纯 JSON：`stdout` 仅包含 JSON，`stderr` 不输出告警文本；退出码语义保持不变。
+- 状态/告警提示仅为「状态提醒」，不取代命令结果，不得改变各命令退出码。
+
+
 
 - **权限要求**：均需管理员权限（`sudo`）执行。
 - **`lid-awake install` 流程**：
@@ -667,7 +675,7 @@ lid-awake config <get|set> [key] [value]
   2. **恢复安装前 `displaysleep` 值**：读取 `/var/db/lid-awake/daemon.json` 中保存的 `original_display_sleep`（先加载到内存，避免后续清理删除）：
      - 若存在 `original_display_sleep`：当 `ac == battery` 时执行 `pmset -a displaysleep <ac>`；当 `ac != battery` 时分别执行 `pmset -c displaysleep <ac>` 与 `pmset -b displaysleep <battery>`。
      - 若恢复 `displaysleep` 的 `pmset` 调用失败：向 stderr 报错并给出可直接复制执行的手动恢复命令（如 `sudo pmset -c displaysleep <ac> && sudo pmset -b displaysleep <battery>`），返回退出码 `1`。
-     - 若 `daemon.json` 不存在或缺少 `original_display_sleep`（例如从旧 MVP 升级未重装）：跳过盲目覆盖，向 stderr 输出非阻塞提示（告知未记录安装前 `displaysleep`，如需调整可手动执行 `sudo pmset -a displaysleep <分钟>`），继续执行后续卸载步骤。
+     - 若 `daemon.json` 不存在或缺少 `original_display_sleep`（例如从旧 MVP 升级未重装）：跳过盲目覆盖。该字段可能表示旧状态或未记录快照，不应断言当前 displaysleep 读取失败；应提示「无法自动确认原始值，卸载可能无法还原；如需调整请手动执行 `sudo pmset -a displaysleep <分钟>`」，继续执行后续卸载步骤。
   3. 执行 `launchctl bootout system/com.lid-awake.daemon` 停止并卸载后台服务（若未加载则继续）。
   4. 删除 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`、`/var/run/lid-awake.sock`、`/var/db/lid-awake/daemon.json`（及空目录 `/var/db/lid-awake`），以及该管理员用户家目录下的 `~/.lid-awake/state.json`（及空目录 `~/.lid-awake`）。
   5. 输出卸载完成确认（明确说明已恢复默认合盖睡眠与原始 `displaysleep` 设置）。
@@ -1443,7 +1451,8 @@ type DaemonChecker interface {
      - 退出码 `0/1/2/3`；`config set display-sleep`（`0` / `1` / `180` / `-1` / `181` / `abc`）与 `config set lock-on-lid-close`（`on` / `off` / `true` / `1`）；拒绝废弃别名；
      - `run` 参数校验：接受 `--detach`、`--on ac|battery`、`--display-sleep 0..180`、`--lock-on-lid-close on|off`（含 `--flag=val`），仍拒绝 `--for` 与 `--min-battery` 返回 `2`，非法值返回 `2`；
      - `lease` 子命令测试：`lease` / `lease --help` / `help lease`、`lease list`（空与非空）、`lease list --json` schema、`lease stop <id>`（成功 `0` / 不存在 `1` / 缺参 `2` / 非本用户 `3` / daemon 未运行 `3`）及错误提示文案；
-     - help 三句必含文案检查（更新后 `run` 不接受 `--for`）；`status --json` 向后兼容校验（既有 6 个顶层键与字段名不变，`desired.active_leases[]` 含既有字段 + 新增 `policy`）。
+     - `status --json` 向后兼容校验（既有 6 个顶层键与字段名不变，`desired.active_leases[]` 含既有字段 + 新增 `policy`）；端到端断言 `stderr == ""` 且 `stdout` 可解析为 JSON。
+     - 活跃 lease 且 displaysleep 恢复失败时，命令级验证 `disable` 告警出现在 stderr 且退出码为 `0`；验证 install/uninstall/upgrade 的 stderr 告警通道。
    - **`install` / `uninstall` 顺序与还原测试**：
      - `install` 快照 `pmset -g custom` 写入 `daemon.json.original_display_sleep`；重复 `install` 保留已有 `original_display_sleep` 不覆写。
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
