@@ -11,7 +11,7 @@
 
 ## 安全警示：修改系统设置与无法自动还原的风险
 
-`lid-awake` 通过 `pmset -a disablesleep 1/0` 关闭/恢复系统睡眠，并在合盖保活时通过 `pmset -a displaysleep <分钟>` 临时覆盖显示睡眠计时器（默认 1 分钟）。这些设置**作用于整台电脑**（所有供电模式），而不仅限于本工具。
+`lid-awake` 通过 `pmset -a disablesleep 1/0` 关闭/恢复系统睡眠，并在合盖保活时通过 `pmset -a displaysleep` 按分钟数临时覆盖显示睡眠计时器（默认 1 分钟）。这些设置**作用于整台电脑**（所有供电模式），而不仅限于本工具。
 
 > [!CAUTION]
 > 部分异常场景下原设置**可能无法自动备份或自动还原**，例如：安装时读取 `displaysleep` 失败；后台服务被强杀/崩溃或异常断电；`pmset` 执行失败。请务必在安装前记录原值，并熟知下方手动恢复命令。
@@ -81,7 +81,7 @@ lid-awake version
 ```bash
 # 持久策略：默认仅接电源生效，直到 disable
 lid-awake enable                          # 开启持久防睡（默认 --on ac）
-lid-awake enable --on battery --for 2h    # 电池也生效，2 小时后自动失效（电池低于 20% 自动暂停，25% 恢复）
+lid-awake enable --on battery --for 2h    # 插电和电池供电都生效（仍受低电量护栏保护：低于 20% 自动暂停，25% 恢复）；2 小时后自动失效
 lid-awake disable                         # 关闭持久策略，恢复默认合盖睡眠
 
 # 临时任务保活：命令运行期间自动防止合盖睡眠，跑完即释放
@@ -91,16 +91,19 @@ lid-awake run --detach -- rsync -av ./data remote:/backup   # 后台脱离终端
 # 查看与租约管理
 lid-awake status                          # 当前是否防睡、供电/电量、合盖/外接屏、锁屏与活跃租约
 lid-awake lease list                      # 查看活跃的 run 租约（后台任务日志路径等）
-lid-awake lease stop <lease_id>           # 停止指定租约并终止对应后台任务
+lid-awake lease stop lease-1              # 停止指定租约并终止对应后台任务
 lid-awake config get                      # 查看持久策略与全局配置
 lid-awake config set min-battery 25       # 低电量暂停阈值（5..95，默认 20）
 lid-awake config set display-sleep 2      # 合盖后几分钟熄屏（0..180，默认 1；0 = 不主动熄灭）
 lid-awake config set lock-on-lid-close off # 合盖时是否自动锁屏（on/off，默认 on）
 
 # 维护
-sudo lid-awake upgrade [tag]              # 升级到最新或指定版本（自动校验 SHA256SUMS，保留 .bak 备份）
+sudo lid-awake upgrade                    # 升级到最新稳定版（自动校验 SHA256SUMS，保留 .bak 备份）
+sudo lid-awake upgrade v0.1.2             # 升级/回退到指定版本
 sudo lid-awake uninstall                  # 卸载服务，先恢复 disablesleep 0 并尽力还原 displaysleep
 ```
+
+说明：`lease stop` 示例中的 `lease-1` 请替换为 `lid-awake lease list` 返回的真实租约 ID；若目标二进制目录可写，`upgrade` 可省略 `sudo`。
 
 ## 开发、测试与更多
 
