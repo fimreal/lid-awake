@@ -1000,10 +1000,11 @@ func TestCLILeaseStopForbiddenAndUnauthorizedExitCodes(t *testing.T) {
 }
 
 type cliMockReplacer struct {
-	resolved    string
-	writableErr error
-	replaceErr  error
-	replaced    []byte
+	resolved     string
+	writableErr  error
+	replaceErr   error
+	replaced     []byte
+	replaceCalls int
 }
 
 func (m *cliMockReplacer) Resolve(p string) (string, error) {
@@ -1014,6 +1015,7 @@ func (m *cliMockReplacer) Resolve(p string) (string, error) {
 }
 func (m *cliMockReplacer) CheckWritable(_ string) error { return m.writableErr }
 func (m *cliMockReplacer) Replace(resolved string, data []byte) (upgrade.ReplaceResult, error) {
+	m.replaceCalls++
 	if m.replaceErr != nil {
 		return upgrade.ReplaceResult{}, m.replaceErr
 	}
@@ -1181,11 +1183,22 @@ func TestCLIUpgradeCommand(t *testing.T) {
 		t.Fatalf("not found: code=%d stderr=%q", code, stderr)
 	}
 
-	// 8. Homebrew installation -> exit 3 with `brew upgrade lid-awake`.
-	repBrew := &cliMockReplacer{resolved: "/opt/homebrew/Cellar/lid-awake/0.2.0/bin/lid-awake"}
-	code, _, stderr = runCLI(&App{UpgradeDeps: newDeps("v0.2.0", repBrew, false)}, "upgrade")
-	if code != ExitEnvOrPerm || !strings.Contains(stderr, "brew upgrade lid-awake") {
-		t.Fatalf("homebrew: code=%d stderr=%q", code, stderr)
+	// 8. Homebrew installation -> exit 3 with `brew upgrade lid-awake` for both `upgrade` and `update` aliases, with zero overwrite.
+	for _, brewPath := range []string{
+		"/opt/homebrew/Cellar/lid-awake/0.1.3/bin/lid-awake",
+		"/opt/homebrew/opt/lid-awake/bin/lid-awake",
+		"/usr/local/Cellar/lid-awake/0.1.3/bin/lid-awake",
+	} {
+		for _, subcmd := range []string{"upgrade", "update"} {
+			repBrew := &cliMockReplacer{resolved: brewPath}
+			code, _, stderr = runCLI(&App{UpgradeDeps: newDeps("v0.2.0", repBrew, false)}, subcmd)
+			if code != ExitEnvOrPerm || !strings.Contains(stderr, "brew upgrade lid-awake") {
+				t.Fatalf("homebrew %s (%s): code=%d stderr=%q", subcmd, brewPath, code, stderr)
+			}
+			if repBrew.replaceCalls != 0 || repBrew.replaced != nil {
+				t.Fatalf("homebrew %s (%s) must not overwrite binary: replaceCalls=%d", subcmd, brewPath, repBrew.replaceCalls)
+			}
+		}
 	}
 
 	// 9. Permission denied -> exit 3 with `sudo lid-awake upgrade`.
