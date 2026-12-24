@@ -74,11 +74,12 @@ jobs:
             echo "./lid-awake version"
             echo '```'
             echo
-            echo "## Homebrew formula synchronization"
-            echo "Update \`Formula/lid-awake.rb\` in both this repository and \`fimreal/homebrew-tap\` after the release assets are published:"
-            echo "- \`version\`: \`${TAG#v}\`"
-            echo "- \`url\`: \`https://github.com/fimreal/lid-awake/releases/download/${TAG}/lid-awake_${TAG}_darwin_arm64.tar.gz\`"
-            echo "- \`sha256\`: copy the 64-char hex digest for \`lid-awake_${TAG}_darwin_arm64.tar.gz\` from \`SHA256SUMS\`"
+            echo "## Homebrew"
+            echo '```sh'
+            echo "brew tap fimreal/tap && brew install lid-awake"
+            echo "sudo lid-awake install"
+            echo '```'
+            echo "This release workflow automatically synchronizes \`Formula/lid-awake.rb\` to \`fimreal/homebrew-tap\` using \`version: ${TAG#v}\`, the \`darwin/arm64\` archive URL, and the checksum from \`SHA256SUMS\`."
             echo
             echo "## 签名说明"
             echo "本构建未做 Apple Developer ID 签名与公证（仅由 Go 链接器写入 ad-hoc 签名），首次运行需右键打开，或在终端执行："
@@ -100,3 +101,47 @@ jobs:
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.checksums }}
           fail_on_unmatched_files: true
+
+      - name: Verify Homebrew tap sync secret
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          trimmed="${HOMEBREW_TAP_TOKEN:-}"
+          trimmed="${trimmed//[[:space:]]/}"
+          if [ -z "${trimmed}" ]; then
+            echo "::error::Missing required secret HOMEBREW_TAP_TOKEN. Configure a GitHub token with contents:write access to fimreal/homebrew-tap in repository secrets to sync Formula/lid-awake.rb." >&2
+            exit 1
+          fi
+
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: fimreal/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: .homebrew-tap
+          fetch-depth: 1
+
+      - name: Sync Formula to Homebrew tap
+        env:
+          TAG: ${{ github.ref_name }}
+          CHECKSUMS_PATH: ${{ steps.package.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/sync-formula \
+            -tag "${TAG}" \
+            -checksums "${CHECKSUMS_PATH}" \
+            -template Formula/lid-awake.rb \
+            -output .homebrew-tap/Formula/lid-awake.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c .homebrew-tap/Formula/lid-awake.rb
+          fi
+          cd .homebrew-tap
+          if [ -z "$(git status --porcelain -- Formula/lid-awake.rb)" ]; then
+            echo "Formula/lid-awake.rb in fimreal/homebrew-tap is already up to date for ${TAG}; skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/lid-awake.rb
+          git commit -m "lid-awake ${TAG#v}"
+          git push origin HEAD
