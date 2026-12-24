@@ -75,7 +75,10 @@ jobs:
             echo '```'
             echo
             echo "## Homebrew formula synchronization"
-            echo "Update fimreal/homebrew-tap Formula/lid-awake.rb: set version to ${TAG#v}, use this release archive URL, and copy its SHA256 from SHA256SUMS. Publish the tap update after the release assets are available."
+            echo "Update \`Formula/lid-awake.rb\` in both this repository and \`fimreal/homebrew-tap\` after the release assets are published:"
+            echo "- \`version\`: \`${TAG#v}\`"
+            echo "- \`url\`: \`https://github.com/fimreal/lid-awake/releases/download/${TAG}/lid-awake_${TAG}_darwin_arm64.tar.gz\`"
+            echo "- \`sha256\`: copy the 64-char hex digest for \`lid-awake_${TAG}_darwin_arm64.tar.gz\` from \`SHA256SUMS\`"
             echo
             echo "## 签名说明"
             echo "本构建未做 Apple Developer ID 签名与公证（仅由 Go 链接器写入 ad-hoc 签名），首次运行需右键打开，或在终端执行："
