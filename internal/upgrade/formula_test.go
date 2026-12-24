@@ -338,6 +338,11 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 		}
 	}
 
+	// Release notes should also document the Homebrew 6.0+ trust step.
+	if !strings.Contains(content, "brew trust --formula agentteams/tap/lid-awake") {
+		t.Fatalf("release workflow notes missing Homebrew 6.0+ trust command")
+	}
+
 	// Token-leakage guards across the entire workflow.
 	for _, forbidden := range []string{
 		"set -x",
@@ -362,8 +367,10 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 
 func TestHomebrewDocsConsistency(t *testing.T) {
 	const (
-		giteaTapURL = "https://git.epurs.com/agentteams/homebrew-tap.git"
-		tapInstall  = "brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake"
+		giteaTapURL  = "https://git.epurs.com/agentteams/homebrew-tap.git"
+		tapCmd       = "brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git"
+		trustCmd     = "brew trust --formula agentteams/tap/lid-awake"
+		qualifiedCmd = "brew install agentteams/tap/lid-awake"
 	)
 
 	readmePath := filepath.Join("..", "..", "README.md")
@@ -373,8 +380,12 @@ func TestHomebrewDocsConsistency(t *testing.T) {
 	}
 	readme := string(readmeRaw)
 	for _, req := range []string{
-		tapInstall,
+		tapCmd,
+		trustCmd,
+		"brew trust agentteams/tap",
+		"brew install lid-awake",
 		"sudo lid-awake install",
+		qualifiedCmd,
 	} {
 		if !strings.Contains(readme, req) {
 			t.Fatalf("README.md missing expected Homebrew entry %q", req)
@@ -386,8 +397,8 @@ func TestHomebrewDocsConsistency(t *testing.T) {
 		}
 	}
 	lineCount := strings.Count(readme, "\n")
-	if lineCount > 125 {
-		t.Fatalf("README.md should stay concise (<= 125 lines), got %d", lineCount)
+	if lineCount > 130 {
+		t.Fatalf("README.md should stay concise (<= 130 lines), got %d", lineCount)
 	}
 
 	specPath := filepath.Join("..", "..", "docs", "spec.md")
@@ -398,7 +409,9 @@ func TestHomebrewDocsConsistency(t *testing.T) {
 	spec := string(specRaw)
 	for _, req := range []string{
 		giteaTapURL,
-		tapInstall,
+		tapCmd,
+		trustCmd,
+		qualifiedCmd,
 		"agentteams/homebrew-tap",
 		"Formula/lid-awake.rb",
 		"HOMEBREW_TAP_TOKEN",
