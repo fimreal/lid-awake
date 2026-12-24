@@ -282,6 +282,7 @@ func (a *App) cmdDisable(ctx context.Context, args []string) int {
 	if n := len(report.Desired.ActiveLeases); n > 0 {
 		_, _ = fmt.Fprintf(a.Stdout, "! 已关闭持久策略，但当前仍有 %d 个 run 任务正在保活，任务结束后将恢复合盖睡眠。\n", n)
 		_, _ = fmt.Fprintf(a.Stderr, "警告：仍有 %d 个活跃保活租约，合盖防睡尚未完全关闭。运行 lid-awake lease list 查看。\n", n)
+		a.printStatusWarnings(report)
 		return ExitOK
 	}
 	_, _ = fmt.Fprintln(a.Stdout, "✓ 已关闭合盖防睡，已恢复默认合盖睡眠。")

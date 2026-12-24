@@ -29,7 +29,7 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 func StatusWarnings(report core.StatusReport) []string {
 	warnings := make([]string, 0, 4)
 	if report.Actual.OriginalDisplaySleep == nil && report.Effective.DisplaySleep.State == core.DisplaySleepError {
-		warnings = append(warnings, "显示睡眠设置未能安全读取或应用，卸载时可能需要手动恢复 displaysleep。")
+		warnings = append(warnings, "无法自动确认原始 displaysleep 值，卸载可能无法还原；如需调整请手动执行 sudo pmset -a displaysleep <分钟>。")
 	}
 	if report.Effective.DisplaySleep.LastError != nil && *report.Effective.DisplaySleep.LastError != "" {
 		warnings = append(warnings, fmt.Sprintf("显示睡眠设置操作失败：%s；请检查 pmset 状态。", *report.Effective.DisplaySleep.LastError))
