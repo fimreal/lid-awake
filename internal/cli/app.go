@@ -242,21 +242,24 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 
 	// Spec section 3.3.1: on battery with --on ac succeeds (exit 0) and prints clear guidance.
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonOnBattery {
-		_, _ = fmt.Fprintln(a.Stdout, "已开启策略，但当前电池供电暂不生效；接通电源后自动生效，或运行 lid-awake enable --on battery")
+		_, _ = fmt.Fprintln(a.Stdout, "✓ 已开启策略，但当前电池供电暂不生效；接通电源后自动生效，或运行 lid-awake enable --on battery")
+		a.printStatusWarnings(report)
 		return ExitOK
 	}
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonLowBattery {
-		_, _ = fmt.Fprintf(a.Stdout, "已开启策略（--on battery），但当前电量 %d%% 低于下限 %d%% 暂不生效；充回 %d%% 自动恢复。\n",
+		_, _ = fmt.Fprintf(a.Stdout, "! 已开启策略（--on battery），但当前电量 %d%% 低于下限 %d%% 暂不生效；充回 %d%% 自动恢复。\n",
 			report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery)
+		a.printStatusWarnings(report)
 		return ExitOK
 	}
 
 	if report.Desired.ExpiresAt != nil {
-		_, _ = fmt.Fprintf(a.Stdout, "已开启合盖防睡（--on %s，到期：%s）。\n",
+		_, _ = fmt.Fprintf(a.Stdout, "✓ 已开启合盖防睡（--on %s，到期：%s）。\n",
 			report.Desired.On, report.Desired.ExpiresAt.Local().Format("2006-01-02 15:04"))
 	} else {
-		_, _ = fmt.Fprintf(a.Stdout, "已开启合盖防睡（--on %s，一直生效直到 disable）。\n", report.Desired.On)
+		_, _ = fmt.Fprintf(a.Stdout, "✓ 已开启合盖防睡（--on %s，一直生效直到 disable）。\n", report.Desired.On)
 	}
+	a.printStatusWarnings(report)
 	return ExitOK
 }
 
@@ -277,10 +280,12 @@ func (a *App) cmdDisable(ctx context.Context, args []string) int {
 	}
 
 	if n := len(report.Desired.ActiveLeases); n > 0 {
-		_, _ = fmt.Fprintf(a.Stdout, "已关闭持久策略，但当前仍有 %d 个 run 任务正在保活，任务结束后将恢复合盖睡眠。\n", n)
+		_, _ = fmt.Fprintf(a.Stdout, "! 已关闭持久策略，但当前仍有 %d 个 run 任务正在保活，任务结束后将恢复合盖睡眠。\n", n)
+		_, _ = fmt.Fprintf(a.Stderr, "警告：仍有 %d 个活跃保活租约，合盖防睡尚未完全关闭。运行 lid-awake lease list 查看。\n", n)
 		return ExitOK
 	}
-	_, _ = fmt.Fprintln(a.Stdout, "已关闭合盖防睡，已恢复默认合盖睡眠。")
+	_, _ = fmt.Fprintln(a.Stdout, "✓ 已关闭合盖防睡，已恢复默认合盖睡眠。")
+	a.printStatusWarnings(report)
 	return ExitOK
 }
 
@@ -429,7 +434,15 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	}
 
 	_, _ = io.WriteString(a.Stdout, FormatStatusText(report, a.now()))
+	a.printStatusWarnings(report)
 	return exitCode
+}
+
+// printStatusWarnings keeps operational warnings out of machine-readable output.
+func (a *App) printStatusWarnings(report core.StatusReport) {
+	for _, warning := range StatusWarnings(report) {
+		_, _ = fmt.Fprintf(a.Stderr, "警告：%s\n", warning)
+	}
 }
 
 func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
@@ -556,7 +569,7 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 		return ExitRuntime
 	}
 
-	_, _ = fmt.Fprintf(a.Stdout, "后台服务安装并启动成功（用户：%s，状态文件：%s/.lid-awake/state.json）。\n", admin.Username, admin.HomeDir)
+	_, _ = fmt.Fprintf(a.Stdout, "✓ 后台服务安装并启动成功（用户：%s，状态文件：%s/.lid-awake/state.json）。\n", admin.Username, admin.HomeDir)
 	_, _ = fmt.Fprintln(a.Stdout, "当前默认处于关闭状态（enabled=false；合盖默认熄屏 display-sleep=1 分钟、锁屏 lock-on-lid-close=on）。运行 lid-awake enable 开启合盖防睡。")
 	return ExitOK
 }
@@ -598,6 +611,7 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 		_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）已还原，并清理后台服务与状态文件。")
 	} else {
 		_, _ = fmt.Fprintln(a.Stdout, "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）无快照，已跳过，并清理后台服务与状态文件。")
+		_, _ = fmt.Fprintln(a.Stderr, "警告：未找到安装前 displaysleep 快照，未自动修改显示睡眠设置；如需调整请手动执行 pmset。")
 	}
 	return ExitOK
 }

@@ -24,6 +24,31 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 	return string(b) + "\n", nil
 }
 
+// StatusWarnings returns user-facing warnings for human-readable commands.
+// It intentionally has no effect on JSON output or exit codes.
+func StatusWarnings(report core.StatusReport) []string {
+	warnings := make([]string, 0, 4)
+	if report.Actual.OriginalDisplaySleep == nil && report.Effective.DisplaySleep.State == core.DisplaySleepError {
+		warnings = append(warnings, "显示睡眠设置未能安全读取或应用，卸载时可能需要手动恢复 displaysleep。")
+	}
+	if report.Effective.DisplaySleep.LastError != nil && *report.Effective.DisplaySleep.LastError != "" {
+		warnings = append(warnings, fmt.Sprintf("显示睡眠设置操作失败：%s；请检查 pmset 状态。", *report.Effective.DisplaySleep.LastError))
+	}
+	if report.Effective.LockOnLidClose.FallbackWarning != nil && *report.Effective.LockOnLidClose.FallbackWarning != "" {
+		warnings = append(warnings, fmt.Sprintf("主锁屏方式失败，已回退到 pmset displaysleepnow：%s", *report.Effective.LockOnLidClose.FallbackWarning))
+	}
+	if report.Effective.LockOnLidClose.LastOutcome != nil && *report.Effective.LockOnLidClose.LastOutcome == core.LockOutcomeFailed && report.Effective.LockOnLidClose.LastError != nil {
+		warnings = append(warnings, fmt.Sprintf("最近一次合盖锁屏失败：%s", *report.Effective.LockOnLidClose.LastError))
+	}
+	if report.Effective.DriftDetected && !report.Effective.Awake {
+		warnings = append(warnings, "检测到系统 SleepDisabled 漂移，自动重新施加失败；请检查 /var/log/lid-awake.log。")
+	}
+	if report.Guardrails.LowBatteryPaused {
+		warnings = append(warnings, fmt.Sprintf("低电量护栏已暂停保活（当前 %d%%，恢复阈值 %d%%）。", report.Actual.BatteryPercent, report.Desired.ResumeBattery))
+	}
+	return warnings
+}
+
 // FormatStatusText renders human-readable status output matching spec section 3.3.5.
 func FormatStatusText(report core.StatusReport, now time.Time) string {
 	var b strings.Builder

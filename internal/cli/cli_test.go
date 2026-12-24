@@ -123,6 +123,51 @@ func runCLI(app *App, args ...string) (code int, stdout, stderr string) {
 	return code, out.String(), errBuf.String()
 }
 
+func TestStatusWarningsCoverOperationalRiskStates(t *testing.T) {
+	fallback := "系统锁屏策略为关闭"
+	displayErr := "pmset failed"
+	reason := core.ReasonConfigDrift
+	outcome := core.LockOutcomeFailed
+	report := core.StatusReport{
+		Effective: core.EffectiveStatus{
+			Awake:         false,
+			Reason:        &reason,
+			DriftDetected: true,
+			DisplaySleep: core.EffectiveDisplaySleep{
+				State:     core.DisplaySleepError,
+				LastError: &displayErr,
+			},
+			LockOnLidClose: core.EffectiveLockOnLidClose{
+				FallbackWarning: &fallback,
+				LastOutcome:     &outcome,
+				LastError:       &fallback,
+			},
+		},
+		Actual:     core.ActualStatus{OriginalDisplaySleep: nil},
+		Guardrails: core.GuardrailsStatus{LowBatteryPaused: true},
+		Desired:    core.DesiredStatus{ResumeBattery: 20},
+	}
+	report.Actual.BatteryPercent = 8
+
+	warnings := StatusWarnings(report)
+	for _, want := range []string{"显示睡眠设置操作失败", "主锁屏方式失败", "最近一次合盖锁屏失败", "SleepDisabled 漂移", "低电量护栏"} {
+		found := false
+		for _, warning := range warnings {
+			if strings.Contains(warning, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("warnings missing %q: %v", want, warnings)
+		}
+	}
+
+	jsonOut, err := FormatStatusJSON(report)
+	if err != nil || strings.Contains(jsonOut, "警告：") {
+		t.Fatalf("status JSON must remain pure: err=%v output=%q", err, jsonOut)
+	}
+}
 func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 	app := &App{}
 
