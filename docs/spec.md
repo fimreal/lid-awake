@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
 - **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -1255,9 +1255,13 @@ trigger_lock_on_lid_close   = want_awake
 
 1. **Homebrew Tap**：
    - 一等安装方式为自定义 tap：`brew tap fimreal/tap && brew install lid-awake`。采用 Formula 而非 cask，因为发布物是 CLI tarball，且无需 GUI 应用包。
-   - Formula 只负责安装与管理二进制，不以 `post_install` 调用特权操作。安装后用户显式运行 `sudo lid-awake install` 注册 root LaunchDaemon 并快照 `original_display_sleep`；仅该命令获得必要的管理员权限，符合最小化 sudo 暴露原则。
-   - Formula 的 `caveats` 提示安装服务命令。卸载前必须先运行 `sudo lid-awake uninstall`，以还原系统设置并清理 LaunchDaemon，再运行 `brew uninstall lid-awake`。Homebrew 升级只替换二进制，不代替服务安装/卸载流程。
-   - 每次 GitHub Release 发布后，维护者将 Formula 的 `version` 更新为 release tag 去掉 `v` 的版本，并将 `sha256` 更新为对应 `lid-awake_<tag>_darwin_arm64.tar.gz` 在 `SHA256SUMS` 中的值；Formula URL 指向该 release 资产。当前 tap 仓库未纳入本仓库，首次发布需先创建/配置 `fimreal/homebrew-tap` 并手动提交 Formula 更新；在自动化接入前，发布流程必须完成此同步步骤，不能凭本地构建计算或猜测 checksum。
+   - 平台约束与本规格保持一致：Formula 声明 `depends_on :macos` 与 `depends_on arch: :arm64`（仅限 Apple Silicon macOS），并提供 `test do` 块校验 `lid-awake version` 输出包含当前版本号。
+   - Formula 只负责安装与管理二进制，不在 `install` 或 `post_install` 中调用特权操作。安装后用户显式运行 `sudo lid-awake install` 注册 root LaunchDaemon 并快照 `original_display_sleep`；仅该命令获得必要的管理员权限，符合最小化 sudo 暴露原则。
+   - Formula 的 `caveats` 明确提示服务安装、升级与卸载边界：
+     - 安装服务：`sudo lid-awake install`；
+     - 升级：通过 `brew upgrade lid-awake` 更新二进制；Homebrew 升级只替换 Cellar 下的二进制，不代替服务管理——由于 `com.lid-awake.daemon.plist` 记录解析后的二进制路径，若已安装后台服务，升级后需再执行 `sudo lid-awake install` 更新 plist 指向并重启 daemon（重装保护会保留既有 `original_display_sleep`）；
+     - 卸载：卸载前必须先运行 `sudo lid-awake uninstall`（按固定顺序恢复 `disablesleep 0`、还原 `original_display_sleep` 并清理 LaunchDaemon 与状态文件），再运行 `brew uninstall lid-awake`。
+   - 本仓库维护 `Formula/lid-awake.rb` 作为与 `fimreal/homebrew-tap` 同步的 Formula 定义：每次 GitHub Release 发布后，维护者将 `version` 更新为对应已发布 release tag 去掉 `v` 的版本，将 `url` 指向该 release 的 `lid-awake_<tag>_darwin_arm64.tar.gz` 资产，并将 `sha256` 更新为该 release `SHA256SUMS` 中对应的 64 位十六进制校验和（不得保留 `0.0.0` 或占位 checksum 作为可安装状态，也不得凭本地构建计算或猜测 checksum）。当前 tap 仓库未纳入本仓库，首次发布需先创建/配置 `fimreal/homebrew-tap` 并同步提交 `Formula/lid-awake.rb`。
 2. **GitHub Release 与 `upgrade` 自更新**：
    - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。
    - 非 Homebrew 安装的二进制可通过 `lid-awake upgrade [tag]` 查询 Release、校验 SHA256 并原子替换升级/回退，保留 `.bak` 副本，替换后提示 Gatekeeper 解除方式与按需重启 daemon（不自动执行 `install`）。Homebrew 托管路径仍由 CLI 检测并以退出码 `3` 拒绝自更新，提示 `brew upgrade lid-awake`；`update` 别名保持相同语义，不得覆写 Formula 管理的文件。
@@ -1459,7 +1463,7 @@ type DaemonChecker interface {
    - **`install` / `uninstall` 顺序与还原测试**：
      - `install` 快照 `pmset -g custom` 写入 `daemon.json.original_display_sleep`；重复 `install` 保留已有 `original_display_sleep` 不覆写。
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
-   - **Homebrew 分发约束测试（新增）**：验证规格/Formula 的发布 URL、版本与 `SHA256SUMS` 对应；Formula 不执行需要 root 的 post-install 操作，caveats 明确 install/uninstall 命令；验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写、返回退出码 `3` 并提示 `brew upgrade lid-awake`。发布后应对 Formula checksum 与 Release 资产实际 SHA256 做一致性检查；首次 tap 尚未创建时记录为未完成的发布前置项，不伪称端到端验证通过。
+   - **Homebrew 分发约束测试（新增）**：验证 `Formula/lid-awake.rb` 的发布 URL 与 `version` 严格匹配（非 `0.0.0` 占位）、`sha256` 为合法 64 位十六进制真实校验和（非占位符）、声明 `depends_on :macos` 与 `depends_on arch: :arm64`、不包含 `post_install` 或在 `install` 中执行特权操作、`caveats` 明确给出 `sudo lid-awake install`、`brew upgrade lid-awake` 与 `sudo lid-awake uninstall` 边界且包含 `test do` 校验块；验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写（`Replace` 调用次数为 `0`）、返回退出码 `3` 并提示 `brew upgrade lid-awake`。发布后应对 Formula checksum 与 Release 资产实际 SHA256 做一致性检查；首次 tap 尚未创建时记录为未完成的发布前置项，不伪称端到端验证通过。
    - **`upgrade` 自更新与 `internal/version` 版本对比测试（新增）**：
      - **`internal/version` 版本对比**：语义版本解析与比较（`v0.1.0 < v0.2.0`、`v0.2.0-dev < v0.2.0`、`v0.2.0 == 0.2.0`）、`-dirty` / 开发版始终触发升级、commit SHA 匹配判定、不带 `tag` 时高于 latest 不自动降级、带 `tag` 时允许降级回退。
      - **网络交互与端到端 mock / `httptest` 单测**：
