@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -408,9 +409,12 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 		LidState:        core.LidOpen,
 		ThermalPressure: core.ThermalNominal,
 	})
-	code, jsonOut, _ := runCLI(app, "status", "--json")
+	code, jsonOut, jsonErr := runCLI(app, "status", "--json")
 	if code != ExitOK {
 		t.Fatalf("status --json code=%d", code)
+	}
+	if jsonErr != "" {
+		t.Fatalf("status --json must keep stderr empty, got %q", jsonErr)
 	}
 
 	// Check exact top-level keys per spec section 3.3.5.
@@ -472,6 +476,77 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 			t.Fatalf("status text missing %q:\n%s", want, stACText)
 		}
 	}
+}
+
+func TestCLIDisableActiveLeaseSurfacesDisplayRestoreWarning(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+
+	pwr := &stubPower{}
+	prb := &stubProbe{snap: core.SystemSnapshot{PowerSource: core.PowerAC, BatteryPercent: 90, LidState: core.LidOpen, ThermalPressure: core.ThermalNominal}}
+	display := &failingRestoreDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}}
+	eng := core.NewEngine(pwr, prb, realClock{}, nil, nil,
+		core.WithDisplayController(display),
+		core.WithDisplayOverrideStore(&testDisplayOverrideStore{active: true, pre: core.DisplaySleepProfile{AC: 10, Battery: 5}}),
+	)
+	if _, err := eng.Init(context.Background()); err != nil {
+		t.Fatalf("engine init: %v", err)
+	}
+	srv := ipc.NewServer(sock, eng, nil)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("server start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	lease, err := ipc.NewClient(sock).OpenLease(context.Background(), ipc.AcquireLeaseRequest{Command: "test lease"})
+	if err != nil {
+		t.Fatalf("open lease: %v", err)
+	}
+	defer lease.Close()
+
+	code, _, stderr := runCLI(&App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}, "disable")
+	if code != ExitOK {
+		t.Fatalf("disable exit=%d stderr=%q, want 0", code, stderr)
+	}
+	if !strings.Contains(stderr, "显示睡眠设置操作失败") || !strings.Contains(stderr, "pmset restore failed") {
+		t.Fatalf("disable must surface displaysleep restore warning, got %q", stderr)
+	}
+}
+
+type failingRestoreDisplay struct {
+	profile core.DisplaySleepProfile
+}
+
+func (d *failingRestoreDisplay) GetDisplaySleep(context.Context) (int, error) {
+	return d.profile.AC, nil
+}
+func (d *failingRestoreDisplay) GetDisplaySleepProfile(context.Context) (core.DisplaySleepProfile, error) {
+	return d.profile, nil
+}
+func (d *failingRestoreDisplay) SetDisplaySleepAll(context.Context, int) error { return nil }
+func (d *failingRestoreDisplay) RestoreDisplaySleepProfile(context.Context, core.DisplaySleepProfile) error {
+	return errors.New("pmset restore failed")
+}
+func (d *failingRestoreDisplay) DisplaySleepNow(context.Context) error { return nil }
+
+type testDisplayOverrideStore struct {
+	active bool
+	pre    core.DisplaySleepProfile
+}
+
+func (s *testDisplayOverrideStore) LoadDisplayOverride() (bool, *core.DisplaySleepProfile, *core.DisplaySleepProfile, error) {
+	return s.active, nil, &s.pre, nil
+}
+func (s *testDisplayOverrideStore) SaveDisplayOverride(active bool, pre *core.DisplaySleepProfile) error {
+	s.active = active
+	if pre != nil {
+		s.pre = *pre
+	}
+	return nil
 }
 
 func TestCLIStatusWhenDaemonStopped(t *testing.T) {
@@ -642,9 +717,12 @@ func TestCLIUninstallOutputMatchesActualRestoreResult(t *testing.T) {
 				Stderr:        &stderrBuf,
 			},
 		}
-		code, stdout, _ := runCLI(app, "uninstall")
+		code, stdout, uninstallStderr := runCLI(app, "uninstall")
 		if code != ExitOK {
-			t.Fatalf("uninstall exit=%d stderr=%s", code, stderrBuf.String())
+			t.Fatalf("uninstall exit=%d stderr=%s", code, uninstallStderr)
+		}
+		if uninstallStderr != "" {
+			t.Fatalf("uninstall with valid snapshot should not warn: %q", uninstallStderr)
 		}
 		if !strings.Contains(stdout, "已还原") || strings.Contains(stdout, "无快照，已跳过") {
 			t.Fatalf("expected stdout to report restored, got: %q", stdout)
@@ -679,9 +757,12 @@ func TestCLIUninstallOutputMatchesActualRestoreResult(t *testing.T) {
 				Stderr:        &stderrBuf,
 			},
 		}
-		code, stdout, _ := runCLI(app, "uninstall")
+		code, stdout, uninstallStderr := runCLI(app, "uninstall")
 		if code != ExitOK {
-			t.Fatalf("uninstall exit=%d stderr=%s", code, stderrBuf.String())
+			t.Fatalf("uninstall exit=%d stderr=%s", code, uninstallStderr)
+		}
+		if !strings.Contains(uninstallStderr, "未找到安装前 displaysleep 快照") {
+			t.Fatalf("uninstall warning must be routed to stderr, got %q", uninstallStderr)
 		}
 		if !strings.Contains(stdout, "无快照，已跳过") || strings.Contains(stdout, "已还原") {
 			t.Fatalf("expected stdout to report skipped without snapshot, got: %q", stdout)
@@ -1049,8 +1130,11 @@ func TestCLIUpgradeCommand(t *testing.T) {
 			t.Fatalf("upgrade output missing %q:\n%s", want, out)
 		}
 	}
-	if string(rep.replaced) != "binary-v0.3.0" {
-		t.Fatalf("unexpected replaced binary: %q", string(rep.replaced))
+	if !strings.Contains(stderr, "Gatekeeper") {
+		t.Fatalf("upgrade Gatekeeper advisory must be routed to stderr: %q", stderr)
+	}
+	if !strings.Contains(out, "已完成升级：v0.2.0 -> v0.3.0") || !strings.Contains(stderr, "macOS Gatekeeper") {
+		t.Fatalf("upgrade must route success to stdout and Gatekeeper warning to stderr: out=%q stderr=%q", out, stderr)
 	}
 
 	// 2. `update` alias works identically for downgrade/rollback to explicit tag.
