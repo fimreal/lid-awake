@@ -267,13 +267,12 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 	}
 	content := string(raw)
 
-	// Steps must execute in order: Package -> Create GitHub Release -> Verify secret -> Checkout tap -> Sync Formula.
+	// Steps must execute in order: Package -> Create GitHub Release -> Verify secret -> Sync Formula to Gitea tap.
 	orderedSteps := []string{
 		"- name: Package",
 		"- name: Create GitHub Release",
 		"- name: Verify Homebrew tap sync secret",
-		"- name: Checkout Homebrew tap",
-		"- name: Sync Formula to Homebrew tap",
+		"- name: Sync Formula to Gitea Homebrew tap",
 	}
 	prevIdx := -1
 	for _, step := range orderedSteps {
@@ -289,13 +288,14 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 
 	// Verify secret check is never silently skipped via an `if:` guard.
 	verifyStart := strings.Index(content, "- name: Verify Homebrew tap sync secret")
-	checkoutStart := strings.Index(content, "- name: Checkout Homebrew tap")
-	verifyBlock := content[verifyStart:checkoutStart]
+	syncStart := strings.Index(content, "- name: Sync Formula to Gitea Homebrew tap")
+	verifyBlock := content[verifyStart:syncStart]
 	if regexp.MustCompile(`(?m)^\s+if:`).MatchString(verifyBlock) {
 		t.Fatalf("Verify Homebrew tap sync secret step must not silently skip with an if: condition")
 	}
 	for _, req := range []string{
 		"HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}",
+		"https://git.epurs.com/agentteams/homebrew-tap.git",
 		"::error::",
 		"exit 1",
 	} {
@@ -304,37 +304,38 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 		}
 	}
 
-	// Verify Checkout Homebrew tap targets fimreal/homebrew-tap using HOMEBREW_TAP_TOKEN.
-	syncStart := strings.Index(content, "- name: Sync Formula to Homebrew tap")
-	checkoutBlock := content[checkoutStart:syncStart]
-	for _, req := range []string{
-		"uses: actions/checkout@v4",
-		"repository: fimreal/homebrew-tap",
-		"token: ${{ secrets.HOMEBREW_TAP_TOKEN }}",
-		"path: .homebrew-tap",
-	} {
-		if !strings.Contains(checkoutBlock, req) {
-			t.Fatalf("Checkout Homebrew tap block missing %q", req)
-		}
-	}
-
-	// Verify Sync Formula step uses release SHA256SUMS as sole source, sync-formula CLI, and idempotent git check.
+	// Verify Sync Formula step targets Gitea agentteams/homebrew-tap using env-scoped git auth,
+	// uses release SHA256SUMS as sole source, invokes sync-formula CLI without exposing token,
+	// and performs an idempotent git status check.
 	syncBlock := content[syncStart:]
 	for _, req := range []string{
+		"TAP_REPO_URL: https://git.epurs.com/agentteams/homebrew-tap.git",
+		"TAP_BRANCH: main",
 		"CHECKSUMS_PATH: ${{ steps.package.outputs.checksums }}",
-		"go run ./scripts/sync-formula",
+		"GIT_TERMINAL_PROMPT=0",
+		`GIT_CONFIG_COUNT=1`,
+		`GIT_CONFIG_KEY_0="http.https://git.epurs.com/.extraHeader"`,
+		`GIT_CONFIG_VALUE_0="Authorization: token ${HOMEBREW_TAP_TOKEN}"`,
+		"env -u HOMEBREW_TAP_TOKEN go run ./scripts/sync-formula",
 		"-template Formula/lid-awake.rb",
 		"-output .homebrew-tap/Formula/lid-awake.rb",
 		"git status --porcelain -- Formula/lid-awake.rb",
-		"git commit -m \"lid-awake ${TAG#v}\"",
-		"git push origin HEAD",
+		`git commit -m "lid-awake ${TAG#v}"`,
+		`git push origin "HEAD:${TAP_BRANCH}"`,
 	} {
 		if !strings.Contains(syncBlock, req) {
-			t.Fatalf("Sync Formula to Homebrew tap block missing %q", req)
+			t.Fatalf("Sync Formula to Gitea Homebrew tap block missing %q", req)
 		}
 	}
-	if strings.Contains(syncBlock, "HOMEBREW_TAP_TOKEN") {
-		t.Fatalf("Sync Formula to Homebrew tap block should not receive or reference HOMEBREW_TAP_TOKEN directly")
+
+	// Must not retain stale GitHub tap references.
+	for _, stale := range []string{
+		"fimreal/homebrew-tap",
+		"fimreal/tap",
+	} {
+		if strings.Contains(content, stale) {
+			t.Fatalf("release workflow contains stale GitHub tap reference %q", stale)
+		}
 	}
 
 	// Token-leakage guards across the entire workflow.
@@ -343,8 +344,12 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 		"set -o xtrace",
 		"x-access-token:${HOMEBREW_TAP_TOKEN}",
 		"x-access-token:${{ secrets.HOMEBREW_TAP_TOKEN }}",
+		"${HOMEBREW_TAP_TOKEN}@git.epurs.com",
+		"${{ secrets.HOMEBREW_TAP_TOKEN }}@git.epurs.com",
 		"${HOMEBREW_TAP_TOKEN}@github.com",
 		"${{ secrets.HOMEBREW_TAP_TOKEN }}@github.com",
+		"git config http.",
+		"git config --global http.",
 	} {
 		if strings.Contains(content, forbidden) {
 			t.Fatalf("release workflow contains forbidden token-exposure pattern %q", forbidden)
@@ -352,5 +357,60 @@ func TestReleaseWorkflowHomebrewSyncContract(t *testing.T) {
 	}
 	if regexp.MustCompile(`(?i)\b(echo|printf)\b[^\n]*(\$\{?\{?\s*(secrets\.)?HOMEBREW_TAP_TOKEN)`).MatchString(content) {
 		t.Fatalf("release workflow must never print HOMEBREW_TAP_TOKEN value")
+	}
+}
+
+func TestHomebrewDocsConsistency(t *testing.T) {
+	const (
+		giteaTapURL = "https://git.epurs.com/agentteams/homebrew-tap.git"
+		tapInstall  = "brew tap agentteams/tap https://git.epurs.com/agentteams/homebrew-tap.git && brew install lid-awake"
+	)
+
+	readmePath := filepath.Join("..", "..", "README.md")
+	readmeRaw, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", readmePath, err)
+	}
+	readme := string(readmeRaw)
+	for _, req := range []string{
+		tapInstall,
+		"sudo lid-awake install",
+	} {
+		if !strings.Contains(readme, req) {
+			t.Fatalf("README.md missing expected Homebrew entry %q", req)
+		}
+	}
+	for _, stale := range []string{"fimreal/homebrew-tap", "brew tap fimreal/tap"} {
+		if strings.Contains(readme, stale) {
+			t.Fatalf("README.md still contains stale tap reference %q", stale)
+		}
+	}
+	lineCount := strings.Count(readme, "\n")
+	if lineCount > 125 {
+		t.Fatalf("README.md should stay concise (<= 125 lines), got %d", lineCount)
+	}
+
+	specPath := filepath.Join("..", "..", "docs", "spec.md")
+	specRaw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", specPath, err)
+	}
+	spec := string(specRaw)
+	for _, req := range []string{
+		giteaTapURL,
+		tapInstall,
+		"agentteams/homebrew-tap",
+		"Formula/lid-awake.rb",
+		"HOMEBREW_TAP_TOKEN",
+		"SHA256SUMS",
+	} {
+		if !strings.Contains(spec, req) {
+			t.Fatalf("docs/spec.md missing expected Homebrew tap spec term %q", req)
+		}
+	}
+	for _, stale := range []string{"fimreal/homebrew-tap", "brew tap fimreal/tap"} {
+		if strings.Contains(spec, stale) {
+			t.Fatalf("docs/spec.md still contains stale tap reference %q", stale)
+		}
 	}
 }
