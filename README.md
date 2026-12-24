@@ -64,7 +64,7 @@ uname -m
 
 ### 方式一：从 GitHub Release 下载（推荐）
 
-前往 [GitHub Releases](https://github.com/fimreal/lid-awake/releases)（当前最新为 `v0.1.2`），下载同一版本的两个资产文件到同一个目录：
+前往 [GitHub Releases](https://github.com/fimreal/lid-awake/releases)（选择目标 Release，示例使用 `v0.1.2`），下载同一版本的两个资产文件到同一个目录：
 
 - 压缩包：`lid-awake_<tag>_darwin_arm64.tar.gz`（例如 `lid-awake_v0.1.2_darwin_arm64.tar.gz`）
 - 校验文件：`SHA256SUMS`
@@ -147,7 +147,7 @@ lid-awake upgrade v0.1.2
 
 说明：
 - 若二进制安装在 `/usr/local/bin` 等需要管理员权限的目录，请使用 `sudo lid-awake upgrade [tag]`。
-- 自更新会自动校验 `SHA256SUMS`，并在目标同目录保留 `<原路径>.bak` 旧版本备份（回滚：`mv <原路径>.bak <原路径>`），**不会修改** `~/.lid-awake` 下的配置与状态。
+- 自更新会自动校验 `SHA256SUMS`，并在目标同目录保留同名 `.bak` 旧版本备份。例如安装在 `/usr/local/bin/lid-awake` 时，回滚命令为 `sudo mv /usr/local/bin/lid-awake.bak /usr/local/bin/lid-awake`（若安装路径不同，请替换为实际路径），**不会修改** `~/.lid-awake` 下的配置与状态。
 - 遇到 GitHub API 匿名限流（60 次/小时）时，可设置 `GITHUB_TOKEN` 环境变量后重试。
 - 自更新**不会自动执行 `sudo lid-awake install` 或重启后台服务**。若升级时 daemon 正在运行，请在升级后手动重启服务以加载新版本：
   ```bash
@@ -218,22 +218,39 @@ pmset -g custom
 
 ### 手动恢复命令
 
-无论何时怀疑设置残留或需要立即恢复默认行为，均可直接执行以下命令：
+无论何时怀疑设置残留或需要立即恢复默认行为，均可按以下步骤执行。
+
+**可直接复制执行（数值 `10` 仅为示例，可按需修改）：**
 
 ```bash
 # 1. 恢复默认合盖睡眠（清除 SleepDisabled=1）
 sudo pmset -a disablesleep 0
 
-# 2. 恢复显示睡眠计时器（将 10 替换为你原本习惯的分钟数）
+# 2. 恢复显示睡眠计时器（AC 与电池统一设为 10 分钟）
 sudo pmset -a displaysleep 10
+```
 
-# 如果你原本为「接电源」和「使用电池」设置了不同的显示睡眠时长，可分别恢复：
-sudo pmset -c displaysleep <ac分钟数>
-sudo pmset -b displaysleep <battery分钟数>
+**需要先替换数值再执行**（如果你原本为「接电源」和「使用电池」设置了不同的显示睡眠时长）：
 
-# 3. 核对恢复结果：
-#    - pmset -g：确认 System-wide power settings 下 SleepDisabled 为 0
-#    - pmset -g custom：分别核对 AC Power 与 Battery Power 下的 displaysleep
+```bash
+# 将下面两个数值分别替换为安装前 `pmset -g custom` 记录的 AC Power 与 Battery Power 下的原始 displaysleep 分钟数
+AC_MINUTES=10      # 替换为 AC 原始分钟数
+BATTERY_MINUTES=5  # 替换为电池原始分钟数
+
+# 校验为纯数字后再执行，避免粘贴占位符导致命令失败
+if [[ "$AC_MINUTES" =~ ^[0-9]+$ && "$BATTERY_MINUTES" =~ ^[0-9]+$ ]]; then
+  sudo pmset -c displaysleep "$AC_MINUTES"
+  sudo pmset -b displaysleep "$BATTERY_MINUTES"
+else
+  echo "请先将 AC_MINUTES 和 BATTERY_MINUTES 替换为纯数字分钟数"
+fi
+```
+
+**恢复后核对（可直接复制执行）：**
+
+```bash
+# pmset -g：确认 System-wide power settings 下 SleepDisabled 为 0
+# pmset -g custom：分别核对 AC Power 与 Battery Power 下的 displaysleep
 pmset -g
 pmset -g custom
 ```
