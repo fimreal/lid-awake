@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
 - **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292 / QEST-295
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -1261,7 +1261,20 @@ trigger_lock_on_lid_close   = want_awake
      - 安装服务：`sudo lid-awake install`；
      - 升级：通过 `brew upgrade lid-awake` 更新二进制；Homebrew 升级只替换 Cellar 下的二进制，不代替服务管理——由于 `com.lid-awake.daemon.plist` 记录解析后的二进制路径，若已安装后台服务，升级后需再执行 `sudo lid-awake install` 更新 plist 指向并重启 daemon（重装保护会保留既有 `original_display_sleep`）；
      - 卸载：卸载前必须先运行 `sudo lid-awake uninstall`（按固定顺序恢复 `disablesleep 0`、还原 `original_display_sleep` 并清理 LaunchDaemon 与状态文件），再运行 `brew uninstall lid-awake`。
-   - 本仓库维护 `Formula/lid-awake.rb` 作为与 `fimreal/homebrew-tap` 同步的 Formula 定义：每次 GitHub Release 发布后，维护者将 `version` 更新为对应已发布 release tag 去掉 `v` 的版本，将 `url` 指向该 release 的 `lid-awake_<tag>_darwin_arm64.tar.gz` 资产，并将 `sha256` 更新为该 release `SHA256SUMS` 中对应的 64 位十六进制校验和（不得保留 `0.0.0` 或占位 checksum 作为可安装状态，也不得凭本地构建计算或猜测 checksum）。当前 tap 仓库未纳入本仓库，首次发布需先创建/配置 `fimreal/homebrew-tap` 并同步提交 `Formula/lid-awake.rb`。
+   - **Tap 仓库与路径约定**：Homebrew tap 仓库为 GitHub `fimreal/homebrew-tap`，Formula 路径固定为 `Formula/lid-awake.rb`。本仓库维护的 `Formula/lid-awake.rb` 作为同步模板与基准定义（保留全部平台约束、无提权 `install`、`caveats` 与 `test do` 安全边界）。
+   - **Release 自动同步触发条件、唯一来源与失败处理**：
+     - **触发条件**：`.github/workflows/release.yml` 在推送 `v*` tag 完成构建、打包生成 `SHA256SUMS` 并成功执行 `Create GitHub Release` **之后**，自动将更新后的 Formula 同步提交至 `fimreal/homebrew-tap` 的 `Formula/lid-awake.rb`。
+     - **版本号、URL 与 SHA256 唯一来源**：
+       - `version` 取自当前发布 tag 去掉前导 `v`（`${GITHUB_REF_NAME#v}`）；
+       - `url` 指向本次 Release 的 `darwin/arm64` 资产：`https://github.com/fimreal/lid-awake/releases/download/${GITHUB_REF_NAME}/lid-awake_${GITHUB_REF_NAME}_darwin_arm64.tar.gz`；
+       - `sha256` **唯一来源**为本次 Release 产出的 `SHA256SUMS` 文件中对应 `lid-awake_${GITHUB_REF_NAME}_darwin_arm64.tar.gz` 的 64 位小写十六进制校验和（不得保留 `0.0.0` 或占位 checksum，不得凭本地另行构建猜测或硬编码校验和）。同步渲染时仅更新 `url`、`version`、`sha256` 三个字段，不得修改 `Formula/lid-awake.rb` 的核心安装/卸载安全边界。
+     - **失败处理（禁止静默跳过）**：
+       - 跨仓推送依赖仓库 secret `HOMEBREW_TAP_TOKEN`（需对 `fimreal/homebrew-tap` 具备 `contents: write` 权限）。若缺少 `HOMEBREW_TAP_TOKEN`（为空），工作流必须输出明确报错提示并以非零退出码失败，**不得静默跳过**；
+       - `SHA256SUMS` 缺失、目标资产条目缺失、摘要格式非法、同资产存在冲突摘要、Formula 模板/安全边界校验失败、或 `fimreal/homebrew-tap` 克隆/推送失败时，均须显式报错并使步骤失败。
+     - **凭据安全与幂等提交**：
+       - 同步过程严禁将 `HOMEBREW_TAP_TOKEN` 打印至日志或拼入 git remote URL（不开启 `set -x`、不 `echo` token），通过 `actions/checkout@v4` 的 `token` 参数托管凭据并在任务结束自动清理；
+       - 渲染写入目标仓库 `Formula/lid-awake.rb` 后通过 `git status --porcelain -- Formula/lid-awake.rb` 判定差异（同时覆盖首次新增与已有文件更新）：无变化时幂等跳过 commit/push 并正常退出，有变化时提交并推送。
+     - **发布前置项**：首次启用自动同步前，需先创建 GitHub 仓库 `fimreal/homebrew-tap` 并在 `fimreal/lid-awake` 配置 `HOMEBREW_TAP_TOKEN` secret。
 2. **GitHub Release 与 `upgrade` 自更新**：
    - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。
    - 非 Homebrew 安装的二进制可通过 `lid-awake upgrade [tag]` 查询 Release、校验 SHA256 并原子替换升级/回退，保留 `.bak` 副本，替换后提示 Gatekeeper 解除方式与按需重启 daemon（不自动执行 `install`）。Homebrew 托管路径仍由 CLI 检测并以退出码 `3` 拒绝自更新，提示 `brew upgrade lid-awake`；`update` 别名保持相同语义，不得覆写 Formula 管理的文件。
@@ -1463,7 +1476,11 @@ type DaemonChecker interface {
    - **`install` / `uninstall` 顺序与还原测试**：
      - `install` 快照 `pmset -g custom` 写入 `daemon.json.original_display_sleep`；重复 `install` 保留已有 `original_display_sleep` 不覆写。
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
-   - **Homebrew 分发约束测试（新增）**：验证 `Formula/lid-awake.rb` 的发布 URL 与 `version` 严格匹配（非 `0.0.0` 占位）、`sha256` 为合法 64 位十六进制真实校验和（非占位符）、声明 `depends_on :macos` 与 `depends_on arch: :arm64`、不包含 `post_install` 或在 `install` 中执行特权操作、`caveats` 明确给出 `sudo lid-awake install`、`brew upgrade lid-awake` 与 `sudo lid-awake uninstall` 边界且包含 `test do` 校验块；验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写（`Replace` 调用次数为 `0`）、返回退出码 `3` 并提示 `brew upgrade lid-awake`。发布后应对 Formula checksum 与 Release 资产实际 SHA256 做一致性检查；首次 tap 尚未创建时记录为未完成的发布前置项，不伪称端到端验证通过。
+   - **Homebrew 分发与自动同步约束测试**：
+     - Formula 契约校验：验证 `Formula/lid-awake.rb` 的发布 URL 与 `version` 严格匹配（非 `0.0.0` 占位）、`sha256` 为合法 64 位小写十六进制真实校验和（非占位符）、声明 `depends_on :macos` 与 `depends_on arch: :arm64`、不包含 `post_install` 或在 `install` 中执行特权操作、`caveats` 明确给出 `sudo lid-awake install`、`brew upgrade lid-awake` 与 `sudo lid-awake uninstall` 边界且包含 `test do` 校验块；
+     - `SHA256SUMS` 提取与 Formula 渲染单测：本地验证从 `SHA256SUMS` 提取目标 `darwin/arm64` 压缩包摘要（覆盖标准双空格、`*`、`./`、路径前缀与大写归一化），验证缺失资产、非法摘要、同资产冲突摘要、非法 tag 及模板字段缺失/重复或安全边界被破坏时明确报错，验证渲染仅更新 `url`/`version`/`sha256` 且原样保留安装/卸载安全边界；
+     - Release 工作流契约测试：静态校验 `.github/workflows/release.yml` 中 tap 同步步骤严格位于 `Create GitHub Release` 之后、以本次 `SHA256SUMS` 为唯一校验和来源、指向 `fimreal/homebrew-tap` 的 `Formula/lid-awake.rb`、缺少 `HOMEBREW_TAP_TOKEN` 时显式失败不静默跳过、不向日志或 URL 泄露 token 且具备无 diff 幂等提交保护；
+     - Homebrew 与自更新互斥：验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写（`Replace` 调用次数为 `0`）、返回退出码 `3` 并提示 `brew upgrade lid-awake`。首次 tap 仓库或 `HOMEBREW_TAP_TOKEN` 尚未配置时记录为发布前置项，不伪称端到端验证通过。
    - **`upgrade` 自更新与 `internal/version` 版本对比测试（新增）**：
      - **`internal/version` 版本对比**：语义版本解析与比较（`v0.1.0 < v0.2.0`、`v0.2.0-dev < v0.2.0`、`v0.2.0 == 0.2.0`）、`-dirty` / 开发版始终触发升级、commit SHA 匹配判定、不带 `tag` 时高于 latest 不自动降级、带 `tag` 时允许降级回退。
      - **网络交互与端到端 mock / `httptest` 单测**：
