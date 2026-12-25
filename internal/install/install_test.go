@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -80,10 +82,12 @@ func (s *spyDisplay) DisplaySleepNow(_ context.Context) error {
 }
 
 type spyLaunchctl struct {
-	events       *[]string
-	bootoutErr   error
-	bootstrapErr error
-	onBootout    func()
+	events        *[]string
+	bootoutErr    error
+	bootstrapErr  error
+	bootstrapErrs []error
+	bootstrapIdx  int
+	onBootout     func()
 }
 
 func (s *spyLaunchctl) Bootout(_ context.Context, target string) error {
@@ -96,6 +100,14 @@ func (s *spyLaunchctl) Bootout(_ context.Context, target string) error {
 
 func (s *spyLaunchctl) Bootstrap(_ context.Context, domain, plist string) error {
 	*s.events = append(*s.events, "bootstrap:"+domain+":"+plist)
+	if len(s.bootstrapErrs) > 0 {
+		idx := s.bootstrapIdx
+		s.bootstrapIdx++
+		if idx < len(s.bootstrapErrs) {
+			return s.bootstrapErrs[idx]
+		}
+		return nil
+	}
 	return s.bootstrapErr
 }
 
@@ -690,4 +702,169 @@ func (s stubCmdRunner) Run(_ context.Context, _ string, _ []string) (int, error)
 
 func (s stubCmdRunner) Output(_ context.Context, _ string, _ ...string) ([]byte, error) {
 	return s.out, s.err
+}
+
+func TestInstallBootoutBootstrapTimingAndRetry(t *testing.T) {
+	newInstallDeps := func(t *testing.T, lc Launchctl, events *[]string) (Deps, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		adminHome := filepath.Join(tmp, "Users", "alice")
+		if err := os.MkdirAll(adminHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		plistPath := filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist")
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		deps := Deps{
+			GOOS:          "darwin",
+			GOARCH:        "arm64",
+			EUID:          func() int { return 0 },
+			Display:       &spyDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
+			Launchctl:     lc,
+			PlistPath:     plistPath,
+			BootstrapPath: bootPath,
+			LogPath:       "/var/log/lid-awake.log",
+			BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+			ResolveAdmin: func() (AdminUser, error) {
+				return AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
+			},
+			PingDaemon: func(_ context.Context) error { return nil },
+			Chown:      func(_ string, _, _ int) error { return nil },
+			Sleep: func(_ context.Context, d time.Duration) error {
+				if d != DefaultBootoutWait {
+					t.Errorf("unexpected sleep duration %v, want %v", d, DefaultBootoutWait)
+				}
+				*events = append(*events, "sleep")
+				return nil
+			},
+			ReadyTimeout: time.Second,
+			PollInterval: 10 * time.Millisecond,
+		}
+		return deps, plistPath
+	}
+
+	t.Run("first_bootstrap_eio_retries_once_and_succeeds", func(t *testing.T) {
+		var events []string
+		eioErr := fmt.Errorf("launchctl bootstrap failed: exit status 5 (output: Bootstrap failed: 5: Input/output error)")
+		lc := &spyLaunchctl{
+			events:        &events,
+			bootstrapErrs: []error{eioErr, nil},
+		}
+		deps, plistPath := newInstallDeps(t, lc, &events)
+
+		if _, err := Install(context.Background(), deps); err != nil {
+			t.Fatalf("Install should succeed after EIO retry, got: %v", err)
+		}
+		want := []string{
+			"bootout:system/" + DaemonLabel,
+			"sleep",
+			"bootstrap:system:" + plistPath,
+			"bootout:system/" + DaemonLabel,
+			"sleep",
+			"bootstrap:system:" + plistPath,
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("first_bootstrap_succeeds_without_extra_wait_or_retry", func(t *testing.T) {
+		var events []string
+		lc := &spyLaunchctl{events: &events}
+		deps, plistPath := newInstallDeps(t, lc, &events)
+
+		if _, err := Install(context.Background(), deps); err != nil {
+			t.Fatalf("Install error: %v", err)
+		}
+		want := []string{
+			"bootout:system/" + DaemonLabel,
+			"sleep",
+			"bootstrap:system:" + plistPath,
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("non_eio_bootstrap_error_fails_without_retry", func(t *testing.T) {
+		var events []string
+		nonEIOErr := fmt.Errorf("launchctl bootstrap failed: exit status 1 (output: Bootstrap failed: 1: Operation not permitted)")
+		lc := &spyLaunchctl{
+			events:        &events,
+			bootstrapErrs: []error{nonEIOErr, nil},
+		}
+		deps, plistPath := newInstallDeps(t, lc, &events)
+
+		_, err := Install(context.Background(), deps)
+		if err == nil {
+			t.Fatalf("expected error on non-EIO bootstrap failure")
+		}
+		var exitErr *ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Fatalf("expected exit code 1, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "Bootstrap failed: 1: Operation not permitted") || !strings.Contains(err.Error(), "/var/log/lid-awake.log") {
+			t.Fatalf("error must preserve launchctl output and log path, got: %s", err.Error())
+		}
+		want := []string{
+			"bootout:system/" + DaemonLabel,
+			"sleep",
+			"bootstrap:system:" + plistPath,
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("non-EIO error must not retry: events = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("eio_retry_exhausted_returns_error_with_output_and_log_path", func(t *testing.T) {
+		var events []string
+		eioErr := fmt.Errorf("launchctl bootstrap failed: exit status 5 (output: Bootstrap failed: 5: Input/output error)")
+		lc := &spyLaunchctl{
+			events:        &events,
+			bootstrapErrs: []error{eioErr, eioErr},
+		}
+		deps, plistPath := newInstallDeps(t, lc, &events)
+
+		_, err := Install(context.Background(), deps)
+		if err == nil {
+			t.Fatalf("expected error when EIO persists after retry")
+		}
+		var exitErr *ExitError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Fatalf("expected exit code 1, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "Bootstrap failed: 5: Input/output error") || !strings.Contains(err.Error(), "/var/log/lid-awake.log") {
+			t.Fatalf("error must preserve launchctl output and log path, got: %s", err.Error())
+		}
+		want := []string{
+			"bootout:system/" + DaemonLabel,
+			"sleep",
+			"bootstrap:system:" + plistPath,
+			"bootout:system/" + DaemonLabel,
+			"sleep",
+			"bootstrap:system:" + plistPath,
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("is_bootstrap_eio_classification", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{"nil", nil, false},
+			{"syscall_eio", fmt.Errorf("wrapped: %w", syscall.EIO), true},
+			{"launchctl_eio_output", errors.New("launchctl bootstrap failed: exit status 5 (output: Bootstrap failed: 5: Input/output error)"), true},
+			{"exit_status_5_alone", errors.New("launchctl bootstrap failed: exit status 5 (output: )"), true},
+			{"exit_status_50_not_eio", errors.New("launchctl bootstrap failed: exit status 50 (output: other error)"), false},
+			{"permission_denied", errors.New("launchctl bootstrap failed: exit status 1 (output: Bootstrap failed: 1: Operation not permitted)"), false},
+		}
+		for _, tc := range cases {
+			if got := IsBootstrapEIO(tc.err); got != tc.want {
+				t.Errorf("%s: IsBootstrapEIO(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+			}
+		}
+	})
 }
