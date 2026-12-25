@@ -200,3 +200,45 @@ func TestParseSystemProfilerDisplaysFixtures(t *testing.T) {
 		t.Fatalf("expected error for missing SPDisplaysDataType")
 	}
 }
+
+func TestParseNotifyUtilThermalPressureFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    core.ThermalPressure
+		wantErr bool
+	}{
+		{"nominal", readFixture(t, "notifyutil_thermal_nominal.txt"), core.ThermalNominal, false},
+		{"moderate", readFixture(t, "notifyutil_thermal_moderate.txt"), core.ThermalModerate, false},
+		{"heavy", readFixture(t, "notifyutil_thermal_heavy.txt"), core.ThermalHeavy, false},
+		{"trapping", readFixture(t, "notifyutil_thermal_trapping.txt"), core.ThermalTrapping, false},
+		{"sleeping", readFixture(t, "notifyutil_thermal_sleeping.txt"), core.ThermalSleeping, false},
+		{"out_of_range", readFixture(t, "notifyutil_thermal_unknown_level.txt"), core.ThermalUnknown, true},
+		{"empty", "", core.ThermalUnknown, true},
+		{"wrong_key", "com.apple.system.other 0\n", core.ThermalUnknown, true},
+		{"negative", "com.apple.system.thermalpressurelevel -1\n", core.ThermalUnknown, true},
+		{"non_integer", "com.apple.system.thermalpressurelevel heavy\n", core.ThermalUnknown, true},
+		{"extra_whitespace_and_lines", "noise line\n  com.apple.system.thermalpressurelevel   2  \n", core.ThermalHeavy, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseNotifyUtilThermalPressure(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got (%v, nil)", tc.name, got)
+				}
+				if got != core.ThermalUnknown {
+					t.Fatalf("error case %s must degrade to ThermalUnknown, got %v", tc.name, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

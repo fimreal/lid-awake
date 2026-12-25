@@ -26,6 +26,7 @@ type cliCatalog struct {
 	ErrEnableInvalidOnFmt         string
 	ErrEnableInvalidForFmt        string
 	ErrEnableFailedPrefix         string
+	MsgEnableThermalLockedFmt     string
 	MsgEnableOnBattery            string
 	MsgEnableLowBatteryFmt        string
 	MsgEnableWithExpiryFmt        string
@@ -72,6 +73,8 @@ type cliCatalog struct {
 	WarnLockFailedFmt               string
 	WarnSleepDriftFailed            string
 	WarnLowBatteryPausedFmt         string
+	WarnThermalLockedFmt            string
+	WarnThermalUnknown              string
 
 	// Status text format
 	StatusLidWillNotSleep            string // "合盖后：不会睡眠"
@@ -83,6 +86,10 @@ type cliCatalog struct {
 
 	StatusReasonDaemonStopped    string
 	StatusNextDaemonStopped      string
+	StatusReasonThermalHighFmt   string
+	StatusNextThermalHigh        string
+	StatusReasonThermalLockedFmt string
+	StatusNextThermalLocked      string
 	StatusReasonOnBattery        string
 	StatusNextOnBattery          string
 	StatusReasonLowBatteryFmt    string
@@ -159,7 +166,11 @@ type cliCatalog struct {
 	StatusLeaseOverridesFmt  string
 	StatusLeaseLogAndStopFmt string
 	StatusLeaseStopFmt       string
-	StatusThermalDisclaimer  string
+	ThermalDaemonStoppedFmt  string
+	ThermalLockedHighFmt     string
+	ThermalLockedCooledFmt   string
+	ThermalEnabledUnknown    string
+	ThermalEnabledFmt        string
 
 	// Lease list / stop
 	ErrLeaseUnknownSubcmdFmt    string
@@ -225,6 +236,7 @@ type cliCatalog struct {
 	ErrDetachCreateLogDirFmt   string
 	ErrDetachCreateLogFileFmt  string
 	ErrDetachCreateLogPipeFmt  string
+	WarnLeaseThermalLocked     string
 	WarnLeaseOnBattery         string
 	WarnLeaseLowBattery        string
 
@@ -303,6 +315,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableInvalidOnFmt:      "参数错误：--on 仅支持 ac 或 battery，收到 %q。\n",
 		ErrEnableInvalidForFmt:     "参数错误：--for 必须为大于 0 的合法时长（如 30m、2h、1h30m），收到 %q。\n",
 		ErrEnableFailedPrefix:      "开启防睡策略失败",
+		MsgEnableThermalLockedFmt:  "! 当前热压力过高（%s），温度护栏已触发并锁定关闭；请待设备降温后重新运行 lid-awake enable。\n",
 		MsgEnableOnBattery:         "✓ 已开启策略，但当前电池供电暂不生效；接通电源后自动生效，或运行 lid-awake enable --on battery",
 		MsgEnableLowBatteryFmt:     "! 已开启策略（--on battery），但当前电量 %d%% 低于下限 %d%% 暂不生效；充回 %d%% 自动恢复。\n",
 		MsgEnableWithExpiryFmt:     "✓ 已开启合盖防睡（--on %s，到期：%s）。\n",
@@ -344,6 +357,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		WarnLockFailedFmt:               "最近一次合盖锁屏失败：%s",
 		WarnSleepDriftFailed:            "检测到系统 SleepDisabled 漂移，自动重新施加失败；请检查 /var/log/lid-awake.log。",
 		WarnLowBatteryPausedFmt:         "低电量护栏已暂停保活（当前 %d%%，恢复阈值 %d%%）。",
+		WarnThermalLockedFmt:            "温度护栏已触发并锁定关闭（当前热压力：%s），不自动恢复；请待设备降温后运行 lid-awake enable 解除。",
+		WarnThermalUnknown:              "无法读取系统热压力等级（已安全降级为 unknown），温度护栏暂未触发。",
 
 		StatusLidWillNotSleep:           "合盖后：不会睡眠",
 		StatusLidWillNotSleepBothFmt:    "（持久策略：已开启；活跃保活任务：%d 个）",
@@ -352,9 +367,13 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLidWillNotSleepLeasesFmt:  "（活跃保活任务：%d 个）",
 		StatusLidWillSleep:              "合盖后：会睡眠\n",
 
-		StatusReasonDaemonStopped:  "原因：后台服务未运行（daemon-stopped）\n",
-		StatusNextDaemonStopped:    "下一步：运行 sudo lid-awake install 安装并启动服务\n",
-		StatusReasonOnBattery:      "原因：当前电池供电，策略为「仅接电源」（on-battery）\n",
+		StatusReasonDaemonStopped:    "原因：后台服务未运行（daemon-stopped）\n",
+		StatusNextDaemonStopped:      "下一步：运行 sudo lid-awake install 安装并启动服务\n",
+		StatusReasonThermalHighFmt:   "原因：当前热压力过高（%s），已触发温度保护并锁定关闭，不自动恢复（thermal）\n",
+		StatusNextThermalHigh:        "下一步：请待设备降温后重新运行 lid-awake enable\n",
+		StatusReasonThermalLockedFmt: "原因：已触发温度保护并锁定关闭（当前热压力：%s），不自动恢复（thermal）\n",
+		StatusNextThermalLocked:      "下一步：确认设备已降温后运行 lid-awake enable 重新开启\n",
+		StatusReasonOnBattery:        "原因：当前电池供电，策略为「仅接电源」（on-battery）\n",
 		StatusNextOnBattery:        "下一步：接上电源后自动生效，或运行 lid-awake enable --on battery\n",
 		StatusReasonLowBatteryFmt:  "原因：电量 %d%%，低于下限 %d%%（充回 %d%% 自动恢复）（low-battery）\n",
 		StatusNextLowBattery:       "下一步：接通电源充电后自动恢复\n",
@@ -430,7 +449,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLeaseOverridesFmt:  "    策略覆盖：%s\n",
 		StatusLeaseLogAndStopFmt: "    日志：%s · 停止：lid-awake lease stop %s\n",
 		StatusLeaseStopFmt:       "    停止：lid-awake lease stop %s\n",
-		StatusThermalDisclaimer:  "温度保护：不含（MVP 不提供）\n",
+		ThermalDaemonStoppedFmt:  "温度保护：已启用（后台服务未运行；当前热压力：%s）",
+		ThermalLockedHighFmt:     "温度保护：已触发并锁定（当前热压力：%s；已关闭防睡且不自动恢复，降温后需运行 lid-awake enable）",
+		ThermalLockedCooledFmt:   "温度保护：已触发并锁定（当前热压力：%s；仍保持关闭且不自动恢复，请运行 lid-awake enable 解除）",
+		ThermalEnabledUnknown:    "温度保护：已启用（当前热压力：unknown，读取失败已安全降级；heavy 及以上自动关闭并锁定）",
+		ThermalEnabledFmt:        "温度保护：已启用（当前热压力：%s；heavy 及以上自动关闭并锁定）",
 
 		ErrLeaseUnknownSubcmdFmt:   "参数错误：未知 lease 子命令 %q（仅支持 list / stop）。运行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "参数错误：lease list 不支持参数 %q。\n",
@@ -494,6 +517,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrDetachCreateLogDirFmt:  "创建日志目录 %s 失败：%v",
 		ErrDetachCreateLogFileFmt: "创建日志文件 %s 失败：%v",
 		ErrDetachCreateLogPipeFmt: "创建日志管道失败：%v",
+		WarnLeaseThermalLocked:    "警告：已登记保活租约，但当前已触发温度护栏并锁定关闭（thermal），暂未阻止睡眠；请待设备降温后运行 lid-awake enable 解除。",
 		WarnLeaseOnBattery:        "警告：已登记保活租约，但当前电池供电且策略为「仅接电源」（on-battery），暂未阻止睡眠；接通电源后自动生效。",
 		WarnLeaseLowBattery:       "警告：已登记保活租约，但当前电量低于阈值（low-battery），暂未阻止睡眠；充回恢复阈值后自动生效。",
 
@@ -569,6 +593,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableInvalidOnFmt:      "參數錯誤：--on 僅支援 ac 或 battery，收到 %q。\n",
 		ErrEnableInvalidForFmt:     "參數錯誤：--for 必須為大於 0 的合法時長（如 30m、2h、1h30m），收到 %q。\n",
 		ErrEnableFailedPrefix:      "開啟防睡策略失敗",
+		MsgEnableThermalLockedFmt:  "! 目前熱壓力過高（%s），溫度護欄已觸發並鎖定關閉；請待裝置降溫後重新執行 lid-awake enable。\n",
 		MsgEnableOnBattery:         "✓ 已開啟策略，但目前電池供電暫不生效；接通電源後自動生效，或執行 lid-awake enable --on battery",
 		MsgEnableLowBatteryFmt:     "! 已開啟策略（--on battery），但目前電量 %d%% 低於下限 %d%% 暫不生效；充回 %d%% 自動恢復。\n",
 		MsgEnableWithExpiryFmt:     "✓ 已開啟合蓋防睡（--on %s，到期：%s）。\n",
@@ -610,6 +635,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		WarnLockFailedFmt:               "最近一次合蓋鎖屏失敗：%s",
 		WarnSleepDriftFailed:            "偵測到系統 SleepDisabled 漂移，自動重新套用失敗；請檢查 /var/log/lid-awake.log。",
 		WarnLowBatteryPausedFmt:         "低電量護欄已暫停保活（目前 %d%%，恢復閾值 %d%%）。",
+		WarnThermalLockedFmt:            "溫度護欄已觸發並鎖定關閉（目前熱壓力：%s），不自動恢復；請待裝置降溫後執行 lid-awake enable 解除。",
+		WarnThermalUnknown:              "無法讀取系統熱壓力等級（已安全降級為 unknown），溫度護欄暫未觸發。",
 
 		StatusLidWillNotSleep:           "合蓋後：不會睡眠",
 		StatusLidWillNotSleepBothFmt:    "（持久策略：已開啟；活躍保活任務：%d 個）",
@@ -618,9 +645,13 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLidWillNotSleepLeasesFmt:  "（活躍保活任務：%d 個）",
 		StatusLidWillSleep:              "合蓋後：會睡眠\n",
 
-		StatusReasonDaemonStopped:  "原因：背景服務未執行（daemon-stopped）\n",
-		StatusNextDaemonStopped:    "下一步：執行 sudo lid-awake install 安裝並啟動服務\n",
-		StatusReasonOnBattery:      "原因：目前電池供電，策略為「僅接電源」（on-battery）\n",
+		StatusReasonDaemonStopped:    "原因：背景服務未執行（daemon-stopped）\n",
+		StatusNextDaemonStopped:      "下一步：執行 sudo lid-awake install 安裝並啟動服務\n",
+		StatusReasonThermalHighFmt:   "原因：目前熱壓力過高（%s），已觸發溫度保護並鎖定關閉，不自動恢復（thermal）\n",
+		StatusNextThermalHigh:        "下一步：請待裝置降溫後重新執行 lid-awake enable\n",
+		StatusReasonThermalLockedFmt: "原因：已觸發溫度保護並鎖定關閉（目前熱壓力：%s），不自動恢復（thermal）\n",
+		StatusNextThermalLocked:      "下一步：確認裝置已降溫後執行 lid-awake enable 重新開啟\n",
+		StatusReasonOnBattery:        "原因：目前電池供電，策略為「僅接電源」（on-battery）\n",
 		StatusNextOnBattery:        "下一步：接上電源後自動生效，或執行 lid-awake enable --on battery\n",
 		StatusReasonLowBatteryFmt:  "原因：電量 %d%%，低於下限 %d%%（充回 %d%% 自動恢復）（low-battery）\n",
 		StatusNextLowBattery:       "下一步：接通電源充電後自動恢復\n",
@@ -696,7 +727,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLeaseOverridesFmt:  "    策略覆寫：%s\n",
 		StatusLeaseLogAndStopFmt: "    日誌：%s · 停止：lid-awake lease stop %s\n",
 		StatusLeaseStopFmt:       "    停止：lid-awake lease stop %s\n",
-		StatusThermalDisclaimer:  "溫度保護：不含（MVP 不提供）\n",
+		ThermalDaemonStoppedFmt:  "溫度保護：已啟用（背景服務未執行；目前熱壓力：%s）",
+		ThermalLockedHighFmt:     "溫度保護：已觸發並鎖定（目前熱壓力：%s；已關閉防睡且不自動恢復，降溫後需執行 lid-awake enable）",
+		ThermalLockedCooledFmt:   "溫度保護：已觸發並鎖定（目前熱壓力：%s；仍保持關閉且不自動恢復，請執行 lid-awake enable 解除）",
+		ThermalEnabledUnknown:    "溫度保護：已啟用（目前熱壓力：unknown，讀取失敗已安全降級；heavy 及以上自動關閉並鎖定）",
+		ThermalEnabledFmt:        "溫度保護：已啟用（目前熱壓力：%s；heavy 及以上自動關閉並鎖定）",
 
 		ErrLeaseUnknownSubcmdFmt:   "參數錯誤：未知 lease 子命令 %q（僅支援 list / stop）。執行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "參數錯誤：lease list 不支援參數 %q。\n",
@@ -760,6 +795,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrDetachCreateLogDirFmt:  "建立日誌目錄 %s 失敗：%v",
 		ErrDetachCreateLogFileFmt: "建立日誌檔 %s 失敗：%v",
 		ErrDetachCreateLogPipeFmt: "建立日誌管線失敗：%v",
+		WarnLeaseThermalLocked:    "警告：已登記保活租約，但目前已觸發溫度護欄並鎖定關閉（thermal），暫未阻止睡眠；請待裝置降溫後執行 lid-awake enable 解除。",
 		WarnLeaseOnBattery:        "警告：已登記保活租約，但目前電池供電且策略為「僅接電源」（on-battery），暫未阻止睡眠；接通電源後自動生效。",
 		WarnLeaseLowBattery:       "警告：已登記保活租約，但目前電量低於閾值（low-battery），暫未阻止睡眠；充回恢復閾值後自動生效。",
 
@@ -835,6 +871,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableInvalidOnFmt:      "Invalid argument: --on only accepts ac or battery, got %q.\n",
 		ErrEnableInvalidForFmt:     "Invalid argument: --for must be a positive duration (e.g. 30m, 2h, 1h30m), got %q.\n",
 		ErrEnableFailedPrefix:      "Failed to enable keep-awake policy",
+		MsgEnableThermalLockedFmt:  "! Thermal pressure is too high (%s); thermal guardrail triggered and locked keep-awake off. Wait for the device to cool down, then run: lid-awake enable\n",
 		MsgEnableOnBattery:         "✓ Policy enabled, but inactive while on battery; activates automatically on AC power, or run: lid-awake enable --on battery",
 		MsgEnableLowBatteryFmt:     "! Policy enabled (--on battery), but paused because battery %d%% is below %d%%; resumes automatically at %d%%.\n",
 		MsgEnableWithExpiryFmt:     "✓ Lid-closed keep-awake enabled (--on %s, expires: %s).\n",
@@ -876,6 +913,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		WarnLockFailedFmt:               "Last lid-close screen lock failed: %s",
 		WarnSleepDriftFailed:            "Detected system SleepDisabled drift and failed to reapply; check /var/log/lid-awake.log.",
 		WarnLowBatteryPausedFmt:         "Low-battery guardrail paused keep-awake (current %d%%, resumes at %d%%).",
+		WarnThermalLockedFmt:            "Thermal guardrail triggered and locked off (current thermal pressure: %s); will not auto-resume. Wait for the device to cool down and run \"lid-awake enable\" to unlock.",
+		WarnThermalUnknown:              "Unable to read system thermal pressure (safely degraded to unknown); thermal guardrail not triggered.",
 
 		StatusLidWillNotSleep:           "Lid close: will not sleep",
 		StatusLidWillNotSleepBothFmt:    " (persistent policy: enabled; active leases: %d)",
@@ -884,9 +923,13 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLidWillNotSleepLeasesFmt:  " (active leases: %d)",
 		StatusLidWillSleep:              "Lid close: will sleep\n",
 
-		StatusReasonDaemonStopped:  "Reason: background daemon is not running (daemon-stopped)\n",
-		StatusNextDaemonStopped:    "Next step: run \"sudo lid-awake install\" to install and start the service\n",
-		StatusReasonOnBattery:      "Reason: currently on battery power with AC-only policy (on-battery)\n",
+		StatusReasonDaemonStopped:    "Reason: background daemon is not running (daemon-stopped)\n",
+		StatusNextDaemonStopped:      "Next step: run \"sudo lid-awake install\" to install and start the service\n",
+		StatusReasonThermalHighFmt:   "Reason: thermal pressure is too high (%s); thermal protection triggered and locked off with no auto-recovery (thermal)\n",
+		StatusNextThermalHigh:        "Next step: wait for the device to cool down, then run \"lid-awake enable\" again\n",
+		StatusReasonThermalLockedFmt: "Reason: thermal protection was triggered and remains locked off (current thermal pressure: %s) with no auto-recovery (thermal)\n",
+		StatusNextThermalLocked:      "Next step: confirm the device has cooled down, then run \"lid-awake enable\" to re-enable\n",
+		StatusReasonOnBattery:        "Reason: currently on battery power with AC-only policy (on-battery)\n",
 		StatusNextOnBattery:        "Next step: connect AC power to activate automatically, or run \"lid-awake enable --on battery\"\n",
 		StatusReasonLowBatteryFmt:  "Reason: battery at %d%%, below threshold %d%% (resumes automatically at %d%%) (low-battery)\n",
 		StatusNextLowBattery:       "Next step: connect power to charge and resume automatically\n",
@@ -962,7 +1005,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLeaseOverridesFmt:  "    Policy overrides: %s\n",
 		StatusLeaseLogAndStopFmt: "    Log: %s · Stop: lid-awake lease stop %s\n",
 		StatusLeaseStopFmt:       "    Stop: lid-awake lease stop %s\n",
-		StatusThermalDisclaimer:  "Temperature protection: not included (not provided in MVP)\n",
+		ThermalDaemonStoppedFmt:  "Thermal protection: enabled (background daemon not running; current thermal pressure: %s)",
+		ThermalLockedHighFmt:     "Thermal protection: triggered and locked (current thermal pressure: %s; keep-awake disabled with no auto-recovery; run \"lid-awake enable\" after cooling down)",
+		ThermalLockedCooledFmt:   "Thermal protection: triggered and locked (current thermal pressure: %s; still disabled with no auto-recovery; run \"lid-awake enable\" to unlock)",
+		ThermalEnabledUnknown:    "Thermal protection: enabled (current thermal pressure: unknown, read failed and safely degraded; auto-disables and locks at heavy or above)",
+		ThermalEnabledFmt:        "Thermal protection: enabled (current thermal pressure: %s; auto-disables and locks at heavy or above)",
 
 		ErrLeaseUnknownSubcmdFmt:   "Invalid argument: unknown lease subcommand %q (only list / stop supported). Run \"lid-awake lease --help\" for usage.\n",
 		ErrLeaseListUnsupportedArg: "Invalid argument: lease list does not support %q.\n",
@@ -1026,6 +1073,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrDetachCreateLogDirFmt:  "Failed to create log directory %s: %v",
 		ErrDetachCreateLogFileFmt: "Failed to create log file %s: %v",
 		ErrDetachCreateLogPipeFmt: "Failed to create log pipe: %v",
+		WarnLeaseThermalLocked:    "Warning: keep-awake lease registered, but the thermal guardrail is triggered and locked off (thermal); sleep is not prevented. Wait for the device to cool down and run \"lid-awake enable\" to unlock.",
 		WarnLeaseOnBattery:        "Warning: keep-awake lease registered, but currently on battery with AC-only policy (on-battery); sleep will be prevented automatically once AC power is connected.",
 		WarnLeaseLowBattery:       "Warning: keep-awake lease registered, but battery is below threshold (low-battery); sleep will be prevented automatically once charged to resume threshold.",
 
@@ -1101,6 +1149,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableInvalidOnFmt:      "引数エラー: --on は ac または battery のみ指定可能です（入力: %q）。\n",
 		ErrEnableInvalidForFmt:     "引数エラー: --for は 0 より大きい有効な期間（例: 30m、2h、1h30m）を指定してください（入力: %q）。\n",
 		ErrEnableFailedPrefix:      "スリープ防止ポリシーの有効化に失敗しました",
+		MsgEnableThermalLockedFmt:  "! 現在の熱負荷が高すぎるため（%s）、温度ガードレールが作動してスリープ防止をロック無効化しました。デバイスの冷却後に lid-awake enable を再実行してください。\n",
 		MsgEnableOnBattery:         "✓ ポリシーを有効化しましたが、現在はバッテリー駆動のため一時停止中です。AC 電源を接続すると自動で有効になります（または lid-awake enable --on battery を実行してください）",
 		MsgEnableLowBatteryFmt:     "! ポリシーを有効化しましたが（--on battery）、現在バッテリー残量 %d%% が下限 %d%% を下回っているため一時停止中です。%d%% まで充電すると自動再開します。\n",
 		MsgEnableWithExpiryFmt:     "✓ 蓋閉じスリープ防止を有効化しました（--on %s、期限: %s）。\n",
@@ -1142,6 +1191,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		WarnLockFailedFmt:               "直近の蓋閉じ画面ロックに失敗しました: %s",
 		WarnSleepDriftFailed:            "システムの SleepDisabled ドリフトを検知しましたが自動再適用に失敗しました。/var/log/lid-awake.log を確認してください。",
 		WarnLowBatteryPausedFmt:         "低バッテリー保護によりスリープ防止を一時停止しています（現在 %d%%、再開しきい値 %d%%）。",
+		WarnThermalLockedFmt:            "温度ガードレールが作動しロック無効化中です（現在の熱負荷: %s）。自動再開しないため、デバイスの冷却後に lid-awake enable を実行して解除してください。",
+		WarnThermalUnknown:              "システムの熱負荷レベルを読み取れません（安全のため unknown へフォールバック済み）。温度ガードレールは未作動です。",
 
 		StatusLidWillNotSleep:           "蓋を閉じた場合: スリープしません",
 		StatusLidWillNotSleepBothFmt:    "（永続ポリシー: 有効 / 実行中リース: %d 件）",
@@ -1150,9 +1201,13 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLidWillNotSleepLeasesFmt:  "（実行中リース: %d 件）",
 		StatusLidWillSleep:              "蓋を閉じた場合: スリープします\n",
 
-		StatusReasonDaemonStopped:  "理由: バックグラウンドサービスが停止中です（daemon-stopped）\n",
-		StatusNextDaemonStopped:    "次の手順: sudo lid-awake install を実行してサービスをインストール・起動してください\n",
-		StatusReasonOnBattery:      "理由: 現在バッテリー駆動で、ポリシーは「AC 電源のみ」です（on-battery）\n",
+		StatusReasonDaemonStopped:    "理由: バックグラウンドサービスが停止中です（daemon-stopped）\n",
+		StatusNextDaemonStopped:      "次の手順: sudo lid-awake install を実行してサービスをインストール・起動してください\n",
+		StatusReasonThermalHighFmt:   "理由: 現在の熱負荷が高すぎるため（%s）、温度保護が作動してロック無効化されました（自動再開なし）（thermal）\n",
+		StatusNextThermalHigh:        "次の手順: デバイスが冷却されてから lid-awake enable を再実行してください\n",
+		StatusReasonThermalLockedFmt: "理由: 温度保護が作動しロック無効化が継続しています（現在の熱負荷: %s、自動再開なし）（thermal）\n",
+		StatusNextThermalLocked:      "次の手順: デバイスが冷却されたことを確認してから lid-awake enable を実行して再度有効化してください\n",
+		StatusReasonOnBattery:        "理由: 現在バッテリー駆動で、ポリシーは「AC 電源のみ」です（on-battery）\n",
 		StatusNextOnBattery:        "次の手順: AC 電源を接続すると自動有効化されます。または lid-awake enable --on battery を実行してください\n",
 		StatusReasonLowBatteryFmt:  "理由: バッテリー残量 %d%% が下限 %d%% を下回っています（%d%% まで充電で自動再開）（low-battery）\n",
 		StatusNextLowBattery:       "次の手順: 電源を接続して充電すると自動で再開します\n",
@@ -1228,7 +1283,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLeaseOverridesFmt:  "    ポリシー上書き: %s\n",
 		StatusLeaseLogAndStopFmt: "    ログ: %s · 停止: lid-awake lease stop %s\n",
 		StatusLeaseStopFmt:       "    停止: lid-awake lease stop %s\n",
-		StatusThermalDisclaimer:  "温度保護: 未搭載（MVP では未提供）\n",
+		ThermalDaemonStoppedFmt:  "温度保護: 有効（バックグラウンドサービス停止中、現在の熱負荷: %s）",
+		ThermalLockedHighFmt:     "温度保護: 作動・ロック中（現在の熱負荷: %s、スリープ防止を無効化し自動再開なし、冷却後に lid-awake enable が必要）",
+		ThermalLockedCooledFmt:   "温度保護: 作動・ロック中（現在の熱負荷: %s、無効状態を維持し自動再開なし、解除するには lid-awake enable を実行）",
+		ThermalEnabledUnknown:    "温度保護: 有効（現在の熱負荷: unknown、読み取り失敗により安全フォールバック中、heavy 以上で自動無効化・ロック）",
+		ThermalEnabledFmt:        "温度保護: 有効（現在の熱負荷: %s、heavy 以上で自動無効化・ロック）",
 
 		ErrLeaseUnknownSubcmdFmt:   "引数エラー: 不明な lease サブコマンド %q（list / stop のみ対応）。lid-awake lease --help を確認してください。\n",
 		ErrLeaseListUnsupportedArg: "引数エラー: lease list は %q に対応していません。\n",
@@ -1292,6 +1351,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrDetachCreateLogDirFmt:  "ログディレクトリ %s の作成に失敗しました: %v",
 		ErrDetachCreateLogFileFmt: "ログファイル %s の作成に失敗しました: %v",
 		ErrDetachCreateLogPipeFmt: "ログパイプの作成に失敗しました: %v",
+		WarnLeaseThermalLocked:    "警告: スリープ防止リースを登録しましたが、温度ガードレールが作動してロック無効化中（thermal）のためスリープは防止されていません。デバイスの冷却後に lid-awake enable を実行して解除してください。",
 		WarnLeaseOnBattery:        "警告: スリープ防止リースを登録しましたが、現在バッテリー駆動かつ「AC 電源のみ」（on-battery）のため一時的にスリープ防止は無効です。AC 電源を接続すると自動で有効になります。",
 		WarnLeaseLowBattery:       "警告: スリープ防止リースを登録しましたが、現在バッテリー残量がしきい値未満（low-battery）のため一時的にスリープ防止は無効です。再開しきい値まで充電されると自動で有効になります。",
 
@@ -1367,6 +1427,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableInvalidOnFmt:      "인수 오류: --on 은 ac 또는 battery 만 허용됩니다 (입력: %q).\n",
 		ErrEnableInvalidForFmt:     "인수 오류: --for 는 0보다 큰 올바른 기간(예: 30m, 2h, 1h30m)이어야 합니다 (입력: %q).\n",
 		ErrEnableFailedPrefix:      "잠자기 방지 정책 활성화 실패",
+		MsgEnableThermalLockedFmt:  "! 현재 발열 압력이 너무 높아(%s) 온도 가드레일이 작동해 잠자기 방지를 잠금 비활성화했습니다. 기기가 식은 뒤 lid-awake enable 을 다시 실행하세요.\n",
 		MsgEnableOnBattery:         "✓ 정책을 활성화했지만 현재 배터리 구동 중이라 일시 비활성 상태입니다. AC 전원을 연결하면 자동 적용되며, 배터리에서도 유지하려면 lid-awake enable --on battery 를 실행하세요.",
 		MsgEnableLowBatteryFmt:     "! 정책을 활성화했지만 (--on battery) 현재 배터리 %d%% 가 하한 %d%% 미만이라 일시 중지되었습니다. %d%% 까지 충전되면 자동 재개됩니다.\n",
 		MsgEnableWithExpiryFmt:     "✓ 덮개 잠자기 방지를 활성화했습니다 (--on %s, 만료: %s).\n",
@@ -1408,6 +1469,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		WarnLockFailedFmt:               "최근 덮개 화면 잠금 실패: %s",
 		WarnSleepDriftFailed:            "시스템 SleepDisabled 드리프트를 감지했으나 자동 재적용에 실패했습니다. /var/log/lid-awake.log 를 확인하세요.",
 		WarnLowBatteryPausedFmt:         "저배터리 보호로 유지가 일시 중지되었습니다 (현재 %d%%, 재개 임계값 %d%%).",
+		WarnThermalLockedFmt:            "온도 가드레일이 작동해 잠금 비활성화되었습니다(현재 발열 압력: %s). 자동 복구되지 않으므로 기기가 식은 뒤 lid-awake enable 을 실행해 해제하세요.",
+		WarnThermalUnknown:              "시스템 발열 압력 수준을 읽을 수 없습니다(안전하게 unknown 으로 폴백됨). 온도 가드레일은 아직 작동하지 않았습니다.",
 
 		StatusLidWillNotSleep:           "덮개를 닫으면: 잠들지 않음",
 		StatusLidWillNotSleepBothFmt:    " (영구 정책: 활성; 활성 리스: %d개)",
@@ -1416,9 +1479,13 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLidWillNotSleepLeasesFmt:  " (활성 리스: %d개)",
 		StatusLidWillSleep:              "덮개를 닫으면: 잠듦\n",
 
-		StatusReasonDaemonStopped:  "원인: 백그라운드 서비스가 실행 중이 아닙니다 (daemon-stopped)\n",
-		StatusNextDaemonStopped:    "다음 단계: sudo lid-awake install 을 실행해 서비스를 설치 및 시작하세요\n",
-		StatusReasonOnBattery:      "원인: 현재 배터리 구동 중이며 정책이 'AC 전원 전용'입니다 (on-battery)\n",
+		StatusReasonDaemonStopped:    "원인: 백그라운드 서비스가 실행 중이 아닙니다 (daemon-stopped)\n",
+		StatusNextDaemonStopped:      "다음 단계: sudo lid-awake install 을 실행해 서비스를 설치 및 시작하세요\n",
+		StatusReasonThermalHighFmt:   "원인: 현재 발열 압력이 너무 높아(%s) 온도 보호가 작동해 잠금 비활성화되었습니다(자동 복구 안 함) (thermal)\n",
+		StatusNextThermalHigh:        "다음 단계: 기기가 식은 뒤 lid-awake enable 을 다시 실행하세요\n",
+		StatusReasonThermalLockedFmt: "원인: 온도 보호가 작동해 잠금 비활성화 상태가 유지되고 있습니다(현재 발열 압력: %s, 자동 복구 안 함) (thermal)\n",
+		StatusNextThermalLocked:      "다음 단계: 기기가 식었는지 확인한 뒤 lid-awake enable 을 실행해 다시 활성화하세요\n",
+		StatusReasonOnBattery:        "원인: 현재 배터리 구동 중이며 정책이 'AC 전원 전용'입니다 (on-battery)\n",
 		StatusNextOnBattery:        "다음 단계: AC 전원을 연결하면 자동 적용되거나 lid-awake enable --on battery 를 실행하세요\n",
 		StatusReasonLowBatteryFmt:  "원인: 배터리 잔량 %d%% 가 하한 %d%% 미만입니다 (%d%% 충전 시 자동 재개) (low-battery)\n",
 		StatusNextLowBattery:       "다음 단계: 전원을 연결해 충전하면 자동으로 재개됩니다\n",
@@ -1494,7 +1561,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusLeaseOverridesFmt:  "    정책 재정의: %s\n",
 		StatusLeaseLogAndStopFmt: "    로그: %s · 중지: lid-awake lease stop %s\n",
 		StatusLeaseStopFmt:       "    중지: lid-awake lease stop %s\n",
-		StatusThermalDisclaimer:  "온도 보호: 미포함 (MVP 미제공)\n",
+		ThermalDaemonStoppedFmt:  "온도 보호: 활성화됨 (백그라운드 서비스 미실행; 현재 발열 압력: %s)",
+		ThermalLockedHighFmt:     "온도 보호: 작동 및 잠금됨 (현재 발열 압력: %s; 잠자기 방지 해제 및 자동 복구 안 함, 냉각 후 lid-awake enable 실행 필요)",
+		ThermalLockedCooledFmt:   "온도 보호: 작동 및 잠금됨 (현재 발열 압력: %s; 비활성 상태 유지 및 자동 복구 안 함, 해제하려면 lid-awake enable 실행)",
+		ThermalEnabledUnknown:    "온도 보호: 활성화됨 (현재 발열 압력: unknown, 읽기 실패로 안전 폴백됨; heavy 이상에서 자동 해제 및 잠금)",
+		ThermalEnabledFmt:        "온도 보호: 활성화됨 (현재 발열 압력: %s; heavy 이상에서 자동 해제 및 잠금)",
 
 		ErrLeaseUnknownSubcmdFmt:   "인수 오류: 알 수 없는 lease 하위 명령 %q (list / stop 만 지원). lid-awake lease --help 를 확인하세요.\n",
 		ErrLeaseListUnsupportedArg: "인수 오류: lease list 는 %q 을(를) 지원하지 않습니다.\n",
@@ -1558,6 +1629,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrDetachCreateLogDirFmt:  "로그 디렉터리 %s 생성 실패: %v",
 		ErrDetachCreateLogFileFmt: "로그 파일 %s 생성 실패: %v",
 		ErrDetachCreateLogPipeFmt: "로그 파이프 생성 실패: %v",
+		WarnLeaseThermalLocked:    "경고: 유지 리스를 등록했지만 현재 온도 가드레일이 작동해 잠금 비활성화 상태(thermal)이므로 잠자기를 막지 않습니다. 기기가 식은 뒤 lid-awake enable 을 실행해 해제하세요.",
 		WarnLeaseOnBattery:        "경고: 유지 리스를 등록했지만 현재 배터리 구동 중이며 'AC 전원 전용'(on-battery) 정책이라 일시적으로 잠자기를 막지 않습니다. AC 전원을 연결하면 자동 적용됩니다.",
 		WarnLeaseLowBattery:       "경고: 유지 리스를 등록했지만 현재 배터리가 임계값 미만(low-battery)이라 일시적으로 잠자기를 막지 않습니다. 재개 임계값까지 충전되면 자동 적용됩니다.",
 

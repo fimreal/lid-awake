@@ -921,3 +921,114 @@ func TestDaemonLeaseStopAndPerLeasePolicyLifecycle(t *testing.T) {
 		t.Fatalf("expected 1 terminator call, got %d", termCalls)
 	}
 }
+
+type stubEventWatcher struct {
+	ch chan struct{}
+}
+
+func (s *stubEventWatcher) Watch(ctx context.Context) <-chan struct{} {
+	out := make(chan struct{}, 1)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-s.ch:
+				if !ok {
+					return
+				}
+				select {
+				case out <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	return out
+}
+
+func TestDaemonThermalWatcherTriggersImmediateGuardrailLock(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+
+	extFalse := false
+	pwr := &fakePower{}
+	prb := &fakeProbe{snap: core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  90,
+		LidState:        core.LidClosed,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	}}
+	disp := &fakeDisplay{current: 10, profile: core.DisplaySleepProfile{AC: 10, Battery: 5}}
+	thermWatcher := &stubEventWatcher{ch: make(chan struct{}, 1)}
+
+	eng := core.NewEngine(
+		pwr,
+		prb,
+		realClock{},
+		nil,
+		nil,
+		core.WithDisplayController(disp),
+	)
+	d := New(eng, realClock{}, Options{
+		SocketPath:        sock,
+		ReconcileInterval: time.Hour,
+		LidPollInterval:   time.Hour,
+		ThermalWatcher:    thermWatcher,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- d.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+
+	client := ipc.NewClient(sock)
+	waitDaemon(t, 2*time.Second, func() bool {
+		_, err := client.Ping(context.Background())
+		return err == nil
+	})
+
+	if _, err := client.Enable(context.Background(), core.OnAC, ""); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if !pwr.disabled || disp.current != 1 {
+		t.Fatalf("expected active keep-awake & displaysleep=1 before thermal event, got disabled=%v disp=%d", pwr.disabled, disp.current)
+	}
+
+	// Simulate macOS thermal pressure spike to Heavy and notify via ThermalWatcher.
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  90,
+		LidState:        core.LidClosed,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalHeavy,
+	})
+	thermWatcher.ch <- struct{}{}
+
+	waitDaemon(t, 2*time.Second, func() bool {
+		pwr.mu.Lock()
+		sd := pwr.disabled
+		pwr.mu.Unlock()
+		disp.mu.Lock()
+		ds := disp.current
+		disp.mu.Unlock()
+		return !sd && ds == 10
+	})
+
+	rep, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !rep.Guardrails.Thermal.Active || rep.Effective.Reason == nil || *rep.Effective.Reason != core.ReasonThermal {
+		t.Fatalf("expected thermal lock active after watcher event, got %+v", rep)
+	}
+}

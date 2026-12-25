@@ -19,7 +19,7 @@
 > 注意：若安装后你手动改过 `displaysleep`，卸载会按安装前快照还原，覆盖你后来的修改，卸载后请按需重新设置。
 
 > [!WARNING]
-> **当前版本不含温度保护**：合盖运行时请确保机身放在通风良好的硬质表面，**切勿在合盖防睡状态下将笔记本放入背包、被褥等密闭保温环境运行高负载任务**。
+> **温度护栏与物理散热提示**：`lid-awake` 已内置基于 macOS 原生 Thermal Pressure 的温度护栏（`CGO_ENABLED=0` 完整可用），当热压力达到 `heavy` 及以上时会自动还原 `displaysleep`、置 `disablesleep 0` 并锁定关闭（不自动恢复，需待降温后重新 `lid-awake enable`）。但软件护栏不能替代物理散热，合盖运行时仍请将机身放在通风良好的硬质表面，**切勿放入背包、被褥等密闭保温环境运行高负载任务**。
 >
 > **锁屏提示**：GitHub Release 优先采用 macOS arm64 原生构建（`CGO_ENABLED=1`），包含 `SACLockScreenImmediate` 主锁屏路径与 IOKit 实时事件监听；若当次发布因 macOS runner 不可用自动回退为 Ubuntu `CGO_ENABLED=0` 交叉编译（详见对应版本的 Release Notes），合盖锁屏会走 `pmset displaysleepnow` 回退路径、事件监听走定时轮询兜底（`disablesleep 1` 保活不受影响）。无论哪种构建，仍建议在「系统设置 → 锁定屏幕」中把「屏幕保护程序启动或显示器关闭后需要密码」设为**立即**作为兜底；若回退生效且系统锁屏设为延迟或关闭，`lid-awake status` 会给出警告。
 

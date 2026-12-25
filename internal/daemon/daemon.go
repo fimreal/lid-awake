@@ -22,18 +22,20 @@ type Options struct {
 	Logger            *log.Logger
 	PowerWatcher      core.PowerEventWatcher
 	LidWatcher        core.LidEventWatcher
+	ThermalWatcher    core.ThermalEventWatcher
 	ServerOpts        []ipc.ServerOption
 }
 
-// Daemon runs the background reconciliation loop, power & lid event listeners,
+// Daemon runs the background reconciliation loop, power, lid & thermal event listeners,
 // expiration & lid-debounce timers, and JSON-over-UDS server.
 type Daemon struct {
-	engine     *core.Engine
-	clock      core.Clock
-	server     *ipc.Server
-	watcher    core.PowerEventWatcher
-	lidWatcher core.LidEventWatcher
-	opts       Options
+	engine         *core.Engine
+	clock          core.Clock
+	server         *ipc.Server
+	watcher        core.PowerEventWatcher
+	lidWatcher     core.LidEventWatcher
+	thermalWatcher core.ThermalEventWatcher
+	opts           Options
 
 	expiryUpdateCh   chan *time.Time
 	debounceUpdateCh chan *time.Time
@@ -56,6 +58,7 @@ func New(engine *core.Engine, clock core.Clock, opts Options) *Daemon {
 		clock:            clock,
 		watcher:          opts.PowerWatcher,
 		lidWatcher:       opts.LidWatcher,
+		thermalWatcher:   opts.ThermalWatcher,
 		opts:             opts,
 		expiryUpdateCh:   make(chan *time.Time, 1),
 		debounceUpdateCh: make(chan *time.Time, 1),
@@ -122,7 +125,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.engine.Close()
 	}()
 
-	// 3. Start power and lid event watchers (IOKit on macOS).
+	// 3. Start power, lid, and thermal event watchers.
 	var powerCh <-chan struct{}
 	if d.watcher != nil {
 		powerCh = d.watcher.Watch(ctx)
@@ -130,6 +133,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	var lidCh <-chan struct{}
 	if d.lidWatcher != nil {
 		lidCh = d.lidWatcher.Watch(ctx)
+	}
+	var thermalCh <-chan struct{}
+	if d.thermalWatcher != nil {
+		thermalCh = d.thermalWatcher.Watch(ctx)
 	}
 
 	// 4. Periodic reconcile ticker (drift healing + FileVault recovery + external display hotplug).
@@ -256,6 +263,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 				continue
 			}
 			reconcileAndSyncTimers("lid event")
+
+		case _, ok := <-thermalCh:
+			if !ok {
+				thermalCh = nil
+				continue
+			}
+			reconcileAndSyncTimers("thermal event")
 
 		case <-lidPollCh:
 			reconcileAndSyncTimers("lid poll")

@@ -192,36 +192,42 @@ func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
 		rootMust    []string
 		enableMust  []string
 		runMust     []string
+		forbidden   string
 		exampleWord string
 	}{
 		LanguageSimplifiedChinese: {
-			rootMust:    []string{"可用命令:", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "不含温度保护"},
-			enableMust:  []string{"插电和电池供电都生效", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "不含温度保护"},
-			runMust:     []string{"不修改 ~/.lid-awake/state.json", "run 不能带 --for", "不含温度保护"},
+			rootMust:    []string{"可用命令:", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "温度护栏：热压力达到 heavy 及以上"},
+			enableMust:  []string{"插电和电池供电都生效", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "温度护栏"},
+			runMust:     []string{"不修改 ~/.lid-awake/state.json", "run 不能带 --for", "温度护栏"},
+			forbidden:   "不含温度保护",
 			exampleWord: "示例:",
 		},
 		LanguageTraditionalChinese: {
-			rootMust:    []string{"可用命令:", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "不含溫度保護"},
-			enableMust:  []string{"插電和電池供電都生效", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "不含溫度保護"},
-			runMust:     []string{"不修改 ~/.lid-awake/state.json", "run 不能帶 --for", "不含溫度保護"},
+			rootMust:    []string{"可用命令:", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "溫度護欄：熱壓力達到 heavy 及以上"},
+			enableMust:  []string{"插電和電池供電都生效", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "溫度護欄"},
+			runMust:     []string{"不修改 ~/.lid-awake/state.json", "run 不能帶 --for", "溫度護欄"},
+			forbidden:   "不含溫度保護",
 			exampleWord: "範例:",
 		},
 		LanguageEnglish: {
-			rootMust:    []string{"Commands:", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Temperature protection is not included"},
-			enableMust:  []string{"Active on both AC and battery power", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Temperature protection is not included"},
-			runMust:     []string{"never modifies persistent policy in ~/.lid-awake/state.json", "run cannot take --for", "Temperature protection is not included"},
+			rootMust:    []string{"Commands:", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Thermal guardrail: when thermal pressure reaches heavy or above"},
+			enableMust:  []string{"Active on both AC and battery power", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Thermal guardrail"},
+			runMust:     []string{"never modifies persistent policy in ~/.lid-awake/state.json", "run cannot take --for", "thermal guardrail"},
+			forbidden:   "Temperature protection is not included",
 			exampleWord: "Examples:",
 		},
 		LanguageJapanese: {
-			rootMust:    []string{"利用可能なコマンド:", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度保護は含まれていません"},
-			enableMust:  []string{"AC 電源・バッテリー駆動の両方で有効", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度保護は含まれていません"},
-			runMust:     []string{"~/.lid-awake/state.json", "run には --for を指定できません", "温度保護は含まれていません"},
+			rootMust:    []string{"利用可能なコマンド:", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度ガードレール: 熱負荷が heavy 以上"},
+			enableMust:  []string{"AC 電源・バッテリー駆動の両方で有効", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度ガードレール"},
+			runMust:     []string{"~/.lid-awake/state.json", "run には --for を指定できません", "温度ガードレール"},
+			forbidden:   "温度保護は含まれていません",
 			exampleWord: "例:",
 		},
 		LanguageKorean: {
-			rootMust:    []string{"사용 가능한 명령:", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 보호 기능이 포함되어 있지 않습니다"},
-			enableMust:  []string{"AC 전원과 배터리 구동 모두에서 적용", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 보호 기능이 포함되어 있지 않습니다"},
-			runMust:     []string{"~/.lid-awake/state.json", "run 에는 --for 를 사용할 수 없습니다", "온도 보호 기능이 포함되어 있지 않습니다"},
+			rootMust:    []string{"사용 가능한 명령:", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일: 발열 압력이 heavy 이상"},
+			enableMust:  []string{"AC 전원과 배터리 구동 모두에서 적용", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일"},
+			runMust:     []string{"~/.lid-awake/state.json", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일"},
+			forbidden:   "온도 보호 기능이 포함되어 있지 않습니다",
 			exampleWord: "예시:",
 		},
 	}
@@ -250,6 +256,9 @@ func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
 					t.Errorf("[%s] root help missing %q", lang, want)
 				}
 			}
+			if strings.Contains(out0, markers.forbidden) {
+				t.Errorf("[%s] root help must not contain obsolete %q", lang, markers.forbidden)
+			}
 
 			for _, cmd := range cmds {
 				ch, outH, _ := runCLI(app, "help", cmd)
@@ -266,6 +275,9 @@ func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
 				}
 				if !strings.Contains(outH, markers.exampleWord) {
 					t.Errorf("[%s] %s help missing example heading %q", lang, cmd, markers.exampleWord)
+				}
+				if strings.Contains(outH, markers.forbidden) {
+					t.Errorf("[%s] %s help must not contain obsolete %q", lang, cmd, markers.forbidden)
 				}
 			}
 
@@ -307,6 +319,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 	outcomeCooldown := core.LockOutcomeSkippedCooldown
 
 	reasonDaemon := core.ReasonDaemonStopped
+	reasonThermal := core.ReasonThermal
 	reasonBatt := core.ReasonOnBattery
 	reasonLow := core.ReasonLowBattery
 	reasonExp := core.ReasonExpired
@@ -448,7 +461,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 	}
 
 	// Extra reason variants to verify every branch renders cleanly with zero %! formatting errors.
-	extraReasons := []*core.Reason{&reasonDaemon, &reasonExp, &reasonDrift}
+	extraReasons := []*core.Reason{&reasonDaemon, &reasonThermal, &reasonExp, &reasonDrift}
 	extraOutcomes := []*core.LockOutcome{&outcomeNoUser, &outcomeCooldown}
 
 	for _, lang := range SupportedLanguages {
@@ -501,6 +514,94 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 				out := FormatStatusTextFor(rep, now, lang)
 				if strings.Contains(out, "%!") || strings.Contains(out, `\n`) {
 					t.Errorf("[%s] outcome %s formatting issue:\n%s", lang, *o, out)
+				}
+			}
+
+			// Thermal guardrail branches: heavy active, cooled locked, unknown degraded, daemon stopped.
+			thermalCases := []struct {
+				name           string
+				daemonRunning  bool
+				pressure       core.ThermalPressure
+				active         bool
+				wantSubstrings []string
+				wantWarnCount  int
+			}{
+				{
+					name:           "thermal_heavy_locked",
+					daemonRunning:  true,
+					pressure:       core.ThermalHeavy,
+					active:         true,
+					wantSubstrings: []string{"thermal", "heavy", "lid-awake enable"},
+					wantWarnCount:  1,
+				},
+				{
+					name:           "thermal_cooled_locked",
+					daemonRunning:  true,
+					pressure:       core.ThermalNominal,
+					active:         true,
+					wantSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
+					wantWarnCount:  1,
+				},
+				{
+					name:           "thermal_unknown_degraded",
+					daemonRunning:  true,
+					pressure:       core.ThermalUnknown,
+					active:         false,
+					wantSubstrings: []string{"unknown", "heavy"},
+					wantWarnCount:  1,
+				},
+				{
+					name:           "thermal_daemon_stopped",
+					daemonRunning:  false,
+					pressure:       core.ThermalModerate,
+					active:         false,
+					wantSubstrings: []string{"moderate"},
+					wantWarnCount:  0,
+				},
+			}
+			for _, tc := range thermalCases {
+				rep := core.StatusReport{
+					SchemaVersion:       1,
+					WillSleepOnLidClose: tc.active || !tc.daemonRunning,
+					Effective: core.EffectiveStatus{
+						Awake: !tc.active && tc.daemonRunning,
+					},
+					Actual: core.ActualStatus{
+						DaemonRunning:   tc.daemonRunning,
+						StateLoaded:     true,
+						PowerSource:     core.PowerAC,
+						BatteryPercent:  90,
+						LidState:        core.LidOpen,
+						ThermalPressure: tc.pressure,
+					},
+					Guardrails: core.GuardrailsStatus{
+						Thermal: core.ThermalGuardrailState{
+							Supported: true,
+							Active:    tc.active,
+							Pressure:  tc.pressure,
+						},
+					},
+				}
+				if tc.active {
+					rep.Effective.Reason = &reasonThermal
+				}
+				out := FormatStatusTextFor(rep, now, lang)
+				if strings.Contains(out, "%!") || strings.Contains(out, `\n`) || !utf8.ValidString(out) {
+					t.Errorf("[%s/%s] malformed thermal status:\n%s", lang, tc.name, out)
+				}
+				for _, sub := range tc.wantSubstrings {
+					if !strings.Contains(out, sub) {
+						t.Errorf("[%s/%s] missing %q in:\n%s", lang, tc.name, sub, out)
+					}
+				}
+				warns := StatusWarningsFor(rep, lang)
+				if len(warns) != tc.wantWarnCount {
+					t.Errorf("[%s/%s] warning count = %d, want %d (%v)", lang, tc.name, len(warns), tc.wantWarnCount, warns)
+				}
+				for _, w := range warns {
+					if strings.Contains(w, "%!") || strings.Contains(w, `\n`) || !utf8.ValidString(w) {
+						t.Errorf("[%s/%s] malformed thermal warning: %q", lang, tc.name, w)
+					}
 				}
 			}
 		})
@@ -661,15 +762,15 @@ func TestCLIEndToEndLocalizationContractsAndPrivacy(t *testing.T) {
 		})
 	}
 
-	// 6. Privacy check: state.json must NEVER persist locale or environment variables.
+	// 6. Privacy check: state.json must NEVER persist locale, env vars, or thermal private state.
 	stateBytes, err := os.ReadFile(statePath)
 	if err != nil {
 		t.Fatalf("read state.json: %v", err)
 	}
 	stateStr := string(stateBytes)
-	for _, forbidden := range []string{"LID_AWAKE_LANG", "LC_ALL", "LC_MESSAGES", "zh-Hans", "zh-Hant", "ja_JP", "ko_KR", "lang", "locale"} {
+	for _, forbidden := range []string{"LID_AWAKE_LANG", "LC_ALL", "LC_MESSAGES", "zh-Hans", "zh-Hant", "ja_JP", "ko_KR", "lang", "locale", "thermal", "Thermal"} {
 		if strings.Contains(stateStr, forbidden) {
-			t.Fatalf("state.json must not persist locale info %q:\n%s", forbidden, stateStr)
+			t.Fatalf("state.json must not persist locale or thermal info %q:\n%s", forbidden, stateStr)
 		}
 	}
 

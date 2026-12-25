@@ -671,6 +671,8 @@ func (a *App) warnIfGuardrailPaused(res core.LeaseAcquireResult) {
 	}
 	m := currentCatalog()
 	switch *res.Reason {
+	case core.ReasonThermal:
+		_, _ = fmt.Fprintln(a.Stderr, m.WarnLeaseThermalLocked)
 	case core.ReasonOnBattery:
 		_, _ = fmt.Fprintln(a.Stderr, m.WarnLeaseOnBattery)
 	case core.ReasonLowBattery:

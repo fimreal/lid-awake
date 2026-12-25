@@ -158,6 +158,9 @@ type Engine struct {
 	leaseSeq uint64
 
 	lowBatteryPaused            bool
+	thermalLocked               bool
+	thermalTrippedAt            *time.Time
+	thermalTrippedPressure      ThermalPressure
 	lastEffectiveAwake          bool
 	lastWantAwake               bool
 	lastEffectiveDisplaySleep   int
@@ -238,7 +241,7 @@ func NewEngine(power PowerController, probe SystemProbe, clock Clock, store Stat
 		lastSnapshot: SystemSnapshot{
 			PowerSource:     PowerUnknown,
 			LidState:        LidUnknown,
-			ThermalPressure: ThermalNominal,
+			ThermalPressure: ThermalUnknown,
 		},
 		lastScreenLockPolicy: ScreenLockPolicy{
 			Mode:         ScreenLockUnknown,
@@ -460,7 +463,7 @@ func (e *Engine) sampleSnapshot(ctx context.Context) (SystemSnapshot, uint64) {
 		PowerSource:     PowerUnknown,
 		BatteryPercent:  0,
 		LidState:        LidUnknown,
-		ThermalPressure: ThermalNominal,
+		ThermalPressure: ThermalUnknown,
 	}
 	if e.probe == nil {
 		return snap, seq
@@ -486,7 +489,7 @@ func (e *Engine) sampleSnapshot(ctx context.Context) (SystemSnapshot, uint64) {
 		snap.LidState = LidUnknown
 	}
 	if snap.ThermalPressure == "" {
-		snap.ThermalPressure = ThermalNominal
+		snap.ThermalPressure = ThermalUnknown
 	}
 	return snap, seq
 }
@@ -534,6 +537,10 @@ func (e *Engine) Enable(ctx context.Context, on OnPolicy, forDuration *time.Dura
 	e.lastExpiredAt = nil
 	e.driftDetected = false
 	e.lastDriftErr = nil
+	// Explicit enable clears any prior thermal guardrail latch before reconciling against live pressure (spec section 3.3.1 & 4.2.5).
+	e.thermalLocked = false
+	e.thermalTrippedAt = nil
+	e.thermalTrippedPressure = ""
 	e.notifyExpiresLocked()
 	e.mu.Unlock()
 
@@ -579,7 +586,12 @@ func (e *Engine) Disable(ctx context.Context) (StatusReport, error) {
 
 	// Fast path: when no active leases remain, demand_awake is guaranteed false, so
 	// turn off disablesleep and restore displaysleep immediately without waiting on probes.
+	// Clearing the in-memory thermal lock is permitted only when no active run leases remain,
+	// so `disable` can never accidentally re-activate a locked run lease (spec section 3.3.2 & 4.2.5).
 	if len(e.leases) == 0 {
+		e.thermalLocked = false
+		e.thermalTrippedAt = nil
+		e.thermalTrippedPressure = ""
 		report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, SystemSnapshot{}, 0, false)
 		e.mu.Unlock()
 		return e.finishPendingLock(report, pendingLock, err)
@@ -1168,16 +1180,24 @@ func (e *Engine) reconcileWithSnapshotLocked(ctx context.Context, sampledSnap Sy
 	hasExternalDisplay := snap.ExternalDisplay != nil && *snap.ExternalDisplay
 
 	// 4. Guardrail evaluation (spec section 4.2).
+	// Thermal guardrail is evaluated first (highest runtime safety priority) and is global across
+	// persistent policy and run leases. Triggering disables persistent policy & latches until explicit enable.
 	var (
 		powerPass       = true
 		guardrailReason *Reason
 	)
-	if demandAwake {
+	thermalPass, thermalReason := e.evalThermalGuardrailLocked(now, snap, demandAwake)
+	if !thermalPass {
+		guardrailReason = thermalReason
+		e.lowBatteryPaused = false
+		// Recompute active sources in case thermal trigger just turned off persistent policy.
+		policyActive, activeSources = e.activeSourcesLocked(now)
+		demandAwake = policyActive || hasActiveLeases
+	} else if demandAwake {
 		powerPass, guardrailReason = e.evalPowerAndBatteryGuardrailLocked(snap, effectiveOn)
 	} else {
 		e.lowBatteryPaused = false
 	}
-	thermalPass := evalThermalGuardrail(snap)
 	guardrailsPass := powerPass && thermalPass
 
 	// 5. Want awake & merged lid policies (spec section 4.1.2 & 4.1.3).
@@ -1881,6 +1901,9 @@ func (e *Engine) buildStatusReportLocked(
 
 	var reason *Reason
 	switch {
+	case e.thermalLocked:
+		r := ReasonThermal
+		reason = &r
 	case !demandAwake && e.lastExpiredAt != nil:
 		r := ReasonExpired
 		reason = &r
@@ -1954,6 +1977,10 @@ func (e *Engine) buildStatusReportLocked(
 	if policy.Mode == "" {
 		policy.Mode = ScreenLockUnknown
 	}
+	pressure := e.lastSnapshot.ThermalPressure
+	if pressure == "" {
+		pressure = ThermalUnknown
+	}
 
 	return StatusReport{
 		SchemaVersion:       SchemaVersion,
@@ -1993,15 +2020,15 @@ func (e *Engine) buildStatusReportLocked(
 			LidState:             e.lastSnapshot.LidState,
 			ExternalDisplay:      extDisplayCopy,
 			ScreenLockPolicy:     policy,
-			ThermalPressure:      e.lastSnapshot.ThermalPressure,
+			ThermalPressure:      pressure,
 		},
 		Guardrails: GuardrailsStatus{
 			LowBatteryPaused: e.lowBatteryPaused,
 			Thermal: ThermalGuardrailState{
-				Supported: false,
-				Active:    false,
-				Pressure:  e.lastSnapshot.ThermalPressure,
-				Note:      ThermalNotSupportedNote,
+				Supported: true,
+				Active:    e.thermalLocked,
+				Pressure:  pressure,
+				Note:      FormatThermalGuardrailNote(true, e.thermalLocked, pressure, e.thermalTrippedPressure),
 			},
 		},
 	}
@@ -2087,9 +2114,42 @@ func (e *Engine) evalPowerAndBatteryGuardrailLocked(snap SystemSnapshot, effecti
 	}
 }
 
-// evalThermalGuardrail is the MVP extension point (v1.1 will check ThermalPressure >= Heavy).
-func evalThermalGuardrail(_ SystemSnapshot) bool {
-	return true
+// evalThermalGuardrail reports whether the snapshot's thermal pressure alone is below Heavy
+// (true for nominal/moderate/unknown; false for heavy/trapping/sleeping) (spec section 4.2.5).
+func evalThermalGuardrail(snap SystemSnapshot) bool {
+	return !snap.ThermalPressure.TriggersGuardrail()
+}
+
+// evalThermalGuardrailLocked enforces the latching, non-auto-recovering global thermal guardrail:
+// heavy/trapping/sleeping while demandAwake trips and latches thermalLocked, turns off and persists
+// state.Enabled=false, and keeps blocking even after pressure drops until explicit enable (spec section 4.2.5).
+func (e *Engine) evalThermalGuardrailLocked(now time.Time, snap SystemSnapshot, demandAwake bool) (bool, *Reason) {
+	if !e.thermalLocked && demandAwake && !evalThermalGuardrail(snap) {
+		e.thermalLocked = true
+		t := now
+		e.thermalTrippedAt = &t
+		e.thermalTrippedPressure = snap.ThermalPressure
+		e.lastExpiredAt = nil
+		e.driftDetected = false
+		e.lastDriftErr = nil
+		e.logf("warning: thermal guardrail triggered at pressure=%s; disabling keep-awake and locking until explicit enable", snap.ThermalPressure)
+	}
+	if e.thermalLocked {
+		if e.state.Enabled || e.state.ExpiresAt != nil {
+			e.state.Enabled = false
+			e.state.ExpiresAt = nil
+			e.state.UpdatedAt = now
+			if e.store != nil && e.stateLoaded {
+				if err := e.store.Save(e.state); err != nil {
+					e.logf("warning: failed to persist thermal-locked state: %v", err)
+				}
+			}
+			e.notifyExpiresLocked()
+		}
+		r := ReasonThermal
+		return false, &r
+	}
+	return true, nil
 }
 
 func (e *Engine) sortedLeasesLocked() []Lease {

@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
-- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新 + CLI 多语言自动切换）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292 / QEST-297 / QEST-303
+- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新 + 温度护栏 v1.1 + CLI 多语言自动切换）
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292 / QEST-297 / QEST-302 / QEST-303
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -30,15 +30,17 @@
    - 因 daemon 以 `root` 运行在系统域，无法直接访问用户 Aqua/WindowServer 图形会话，锁屏必须通过 `launchctl asuser <console_uid>` 在当前活跃控制台登录用户的图形会话中执行固定内部子命令 `lid-awake __lock-screen`。
    - `SACLockScreenImmediate` 锁屏主路径与 IOKit 合盖/电源实时事件监听均依赖 `darwin && cgo`（`CGO_ENABLED=1`）编译条件。官方 GitHub Release 优先采用 macOS arm64 runner 原生 `CGO_ENABLED=1` 构建以启用主路径；当 macOS runner 不可用、超时或构建失败时，自动 fallback 到 Ubuntu `CGO_ENABLED=0` 交叉编译（详见 §8）。
    - 若 `SACLockScreenImmediate` 调用失败（含无 cgo 的 fallback 构建），自动回退执行 `pmset displaysleepnow` 立即熄屏，并结合 `sysadminctl -screenLock status` 读取系统当前锁屏策略（立即 / 延迟 N 秒 / 关闭）判定回退安全性与告警文案，且保持 `disablesleep 1` 防睡保活不受影响（详见 §4.5.4）。
-4. **热保护机制（预留至 v1.1）**：
-   - 不采用摄氏度阈值或 `pmset -g therm`；v1.1 接入 macOS 原生热压力等级（Thermal Pressure），在 `Heavy` 及以上等级触发保护并置 `disablesleep 0`，且**不自动恢复**。
+4. **热保护机制（温度护栏，纯命令 `CGO_ENABLED=0` 原生热压力探测）**：
+   - **不采用摄氏度阈值或 `pmset -g therm`**；通过 macOS 系统内置命令 `/usr/bin/notifyutil`（`notifyutil -g com.apple.system.thermalpressurelevel`）读取 `notifyd(8)` 维护的 Darwin 原生热压力通知状态键 `com.apple.system.thermalpressurelevel`（即 `<libkern/OSThermalNotification.h>` 中的 `kOSThermalNotificationPressureLevelName`），映射 `OSThermalPressureLevel` 原生等级（`0=nominal`、`1=moderate`、`2=heavy`、`3=trapping`、`4=sleeping`；命令失败/超时/非预期值安全降级为 `unknown`）。
+   - 该方案**无需 `cgo`、无需 `root`、无需辅助功能权限**，在 macOS 原生构建（`CGO_ENABLED=1`）与 Ubuntu 交叉编译 fallback（`CGO_ENABLED=0`，见 §8 与 `.github/workflows/release.yml`）中均完整可用，并配合纯 Go `notifyutil -w com.apple.system.thermalpressurelevel` 实时监听与 30 秒周期巡检兜底。
+   - 等级达到 `heavy` 及以上（`heavy` / `trapping` / `sleeping`）时，立即还原 `displaysleep` 并置 `pmset -a disablesleep 0`，将持久策略关闭落盘并**锁定且不自动恢复**（即使温度下降也保持关闭，不可被 `run` 租约覆盖，需用户待设备降温后再次显式执行 `lid-awake enable`）。
 
 ### 1.3 范围与不做项
 
 **当前规格包含**：
 - 核心命令：`enable`、`disable`、`run`、`lease list`、`lease stop`、`status`、`config get`、`config set <min-battery|display-sleep|lock-on-lid-close>`、`install`、`uninstall`、`help`、`version`、`upgrade`（别名 `update`）。
 - 架构：单二进制双角色（root LaunchDaemon + 非特权 CLI，经 UDS 通信），运行期免密。
-- 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配，全局生效）；`enable --for` 绝对到期时间；`run` 租约仅存内存不干扰持久策略、基于 UDS EOF 防崩溃残留，并支持 `--detach` 脱离终端后台运行（SSH 断开不丢失租约）。
+- 安全护栏：默认仅接电源生效；`--on battery` 下内置低电量滞回保护（默认 20% 停 / 25% 恢复，阈值可配，全局生效）；内置原生 Thermal Pressure 温度护栏（`heavy` 及以上立即还原 `displaysleep` 并置 `disablesleep 0`，锁定且不自动恢复，全局生效且 `CGO_ENABLED=0` 完整可用）；`enable --for` 绝对到期时间；`run` 租约仅存内存不干扰持久策略、基于 UDS EOF 防崩溃残留，并支持 `--detach` 脱离终端后台运行（SSH 断开不丢失租约）。
 - `run` 租约管理与租约级策略覆盖：提供 `lease list [--json]` 与 `lease stop <lease_id>` 作为活跃租约的一等观测与停止入口（基于 `LOCAL_PEERCRED` 校验归属，仅允许本人或 `root` 停止，释放租约并终止对应 wrapper/子进程）；支持 `run` 在 `--` 前通过 `--on ac|battery`、`--display-sleep <0..180>`、`--lock-on-lid-close on|off` 声明租约级策略覆盖，在统一状态机中与全局策略和多租约按“更激进”规则合并求值，租约结束/UDS EOF 时随租约回收，不修改全局 `state.json`。
 - 合盖自动熄屏与锁屏（默认开启，可配置、可关闭）：合盖 `open → closed` 边沿检测与防抖、独立 `displaysleep` 控屏（默认 `1` 分钟，`0` = 不主动熄灭保留现状）、`SACLockScreenImmediate` 锁屏（默认 `on`）与 `pmset displaysleepnow` 失败回退、外接显示器自动跳过保护、卸载时连同 `disablesleep` 一并还原安装前 `displaysleep`。
 - 分发与自更新：Homebrew tap 为主，GitHub Release（`fimreal/lid-awake`，`darwin/arm64` ad-hoc 签名包 + `SHA256SUMS`）配合 `lid-awake upgrade [tag]` 提供自更新能力，`go install` 作为开发者构建方式。
@@ -46,7 +48,6 @@
 **明确不做（Out of Scope）**：
 - `reset` 命令（推迟至 v2）。
 - 登录时自动开启防睡（仅在用户曾显式 `enable` 且未过期时由 daemon 开机恢复）。
-- 温度护栏实现（推迟至 v1.1；状态机与 `status --json` 中预留扩展点，并在 `help` / `status` 中明确声明「不含温度保护」）。
 - 新增运行模式（如 auto/continuous/limited）或 Agent 活动感知（现有 `enable` / `enable --for` / `run` 三种生命周期已覆盖主要场景；Agent 活动感知留作远期探索）。
 - 菜单栏 GUI（后续复用同一 daemon 与 UDS 协议）。
 - Apple Developer ID 正式签名与 Notarization 公证包（当前 GitHub Release 产物仅做 ad-hoc 签名，正式签名与公证留待后续）。
@@ -74,7 +75,7 @@
 +---------------------------+                              |  - PowerController (pmset disablesleep|
             |                                              |                     & displaysleep)   |
             v                                              |  - SystemProbe (ioreg/pmset/displays/ |
-   子进程 (以当前用户身份运行)                                 |                 sysadminctl)          |
+   子进程 (以当前用户身份运行)                                 |                 sysadminctl/notifyutil)|
                                                            |  - ScreenLocker                       |
                                                            +---------------------------------------+
                                                                                |
@@ -110,6 +111,7 @@
    - daemon 通过 `launchctl asuser <console_uid>` 跨会话执行锁屏或查询系统锁屏策略时，**仅允许执行硬编码的固定命令**：
      - 锁屏：`launchctl asuser <uid> <installed-binary-path> __lock-screen`（其中 `<installed-binary-path>` 来自 daemon 自身可执行文件绝对路径，不接受任何 UDS 客户端输入）；
      - 查询锁屏策略：`launchctl asuser <uid> /usr/sbin/sysadminctl -screenLock status`（只读查询）。
+   - 温度护栏探测仅由 daemon（或离线 `status` 的非特权 CLI）执行硬编码的只读系统命令 `notifyutil -g com.apple.system.thermalpressurelevel`（及 daemon 内只读事件监听 `notifyutil -w com.apple.system.thermalpressurelevel`），不拼接任何客户端输入，不新增特权或外部可控命令入口。
 3. **零辅助功能权限要求**：锁屏通过 `login.framework` 的 `SACLockScreenImmediate` 实现，不依赖 AppleScript / CGEvent 模拟按键，无需向用户索取辅助功能（Accessibility）权限。
 4. **最小化 `sudo` 暴露**：仅 `install` 与 `uninstall` 需要一次 `sudo`。日常 `enable` / `disable` / `run` / `status` / `config` 全部免密执行，无需配置 `sudoers`。
 
@@ -147,7 +149,7 @@ lid-awake upgrade [tag]            # 对接 GitHub Release 自更新（别名：
 4. **必须写死的三句提示**：以下三项核心语义必须在对应 help 文案中显式出现，不得省略：
    - `--for` 不传 = 一直生效直到 `disable`
    - `run` 不能带 `--for`（定时保活请使用 `enable --for`；租约级策略可用 `--on` / `--display-sleep` / `--lock-on-lid-close`）
-   - 不含温度保护（MVP 不提供温度护栏）
+   - 温度护栏：热压力达到 `heavy` 及以上自动关闭防睡、还原 `displaysleep` 并锁定（不自动恢复，需降温后重新 `enable`）
 5. **`--on battery` 语义防误读**：`enable --help` 必须明确写明 `battery` 表示「**插电和电池供电都生效**」（即「电池供电也生效」），避免用户误读为「仅电池生效、插电反而关闭」。
 6. **合盖熄屏/锁屏默认行为说明**：`enable --help` 与 `config --help` 需清晰说明保活期间合盖默认会自动熄屏（`display-sleep=1` 分钟）并锁屏（`lock-on-lid-close=on`），且可通过 `config set` 调整或关闭。
 
@@ -177,7 +179,7 @@ Flags:
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖熄屏与锁屏默认开启，可通过 lid-awake config set display-sleep / lock-on-lid-close 调整或关闭。
-  - 当前版本不含温度保护。
+  - 温度护栏：热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定（不自动恢复，需降温后重新 enable）；仍请保持设备通风良好。
 ```
 
 #### `lid-awake run --help` 规范示例
@@ -208,9 +210,9 @@ Flags:
 说明:
   - run 仅申请内存临时租约，不修改 ~/.lid-awake/state.json 中的持久策略。
   - run 不能带 --for（误带返回退出码 2），定时保活请使用 enable --for。
-  - 低电量护栏（min-battery）始终全局生效；未传租约级 flag 时继承全局配置。
+  - 低电量护栏（min-battery）与温度护栏（heavy 及以上锁定关闭）始终全局生效，不可通过 run 租约覆盖；未传租约级 flag 时继承全局配置。
   - 活跃租约可通过 lid-awake lease list 查看、lid-awake lease stop <lease_id> 停止。
-  - 当前版本不含温度保护。
+  - 温度护栏触发后不自动恢复，需待设备降温后重新运行 lid-awake enable。
 ```
 
 #### `lid-awake lease --help` 规范示例
@@ -273,6 +275,10 @@ lid-awake config <get|set> [key] [value]
   - 若当前处于电池供电且策略为 `--on ac`，`enable` **仍然成功（退出码 `0`）**，持久策略写入 `enabled=true`。
   - daemon 评估护栏不通过，`SleepDisabled` 保持 `0`（暂不生效）。
   - CLI 输出明确提示「已开启策略，但当前电池供电暂不生效；接通电源后自动生效，或运行 `lid-awake enable --on battery`」。
+- **与温度护栏锁定的交互**：
+  - `enable` 是解除温度护栏锁定的显式入口：执行时清除内存中的温度锁定标志，持久化新的策略配置，并立即使用最新实时系统快照执行 `Reconcile`。
+  - 若当前实时热压力已降至 `heavy` 以下（`nominal` / `moderate` / `unknown`），则解除锁定并按供电/电量护栏正常生效。
+  - 若当前实时热压力仍处于 `heavy` 及以上（`heavy` / `trapping` / `sleeping`），`Reconcile` 会立即重新触发温度护栏并再次锁定（将持久 `enabled` 置回 `false`、`expires_at` 置为 `null`，保持 `disablesleep 0` 与 `displaysleep` 还原），命令仍返回退出码 `0`，stdout 输出明确提示（`! 当前热压力过高（<pressure>），温度护栏已触发并锁定关闭；请待设备降温后重新运行 lid-awake enable`），stderr 输出温度护栏告警。
 - **依赖**：要求 daemon 已运行；若 daemon 未就绪返回退出码 `3`。
 
 #### 3.3.2 `lid-awake disable`
@@ -284,6 +290,9 @@ lid-awake config <get|set> [key] [value]
     - 若当前无活跃 `run` 租约，立即执行 `pmset -a disablesleep 0`，并在之前接管过 `displaysleep` 时立即还原用户原有 `displaysleep` 值。
     - 若仍有活跃 `run` 租约，`disablesleep` 与合盖熄屏/锁屏保护保持由租约驱动，CLI 明确提示「已关闭持久策略，但当前仍有 N 个 `run` 任务正在保活，任务结束后将恢复合盖睡眠」。本次 reconcile 的其他非阻塞告警（例如 `displaysleep` 恢复/读取失败）仍须输出到 `stderr`，不得因活跃租约提示提前返回而丢失；命令退出码保持 `0`。
 - **幂等性**：在已关闭状态下重复执行 `disable` 仍返回退出码 `0`，且确保无活跃租约时 `SleepDisabled == 0` 且未残留 `displaysleep` 覆写。
+- **与温度护栏锁定的交互**：
+  - 若当前仍有活跃 `run` 租约且处于温度锁定态，`disable` **不解除**温度锁定（防止 `disable` 意外令正在运行的 `run` 租约绕过温度护栏恢复保活）。
+  - 若当前无活跃 `run` 租约，`disable` 视作用户显式确认关闭并清除内存中的温度锁定态（`enabled` 保持 `false`，不开启保活）；若后续在热压力仍 `>= heavy` 时启动 `run` 或 `enable`，护栏仍会立即再次触发并锁定。
 
 #### 3.3.3 `lid-awake config get` 与 `lid-awake config set <key> <value>`
 
@@ -302,7 +311,7 @@ lid-awake config <get|set> [key] [value]
     ```
 - **`lid-awake config set <key> <value>`**：
   - 仅支持以下三个配置键；未知配置键或参数数量不等于 2 返回退出码 `2` 并列出合法键名。
-  - 写入均**仅更新对应配置键**，不改变 `enabled`、`on`、`expires_at` 及活跃 `run` 租约；落盘后 daemon 立即执行一次 `Reconcile`。
+  - 写入均**仅更新对应配置键**，不改变 `enabled`、`on`、`expires_at` 及活跃 `run` 租约，亦**不解除**已触发的温度护栏锁定态；落盘后 daemon 立即执行一次 `Reconcile`。
 
 | 配置键 | 值类型与范围 | 默认值 | 行为说明 |
 |---|---|---|---|
@@ -323,7 +332,7 @@ lid-awake config <get|set> [key] [value]
     - `--display-sleep <0..180>`：仅覆写本租约的合盖显示睡眠分钟数（`0` 表示本租约不主动熄灭，与 `config set display-sleep` 语义及范围一致）。未指定时继承全局 `state.DisplaySleep`。
     - `--lock-on-lid-close <on|off>`：仅覆写本租约合盖时是否自动锁屏（严格小写 `on` | `off`，与 `config set lock-on-lid-close` 语义一致）。未指定时继承全局 `state.LockOnLidClose`。
     - **动态继承**：未指定的租约级字段在内存中保持 `null`（未覆盖），每次 `Reconcile` 时动态读取全局 `state.json` 对应字段；显式指定的字段固定为租约值，不受后续全局 `config set` / `enable` 变更影响。
-    - **全局护栏边界**：低电量滞回护栏（`min_battery` / `resume_battery`）与未来温度护栏始终**全局生效**，不可通过 `run` 租约绕过或覆盖。`--lock-on-lid-close` 触发时仍沿用既有 root daemon → `launchctl asuser <console_uid>` → `__lock-screen`（`SACLockScreenImmediate`）+ 失败回退链路，安全边界不变。
+    - **全局护栏边界**：低电量滞回护栏（`min_battery` / `resume_battery`）与温度护栏（`heavy` 及以上锁定关闭）始终**全局生效**，不可通过 `run` 租约绕过或覆盖。`--lock-on-lid-close` 触发时仍沿用既有 root daemon → `launchctl asuser <console_uid>` → `__lock-screen`（`SACLockScreenImmediate`）+ 失败回退链路，安全边界不变。若在 `run` 运行期间触发温度护栏，daemon 立即还原 `displaysleep` 并置 `disablesleep 0`、锁定不自动恢复，但**不强杀**用户子进程；在温度锁定期间新启动的 `run` 仍可登记并运行子进程，但 `want_awake == false`、`reason == "thermal"`，CLI 向 stderr 打印非阻塞告警提示需待降温后重新 `enable`。
     - **自动回收**：子进程退出、`lease stop` 停止或 UDS EOF 断开时，该租约及其策略覆盖立即从内存移除并触发 `Reconcile`；既有持久策略原样保留（未传 `--for` 的策略继续一直生效直到显式 `disable`；传了 `--for` 的策略继续按原 `expires_at` 生效直至到期）。
   - **与合盖熄屏/锁屏的联动**：只要 `want_awake == true`，合盖熄屏与锁屏的有效条件由当前供电条件满足的持久策略（若 `policy_active`）与所有活跃租约按 4.1.2 节合并规则共同决定；当所有租约释放且持久策略未生效（`want_awake == false`）时，daemon 立即还原 `displaysleep` 并置 `disablesleep 0`。
   - `status` 与 `lease list` 均展示活跃租约详情及各租约携带的策略覆盖字段。
@@ -387,7 +396,11 @@ lid-awake config <get|set> [key] [value]
     - **合盖熄屏**：展示 `display_sleep` 配置值、当前生效状态（就绪 / 生效中 / 不主动熄灭 / 未激活 / 已跳过（外接屏） / 异常）以及系统当前 `displaysleep` 分钟数
     - **合盖锁屏**：展示 `lock_on_lid_close` 配置值、当前生效状态（就绪 / 已关闭 / 未激活 / 已跳过（外接屏））、系统锁屏策略（来自 `sysadminctl -screenLock status`），以及最近一次触发/回退/告警信息（若有）
     - 活跃保活任务（`run` 租约数量及逐条明细：`lease_id`、前台/后台模式标记、PID、命令摘要、租约级策略覆盖（若有）；`--detach` 租约额外展示日志路径；停止提示为 `lid-awake lease stop <lease_id>`，无则显示 `无`）
-    - 温度保护声明（固定行：`温度保护：不含（MVP 不提供）`）
+    - 温度保护状态行：动态展示温度护栏状态与实时热压力等级：
+      - 正常未触发：`温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）`（`moderate` 同理）
+      - 探测失败降级：`温度保护：已启用（当前热压力：unknown，读取失败已安全降级；heavy 及以上自动关闭并锁定）`
+      - 已触发并锁定：`温度保护：已触发并锁定（当前热压力：<pressure>；已关闭防睡且不自动恢复，降温后需运行 lid-awake enable）`（温度已回落时提示「仍保持关闭且不自动恢复，请运行 lid-awake enable 解除」）
+      - daemon 未运行：`温度保护：已启用（后台服务未运行；当前热压力：<pressure>）`
 
 ##### 文本输出样例
 
@@ -399,7 +412,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：1 分钟后熄屏（就绪，当前系统 displaysleep=10 分钟）
 合盖锁屏：开启（就绪，系统锁屏策略：立即）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 B：已合盖保活中（熄屏已生效 + 已锁屏）**
@@ -410,7 +423,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：1 分钟后熄屏（生效中，当前 displaysleep=1 分钟，原值 AC 10 / 电池 10 分钟）
 合盖锁屏：开启（就绪，最近触发：2026-12-20 18:02，方式：SACLockScreenImmediate）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 C：已连接外接显示器（跳过熄屏覆写与锁屏）**
@@ -421,7 +434,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：1 分钟后熄屏（已跳过：检测到外接显示器，保留 displaysleep=10 分钟）
 合盖锁屏：开启（已跳过：检测到外接显示器）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 D：已关闭合盖熄屏与锁屏（`display-sleep=0`、`lock-on-lid-close=off`）**
@@ -432,7 +445,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：不主动熄灭（display-sleep=0，保留系统现状 10 分钟）
 合盖锁屏：关闭（lock-on-lid-close=off）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 E：锁屏触发失败回退 `pmset displaysleepnow` 且系统锁屏策略为关闭**
@@ -443,7 +456,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：1 分钟后熄屏（生效中，当前 displaysleep=1 分钟，原值 AC 10 / 电池 10 分钟）
 合盖锁屏：开启（最近回退 pmset displaysleepnow；警告：系统锁屏策略为「关闭」，仅熄屏未锁屏，请在「系统设置 → 锁定屏幕」开启密码）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 F：已开启但当前电池供电（暂不生效）**
@@ -456,7 +469,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：1 分钟后熄屏（未激活：当前会睡眠）
 合盖锁屏：开启（未激活：当前会睡眠）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 G：`--on battery` 触发低电量保护**
@@ -469,7 +482,7 @@ lid-awake config <get|set> [key] [value]
 合盖熄屏：1 分钟后熄屏（未激活：当前会睡眠）
 合盖锁屏：开启（未激活：当前会睡眠）
 保活任务：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 H：持久策略与带策略覆盖的 `--detach` 后台任务并存**
@@ -483,7 +496,7 @@ lid-awake config <get|set> [key] [value]
   - lease-2 [后台] PID 51024 (wrapper 51020) · rsync -av ./data remote:/backup
     策略覆盖：--on battery, --display-sleep 0, --lock-on-lid-close off
     日志：~/.lid-awake/logs/run-lease-2.log · 停止：lid-awake lease stop lease-2
-温度保护：不含（MVP 不提供）
+温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）
 ```
 
 **样例 I：daemon 未运行**
@@ -492,10 +505,23 @@ lid-awake config <get|set> [key] [value]
 原因：后台服务未运行（daemon-stopped）
 下一步：运行 sudo lid-awake install 安装并启动服务
 电源：AC 供电 · 电量 100% · 盒盖：打开 · 外接屏：无
-温度保护：不含（MVP 不提供）
+温度保护：已启用（后台服务未运行；当前热压力：nominal）
 ```
 
-> 当 daemon 不可达时，`status` 仍应直接读取本机只读系统状态（`pmset -g`、`pmset -g batt`、`ioreg`、外接屏状态、`sysadminctl -screenLock status`），以 `daemon-stopped` 呈现，并返回退出码 `3`（`--json` 输出有效 JSON 后返回退出码 `3`，方便脚本判断服务不可用同时拿到诊断信息）。
+**样例 J：温度护栏已触发并锁定（温度已回落至 `nominal` 仍保持关闭，不自动恢复）**
+```text
+合盖后：会睡眠
+原因：已触发温度保护并锁定关闭（当前热压力：nominal），不自动恢复（thermal）
+下一步：确认设备已降温后运行 lid-awake enable 重新开启
+电源：AC 供电 · 电量 90% · 盒盖：打开 · 外接屏：无
+生效条件：未开启（配置：仅接电源（--on ac））
+合盖熄屏：1 分钟后熄屏（未激活：当前会睡眠）
+合盖锁屏：开启（未激活：当前会睡眠）
+保活任务：无
+温度保护：已触发并锁定（当前热压力：nominal；仍保持关闭且不自动恢复，请运行 lid-awake enable 解除）
+```
+
+> 当 daemon 不可达时，`status` 仍应直接读取本机只读系统状态（`pmset -g`、`pmset -g batt`、`ioreg`、外接屏状态、`sysadminctl -screenLock status`、`notifyutil -g com.apple.system.thermalpressurelevel`），以 `daemon-stopped` 呈现，并返回退出码 `3`（`--json` 输出有效 JSON 后返回退出码 `3`，方便脚本判断服务不可用同时拿到诊断信息）。
 
 ##### JSON 输出规范（`lid-awake status --json`）
 
@@ -587,10 +613,10 @@ lid-awake config <get|set> [key] [value]
   "guardrails": {
     "low_battery_paused": false,
     "thermal": {
-      "supported": false,
+      "supported": true,
       "active": false,
       "pressure": "nominal",
-      "note": "MVP 不含温度保护（预留 v1.1）"
+      "note": "已启用（heavy 及以上触发保护并锁定，不自动恢复）"
     }
   }
 }
@@ -643,17 +669,22 @@ lid-awake config <get|set> [key] [value]
   - `policy.display_sleep`：整数 `0..180` | `null`（`null` 表示未覆盖，继承全局 `desired.display_sleep`）。
   - `policy.lock_on_lid_close`：布尔值 | `null`（`null` 表示未覆盖，继承全局 `desired.lock_on_lid_close`）。
   - `policy` 键始终为对象（不省略、不为 `null`），确保旧客户端忽略未知字段向后兼容、新客户端可直接稳定读取。
-- **`effective.reason` 枚举值**：`"on-battery"` | `"low-battery"` | `"expired"` | `"daemon-stopped"` | `"config-drift"` | `null`（仅归因系统防睡状态，不因单次锁屏或 `displaysleep` 告警改变 `will_sleep_on_lid_close`）。
+- **`effective.reason` 枚举值**：`"thermal"` | `"on-battery"` | `"low-battery"` | `"expired"` | `"daemon-stopped"` | `"config-drift"` | `null`（仅归因系统防睡状态，不因单次锁屏或 `displaysleep` 告警改变 `will_sleep_on_lid_close`）。
 - **`actual.state_loaded`**：布尔值（FileVault 登录前为 `false`）。
 - **`actual.power_source`**：`"ac"` | `"battery"` | `"unknown"`。
 - **`actual.lid_state`**：`"open"` | `"closed"` | `"unknown"`。
-- **`actual.thermal_pressure`**：`"nominal"` | `"moderate"` | `"heavy"` | `"trapping"` | `"sleeping"` | `"unknown"`。
+- **`actual.thermal_pressure`**：`"nominal"` | `"moderate"` | `"heavy"` | `"trapping"` | `"sleeping"` | `"unknown"`（通过 `notifyutil -g com.apple.system.thermalpressurelevel` 实时读取；探测失败或超时安全降级为 `"unknown"`）。
+- **`guardrails.thermal`**：
+  - `supported`：固定为 `true`（无论 daemon 在线或离线，`CGO_ENABLED=0` 构建下真实可用）。
+  - `active`：布尔值，`true` 表示温度护栏已触发并处于锁定态（即使温度回落也保持 `true`，直至显式解除）；离线模式或未触发时为 `false`。
+  - `pressure`：与 `actual.thermal_pressure` 一致的实时探测等级（`"nominal"`..`"sleeping"` 或 `"unknown"`）。
+  - `note`：人类可读状态说明（区分正常未触发、探测降级 `unknown`、已触发锁定且当前仍过热、已触发锁定但温度已回落、以及 daemon 离线模式）。
 
 ### 3.4 终端输出与告警约定
 
 - 人类可读文本输出先用结论首行回答命令/状态结果，状态标记使用 `✓`（成功）或 `!`（需留意），并保持字段和值对齐的样式。
 - 不使用 ANSI 转义序列；在非 TTY/管道以及设置 `NO_COLOR` 时不得产生颜色污染。
-- 所有非阻塞告警，包括系统设置改动/读取失败、锁屏回退/失败、SleepDisabled 漂移重施加失败、低电量暂停、仍有活跃租约及 Homebrew/Gatekeeper 提示，均写入 `stderr`。
+- 所有非阻塞告警，包括系统设置改动/读取失败、锁屏回退/失败、SleepDisabled 漂移重施加失败、低电量暂停、温度护栏触发锁定或热压力探测失败降级、仍有活跃租约及 Homebrew/Gatekeeper 提示，均写入 `stderr`。
 - `--json` 模式必须为纯 JSON：`stdout` 仅包含 JSON，`stderr` 不输出告警文本；退出码语义保持不变。
 - 状态/告警提示仅为「状态提醒」，不取代命令结果，不得改变各命令退出码。
 
@@ -679,7 +710,7 @@ lid-awake config <get|set> [key] [value]
      - 若 `daemon.json` 不存在或缺少 `original_display_sleep`（例如从旧 MVP 升级未重装）：跳过盲目覆盖。该字段可能表示旧状态或未记录快照，不应断言当前 displaysleep 读取失败；应提示「无法自动确认原始值，卸载可能无法还原；如需调整请手动执行 `sudo pmset -a displaysleep <分钟>`」，继续执行后续卸载步骤。
   3. 执行 `launchctl bootout system/com.lid-awake.daemon` 停止并卸载后台服务（若未加载则继续）。
   4. 删除 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`、`/var/run/lid-awake.sock`、`/var/db/lid-awake/daemon.json`（及空目录 `/var/db/lid-awake`），以及该管理员用户家目录下的 `~/.lid-awake/state.json`（及空目录 `~/.lid-awake`）。
-  5. 输出卸载完成确认（明确说明已恢复默认合盖睡眠与原始 `displaysleep` 设置）。
+  5. 输出卸载完成确认（明确说明已恢复默认合盖睡眠与原始 `displaysleep` 设置）。即使卸载前处于温度护栏锁定态，上述固定顺序与还原行为完全不变。
 
 #### 3.3.7 `lid-awake version` 与 `lid-awake upgrade [tag]`
 
@@ -875,7 +906,7 @@ trigger_lock_on_lid_close   = want_awake
 
 **正交隔离原则**：
 - `policy_active` 与 `has_active_leases` 保持正交隔离：`run` 租约及其策略覆盖仅存内存，绝不修改 `state.json` 任何字段；租约退出、被 `lease stop` 停止或 UDS EOF 断开时随租约立即回收并触发 `Reconcile`（若合并后的 `effective_display_sleep` 发生变化：变为新的正整数时立即调用 `pmset -a displaysleep <新值>`，变为 `0` 时立即还原 `pre_override_display_sleep`）。
-- 低电量滞回护栏（`state.MinBattery`）与未来温度护栏始终**全局生效**，不可由单个租约覆盖。
+- 低电量滞回护栏（`state.MinBattery`）与温度护栏（`heavy` 及以上锁定关闭）始终**全局生效**，不可由单个租约覆盖。
 - 系统防睡（`disablesleep`）与显示睡眠（`displaysleep`）、锁屏（`SACLockScreenImmediate`）**互不阻塞**：即使 `displaysleep` 设置失败或锁屏失败，也不应撤销 `disablesleep 1`（防止意外睡眠中断正在进行的后台任务）；反之，一旦 `want_awake` 变为 `false`，必须同时撤销 `disablesleep` 与 `displaysleep` 覆写。
 
 ### 4.2 安全护栏细则
@@ -912,9 +943,38 @@ trigger_lock_on_lid_close   = want_awake
 - 盒盖打开或合上**不改变** `want_awake` 判定（开盖时保持当前 `disablesleep` 与持久策略）。
 - 盒盖状态用于驱动合盖自动熄屏（`displaysleep` 覆写/还原）与合盖自动锁屏（`open → closed` 边沿触发），详见 4.5 节。
 
-#### 5. 温度护栏（预留扩展点）
-- MVP：`evalThermalGuardrail` 恒返回通过；`status --json` 中 `guardrails.thermal.supported = false`。
-- v1.1 约定：读取 macOS 原生 Thermal Pressure 等级；达到 `heavy` 及以上时立即还原 `displaysleep` 并置 `disablesleep 0` 且锁定，**不自动恢复**（即使温度下降也保持关闭，需用户再次显式 `enable`）。
+#### 5. 温度护栏（v1.1，全局生效，纯命令 `CGO_ENABLED=0` 探测）
+
+- **探测来源与构建约束**：
+  - 官方 Release 支持 macOS 原生构建（`CGO_ENABLED=1`）与 Ubuntu 交叉编译 fallback（`CGO_ENABLED=0`，见 §8 与 `.github/workflows/release.yml`）。温度探测与事件监听**不得依赖 `darwin && cgo`**，确保 macOS 原生构建、Ubuntu fallback 交叉编译、Homebrew 包与本地纯 Go 构建走同一条真实主路径。
+  - **主探测命令**：`MacSystemProbe.Snapshot` 以独立短超时（默认 `2s`）执行 macOS 原生系统工具 `notifyutil -g com.apple.system.thermalpressurelevel`，读取 `notifyd(8)` 维护的 `kOSThermalNotificationPressureLevelName` 状态值（**不采用摄氏度阈值或 `pmset -g therm`**）。
+  - **实时事件监听**：Daemon 通过纯 Go `ThermalEventWatcher`（`//go:build darwin`，无 `cgo` 依赖）运行 `notifyutil -w com.apple.system.thermalpressurelevel`，在热压力等级切换时立即触发 `Reconcile`；若子进程异常退出则按退避重试，并由 30 秒周期巡检与 1.5 秒盒盖轻轮询兜底。
+  - **macOS 原生 `OSThermalPressureLevel` 数值映射**（对齐 `<libkern/OSThermalNotification.h>`）：
+
+| `notifyutil` 状态值 | macOS 常量 | 规格枚举 (`ThermalPressure`) | 是否触发护栏 |
+|---|---|---|---|
+| `0` | `kOSThermalPressureLevelNominal` | `nominal` | 否 |
+| `1` | `kOSThermalPressureLevelModerate` | `moderate` | 否 |
+| `2` | `kOSThermalPressureLevelHeavy` | `heavy` | **是（触发并锁定）** |
+| `3` | `kOSThermalPressureLevelTrapping` | `trapping` | **是（触发并锁定）** |
+| `4` | `kOSThermalPressureLevelSleeping` | `sleeping` | **是（触发并锁定）** |
+| 其他整数 / 格式非法 / 缺失键 / 命令失败 / 超时 | — | `unknown` | fail-safe：未锁定时不误触发；已锁定时不解除锁定 |
+
+- **触发、锁定与不自动恢复语义**：
+  - 仅在存在防睡需求（`demand_awake == true`，含持久策略或任意活跃 `run` 租约）或已处于锁定态（`thermal_locked == true`）时参与阻断判定；若系统处于未开启且无活跃租约的空闲态，热压力瞬时升高后回落不会提前锁死未来操作。
+  - 一旦 `demand_awake == true` 且实时热压力达到 `heavy` 及以上（`heavy` / `trapping` / `sleeping`）：
+    1. 置 `thermal_locked = true`，并记录触发时的热压力等级 `thermal_tripped_pressure`。
+    2. 立即关闭并持久化持久策略：`state.Enabled = false`、`state.ExpiresAt = null`、`state.UpdatedAt = now`（保留 `on`、`min_battery`、`display_sleep`、`lock_on_lid_close` 配置），写入 `state.json`（与 4.2.3 定时过期一致，确保即使 daemon 重启或整机重启也绝不自动恢复）；清除 `last_expired_at` 与 `drift_detected`。
+    3. `evalThermalGuardrail` 返回不通过（`reason = "thermal"`），`want_awake` 变为 `false` → daemon 立即还原 `displaysleep` 并执行 `pmset -a disablesleep 0`。
+  - **不自动恢复**：只要 `thermal_locked == true`，即使后续热压力降至 `moderate` / `nominal`（或探测降级 `unknown`），`evalThermalGuardrail` 仍恒返回不通过，`want_awake` 保持 `false`，`guardrails.thermal.active` 保持 `true`，`effective.reason` 保持 `"thermal"`。
+  - **全局生效不可被 `run` 覆盖**：温度锁定期间，已有活跃 `run` 租约与新发起的 `run` 租约（无论是否携带 `--on battery` / `--display-sleep` / `--lock-on-lid-close`）均无法使 `want_awake` 变为 `true`，与低电量护栏同级。
+  - **解锁路径**：
+    - 用户待设备降温后显式执行 `lid-awake enable`（详见 3.3.1）：清除 `thermal_locked` 并重新评估实时热压力（若此时仍 `>= heavy` 则立即再次触发并锁定）。
+    - 若当前无活跃 `run` 租约，用户显式执行 `lid-awake disable`（详见 3.3.2）可确认关闭并清除内存锁定态（保持 `enabled = false`）；若有活跃 `run` 租约，`disable` 不解除锁定。
+    - `config set` 绝不解除锁定。
+- **失败降级（Fail-Safe）**：
+  - `notifyutil` 执行失败、超时或输出无法解析时，`actual.thermal_pressure` 与 `guardrails.thermal.pressure` 均为 `"unknown"`，且不阻断 `pmset -g batt` / `ioreg` 等其他快照字段读取。
+  - 未锁定时 `unknown` 不误触发锁定（避免单次探针抖动永久阻断保活）；已锁定时 `unknown` 绝不解除锁定。
 
 ### 4.3 对账（Reconcile）与漂移自愈（`config-drift`）
 
@@ -925,7 +985,8 @@ trigger_lock_on_lid_close   = want_awake
 4. `expires_at` 定时器触发时。
 5. 系统电源/电量变化通知（macOS IOKit 电源事件回调）触发时。
 6. 盒盖状态变化通知（`LidEventWatcher`）及合盖防抖定时器到期时。
-7. 周期性巡检定时器（建议每 30 秒），用于兜底捕获外部手动执行 `pmset` 或系统更新造成的 `disablesleep` / `displaysleep` 漂移、以及外接显示器热插拔状态变化。
+7. 系统热压力等级变化通知（`ThermalEventWatcher`，纯 Go `notifyutil -w com.apple.system.thermalpressurelevel`）触发时。
+8. 周期性巡检定时器（建议每 30 秒），用于兜底捕获外部手动执行 `pmset` 或系统更新造成的 `disablesleep` / `displaysleep` 漂移、热压力变化以及外接显示器热插拔状态变化。
 
 **漂移检测与自愈**：
 - **系统睡眠（`disablesleep`）漂移**：
@@ -934,22 +995,23 @@ trigger_lock_on_lid_close   = want_awake
     - 若此前 daemon 已处于生效态（非首次施加），标记 `drift_detected = true` 并记录 `last_drift_at = now`（归因 `config-drift`）。
     - 自动调用 `powerController.SetSleepDisabled(true)` 重新施加。
     - 若重施加成功，`actual.sleep_disabled` 恢复为 `true`，`effective.drift_detected` 保留提示（直到下次状态切换或显式 `disable`）；若重施加失败，`effective.awake = false` 且 `effective.reason = "config-drift"`。
-  - 若 `want_awake == false && actualSleepDisabled`：
-    - 调用 `powerController.SetSleepDisabled(false)` 恢复默认睡眠。
+  - 若 `want_awake == false && actualSleepDisabled`（含温度护栏锁定态下被外部手动置回 `disablesleep 1` 的场景）：
+    - 调用 `powerController.SetSleepDisabled(false)` 恢复默认睡眠，并确保不残留 `displaysleep` 覆写。
 - **显示睡眠（`displaysleep`）漂移与目标切换**：
   - 仅在 `want_display_sleep_override == true` 且已处于覆写态（`effective.display_sleep.managed == true`）时：检查当前 `pmset -g` 的 `displaysleep` 是否等于当前合并后的 `effective_display_sleep`。若因租约增减或全局 `config set` 导致目标值变化，立即调用 `pmset -a displaysleep <effective_display_sleep>` 切换（不误标为外部漂移）；若目标值未变而被外部修改（如用户或系统更新改写），标记 `effective.display_sleep.drift_detected = true` 并自动重新执行 `pmset -a displaysleep <effective_display_sleep>`。
   - 在 `want_display_sleep_override == false` 时，若检测到 `display_sleep_override_active == true`（含上次 daemon 异常崩溃遗留），自动还原至保存的 `pre_override_display_sleep` 并清除覆写标记。
-- **不变量**：在 `want_awake == false` 时，系统绝不应残留 `SleepDisabled == 1`，也不应残留由 `lid-awake` 施加的 `displaysleep` 覆写。
+- **不变量**：在 `want_awake == false`（含温度护栏锁定态）时，系统绝不应残留 `SleepDisabled == 1`，也不应残留由 `lid-awake` 施加的 `displaysleep` 覆写。
 
 ### 4.4 `effective.reason` 判定优先级
 
 当无法满足防睡需求或存在异常时，按以下优先级返回唯一主因：
 
 1. `daemon-stopped`（客户端无法连接 daemon）
-2. `expired`（持久策略刚因定时到期且无活跃租约）
-3. `on-battery`（存在防睡需求，合并后有效供电策略 `effective_on == "ac"` 且当前电池供电，或 `power_source == "unknown"`）
-4. `low-battery`（存在防睡需求，合并后有效供电策略 `effective_on == "battery"` 且触发全局低电量滞回暂停）
-5. `config-drift`（存在防睡需求、护栏通过，但重施加 `disablesleep 1` 失败或检测到外部漂移）
+2. `thermal`（温度护栏已触发并锁定关闭，优先于其他运行期护栏与过期状态）
+3. `expired`（持久策略刚因定时到期且无活跃租约）
+4. `on-battery`（存在防睡需求，合并后有效供电策略 `effective_on == "ac"` 且当前电池供电，或 `power_source == "unknown"`）
+5. `low-battery`（存在防睡需求，合并后有效供电策略 `effective_on == "battery"` 且触发全局低电量滞回暂停）
+6. `config-drift`（存在防睡需求、护栏通过，但重施加 `disablesleep 1` 失败或检测到外部漂移）
 
 ---
 
@@ -1150,6 +1212,7 @@ trigger_lock_on_lid_close   = want_awake
 - **不落盘内容**：
   - `run` 活跃租约及其租约级策略覆盖（`policy`、`owner_uid` 等，随进程与连接消亡，不跨重启、不修改 `state.json`）。
   - `low_battery_paused` 运行态（重启后根据实时电量重新评估）。
+  - `thermal_locked` 内存锁定运行态（触发温度护栏时持久 `state.Enabled` 已同步置 `false` 落盘，因此重启后不会自动恢复）。
   - 合盖防抖定时器与锁屏冷却运行态（重启后重新初始化）。
 - **旧版 `state.json` 向后兼容（关键实现约束）**：
   - 既有 MVP 生成的 `state.json`（`schema_version: 1`）不含 `display_sleep` 与 `lock_on_lid_close` 字段。
@@ -1272,7 +1335,7 @@ trigger_lock_on_lid_close   = want_awake
      - **统一发布（`release`）**：依赖 `[build-macos, build-ubuntu]`，仅在至少一条构建路径成功时下载对应产物并创建 GitHub Release；两条构建路径均失败时跳过发布，不得发布空 Release。两条路径产出相同的资产命名（`lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`），并通过工作流 artifact 传递构建路径标记。
    - **双路径功能差异与降级契约**：
      - **macOS 原生构建（`CGO_ENABLED=1`）**：启用 `SACLockScreenImmediate` 锁屏主路径（失败时仍按 §4.5.4 自动回退 `pmset displaysleepnow`）以及 IOKit 合盖/电源实时事件监听（保留 §4.5.1 轻轮询兜底）。
-     - **Ubuntu 交叉编译（`CGO_ENABLED=0`，fallback）**：仅链接 `lock_other.go` / `lid_watch_other.go` / `power_watch_other.go` 占位实现；`SACLockScreenImmediate` 不可用，合盖锁屏按 §4.5.4 自动回退至 `pmset displaysleepnow` 并依赖系统锁屏密码策略；合盖与电源 IOKit 事件监听退化为 Noop，由 §4.5.1 的定时轻轮询与周期状态巡检兜底。**降级契约底线：无论采用哪条构建路径，核心 `pmset -a disablesleep 1/0` 防睡保活、租约管理、低电量护栏与 `displaysleep` 控屏能力均必须保持完整可用、不受影响**。
+     - **Ubuntu 交叉编译（`CGO_ENABLED=0`，fallback）**：仅链接 `lock_other.go` / `lid_watch_other.go` / `power_watch_other.go` 占位实现；`SACLockScreenImmediate` 不可用，合盖锁屏按 §4.5.4 自动回退至 `pmset displaysleepnow` 并依赖系统锁屏密码策略；合盖与电源 IOKit 事件监听退化为 Noop，由 §4.5.1 的定时轻轮询与周期状态巡检兜底。**降级契约底线：无论采用哪条构建路径，核心 `pmset -a disablesleep 1/0` 防睡保活、租约管理、低电量护栏、温度护栏（纯命令 `notifyutil` 探测与监听）与 `displaysleep` 控屏能力均必须保持完整可用、不受影响**。
      - **Release Notes 构建来源标明**：每次发布自动生成的 Release Notes 必须明确标明本次产物由哪条路径构建（`macOS 原生` 或 `Ubuntu 交叉编译（fallback）`），并在 fallback 构建时提示用户在「系统设置 → 锁定屏幕」核对密码锁定策略。
    - **macOS Deployment Target 与签名约定**：
      - macOS 原生构建显式指定 `MACOSX_DEPLOYMENT_TARGET=12.0`：结合 `go.mod` 中 `go 1.24`（最低支持 macOS 11）与 `internal/sys/lid_watch_darwin.go` 使用的 macOS 12.0 常量 `kIOMainPortDefault`，将最低系统兼容目标锁定在 macOS 12（Monterey），避免 runner 上高版本 Xcode SDK 导致旧版 macOS 无法加载二进制。
@@ -1382,6 +1445,12 @@ type LidEventWatcher interface {
     Watch(ctx context.Context) <-chan struct{}
 }
 
+// ThermalEventWatcher emits notifications when macOS Thermal Pressure level changes
+// (pure Go via `notifyutil -w com.apple.system.thermalpressurelevel`, CGO_ENABLED=0 compatible).
+type ThermalEventWatcher interface {
+    Watch(ctx context.Context) <-chan struct{}
+}
+
 // ReleaseSource queries release metadata (latest or by tag) from GitHub Releases.
 type ReleaseSource interface {
     LatestRelease(ctx context.Context) (Release, error)
@@ -1414,6 +1483,12 @@ type DaemonChecker interface {
      - `enabled` × `on (ac/battery)` × `power_source (ac/battery)` × `active_leases (0/1/N)` × `expires_at (nil/未过期/已过期)`。
      - 低电量滞回边界：默认 20%/25% 下测试 `21% → 20% → 19%（停）→ 20%（仍停）→ 24%（仍停）→ 25%（恢复）`；自定义阈值 `min_battery = 95` 时验证恢复阈值封顶 `100%`；插电后立即解除低电量暂停。
      - 漂移检测与自愈：`want_awake=true` 且 mock `GetSleepDisabled()` 返回 `false` 时，验证自动重新调用 `SetSleepDisabled(true)` 并标记 `config-drift`。
+     - **温度护栏全矩阵测试（v1.1 新增必测）**：
+       - 等级映射边界：`nominal` / `moderate` 放行；`heavy` / `trapping` / `sleeping` 立即触发并锁定（还原 `displaysleep`、置 `disablesleep 0`、持久 `enabled=false` 且清空 `expires_at`）；`unknown` 在未锁定时安全放行、在已锁定时保持锁定不解除。
+       - 锁定与不自动恢复：`heavy` 触发后，热压力回落至 `moderate` / `nominal` 仍保持 `want_awake=false`、`guardrails.thermal.active=true`、`effective.reason="thermal"`；外部在锁定期间将 `SleepDisabled` 改为 `1` 时对账压回 `0`；`config set` 不解除锁定。
+       - 解锁边界：降温后显式 `enable` 解除锁定并恢复保活；仍处于 `heavy` 及以上时 `enable` 立即重新触发锁定；无活跃租约时 `disable` 清除内存锁定态，有活跃租约时 `disable` 不解除锁定。
+       - 全局不可绕过：已有活跃 `run` 租约与锁定期间新发起的 `run` 租约（含 `--on battery`、`--display-sleep`、`--lock-on-lid-close` 覆盖）均被温度护栏阻断。
+       - `status --json` 契约与纯净性：`guardrails.thermal.supported=true`、6 个顶层键及退出码不变、`--json` 模式下 `stderr == ""`。
      - `run` 不干扰持久策略测试：在已 `enable`（无 `--for` 与带 `--for` 两种场景）状态下申请并释放一个或多个 `run` 租约，断言 `state.json` 全部持久字段均未被修改，且租约释放后持久策略仍按原状态生效。
    - **合盖自动熄屏与锁屏状态机测试（新增必测矩阵）**：
      - **默认行为**：`display_sleep=1`、`lock_on_lid_close=true`、`want_awake=true`、无外接屏：`open → closed` 经过 `1.5s` 防抖窗口后，断言调用 `SetDisplaySleepAll(1)` 与 `LockImmediate(uid)`；`closed → open` 后断言调用 `RestoreDisplaySleepProfile(preOverride)`，且不改写 `disablesleep`。
@@ -1495,12 +1570,13 @@ type DaemonChecker interface {
      - `ioreg -r -k AppleClamshellState`（合盖 `Yes`、开盖 `No`、异常格式）
      - `sysadminctl -screenLock status`（真实 stderr 样本：`screenLock delay is immediate`、`screenLock delay is 5 seconds`、`screenLock delay is 60 seconds`、`screenLock is off`、空输出/未知格式）
      - `system_profiler SPDisplaysDataType -json`（仅内置 Liquid Retina 屏、内置屏 + 外接 4K 显示器、空/畸形 JSON）
+     - `notifyutil -g com.apple.system.thermalpressurelevel`（`0=nominal`、`1=moderate`、`2=heavy`、`3=trapping`、`4=sleeping`、越界整数、错误键名、空输出、命令失败/超时降级 `unknown`）
 
 3. **macOS 集成测试（`//go:build darwin && integration`）**：
    - 使用 build tag 隔离，在真实 Apple Silicon macOS 环境手动或专用 runner 执行：
      - `pmset -a disablesleep 1/0` 与 `pmset -a/-c/-b displaysleep` 实际读写与还原。
      - `dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login")` + `dlsym("SACLockScreenImmediate")` 符号解析链路验证（验证框架可加载且符号非空；实际触发锁屏动作通过显式环境变量门控如 `LID_AWAKE_TEST_REAL_LOCK=1` 在人工验证时开启，避免无人值守 runner 意外锁死会话）。
-     - `sysadminctl -screenLock status` 与 `system_profiler SPDisplaysDataType -json` 真实系统输出解析。
+     - `sysadminctl -screenLock status`、`system_profiler SPDisplaysDataType -json` 与 `notifyutil -g com.apple.system.thermalpressurelevel` 真实系统输出解析。
      - UDS `LOCAL_PEERCRED` 真实鉴权校验。
      - `run` 前台 `SIGHUP` 与 `--detach` 脱离控制终端集成测试，以及带租约级策略覆盖的 `run --detach --on battery --display-sleep 0 -- <cmd>` → `lease list --json` → `lease stop <lease_id>` 端到端闭环（验证真实 `LOCAL_PEERCRED`、wrapper/子进程终止、租约与策略回收且 `state.json` 未被修改）。
      - LaunchDaemon `install` → `config set` / `enable` / `status` → `uninstall` 端到端闭环，验证卸载后 `SleepDisabled == 0`、`displaysleep` 恢复为安装前原值且无残留 plist / `daemon.json` / `state.json` / socket。
@@ -1515,7 +1591,7 @@ type DaemonChecker interface {
 | **v1.1** | `run` 租约管理（`lease list` / `lease stop`） | 已实现（规格已纳入本基线） | 提供活跃租约一等查询与按 `lease_id` 停止入口（含 `LOCAL_PEERCRED` 归属校验与 wrapper/子进程终止），见 3.3.8 节与 6 节 |
 | **v1.1** | `run` 租约级策略覆盖 | 已实现（规格已纳入本基线） | 允许单次 `run` 在 `--` 前通过 `--on` / `--display-sleep` / `--lock-on-lid-close` 临时覆盖全局策略，按“更激进”规则与全局/多租约统一求值并在结束/EOF 时回收，见 3.3.4 节与 4.1 节 |
 | **v1.1** | `upgrade` 自更新（对接 GitHub Release） | 已规划（规格已纳入本基线） | 对接 `fimreal/lid-awake` GitHub Release（`darwin_arm64.tar.gz` + `SHA256SUMS`），支持 latest / 指定 tag 升降级、SHA256 校验、原子替换与 `.bak` 备份，见 3.3.7 节 |
-| **v1.1** | 温度护栏 | 待实现 | 接入 macOS 原生 Thermal Pressure（`Heavy` 及以上还原 `displaysleep` 并置 `disablesleep 0` 且不自动恢复），复用预留的状态机扩展点与 `status --json` 字段 |
+| **v1.1** | 温度护栏 | 已实现（规格已纳入本基线） | 通过纯命令 `notifyutil -g/-w com.apple.system.thermalpressurelevel`（`CGO_ENABLED=0` 完整可用）接入 macOS 原生 Thermal Pressure，`heavy` 及以上还原 `displaysleep` 并置 `disablesleep 0`、关闭持久策略并锁定不自动恢复，全局生效不可被 `run` 覆盖，见 3.3.5 节与 4.2.5 节 |
 | **v2** | `reset` 命令 | 远期规划 | 恢复全部默认配置并清理持久策略 |
 | **v2** | 菜单栏 GUI | 远期规划 | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
 | **v2** | Apple Developer ID 签名与 Notarization | 远期规划 | 为 GitHub Release 产物补齐 Apple Developer ID 正式签名与 Notarization 公证，消除首次运行 Gatekeeper 拦截 |
@@ -1560,15 +1636,15 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 ### 11.4 国际化输出范围与不变契约
 
 **纳入多语言切换的范围（五变体完整覆盖）**：
-- 根命令与全部子命令 help 文案（`help` / `--help` / `-h` / `enable` / `disable` / `run` / `lease` / `status` / `config` / `install` / `uninstall` / `version` / `upgrade` / `update` / `reset` / `daemon`），各语言均保留三条强制语义提示（`--for` 不传一直生效直到 `disable`、`run` 不能带 `--for`、当前版本不含温度保护）以及 `--on battery`（插电与电池供电都生效）的明确说明。
-- 面向人类的文本输出：`status` 完整文本输出（合盖结论、到期与剩余时长、原因与下一步、FileVault 提示、电源/电量/盒盖/外接屏、生效条件与租约电池覆盖提示、合盖熄屏/锁屏状态与漂移/回退细节、活跃租约明细、温度保护声明及 `stderr` 运行告警）、`enable` / `disable` / `run`（含 `--detach` 摘要与护栏警告）/ `lease list` / `lease stop` / `config get` / `config set` / `install` / `uninstall` / `upgrade`（含 `update` 别名）/ `reset`。
+- 根命令与全部子命令 help 文案（`help` / `--help` / `-h` / `enable` / `disable` / `run` / `lease` / `status` / `config` / `install` / `uninstall` / `version` / `upgrade` / `update` / `reset` / `daemon`），各语言均保留三条强制语义提示（`--for` 不传一直生效直到 `disable`、`run` 不能带 `--for`、温度护栏在 `heavy` 及以上自动关闭并锁定且不自动恢复）以及 `--on battery`（插电与电池供电都生效）的明确说明。
+- 面向人类的文本输出：`status` 完整文本输出（合盖结论、到期与剩余时长、原因与下一步、FileVault 提示、电源/电量/盒盖/外接屏、生效条件与租约电池覆盖提示、合盖熄屏/锁屏状态与漂移/回退细节、活跃租约明细、温度护栏实时热压力与锁定状态及 `stderr` 运行告警）、`enable` / `disable` / `run`（含 `--detach` 摘要与护栏警告）/ `lease list` / `lease stop` / `config get` / `config set` / `install` / `uninstall` / `upgrade`（含 `update` 别名）/ `reset`。
 - 全部 CLI 参数校验错误、daemon 不可达提示、IPC 鉴权/归属/不存在错误与运行时错误提示。
 
 **保持不变的机器契约与安全边界**：
 - `lid-awake status --json` 保持 `schema_version: 1`、严格 6 个顶层键与既有字段名/枚举值不变，`stderr` 保持为空。
 - `lid-awake lease list --json` 保持既有 JSON schema 与纯 JSON 输出不变。
 - CLI 命令名、flag 名、配置键名、退出码（`0/1/2/3` 及 `run` 子进程退出码透传）、`--detach` 日志首行机器元数据头（`lease_id=...`）、`version` 输出以及 daemon 日志与核心状态机行为保持不变。
-- 安全护栏（默认 `--on ac`、低电量滞回保护、`LOCAL_PEERCRED` 租约归属校验、禁止提权执行任意命令）不受语言切换影响。
+- 安全护栏（默认 `--on ac`、低电量滞回保护、温度护栏、`LOCAL_PEERCRED` 租约归属校验、禁止提权执行任意命令）不受语言切换影响。
 
 ### 11.5 安全与隐私边界
 

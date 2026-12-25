@@ -59,7 +59,7 @@ var helpBundles = map[Language]helpBundle{
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖保活期间默认自动熄屏（1 分钟）并锁屏，可通过 config set display-sleep / lock-on-lid-close 调整或关闭。
-  - 当前版本不含温度保护（MVP 不提供温度护栏）。
+  - 温度护栏：热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定（不自动恢复，需降温后重新 enable）。
   - 使用 "lid-awake help <command>" 或 "lid-awake <command> --help" 查看子命令详情。
 `,
 		enable: `lid-awake enable [flags]
@@ -85,7 +85,7 @@ Flags:
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖熄屏与锁屏默认开启，可通过 lid-awake config set display-sleep / lock-on-lid-close 调整或关闭。
-  - 当前版本不含温度保护。
+  - 温度护栏：热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定（不自动恢复，需降温后重新 enable）；仍请保持设备通风良好。
 `,
 		disable: `lid-awake disable
 
@@ -100,7 +100,7 @@ Flags:
 
 说明:
   - 若当前仍有活跃的 run 保活任务，任务结束前仍由租约维持防睡，结束后恢复睡眠。
-  - 当前版本不含温度保护。
+  - 若当前无活跃 run 租约且处于温度护栏锁定态，disable 会清除内存锁定态（保持关闭）。
 `,
 		run: `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
@@ -127,9 +127,9 @@ Flags:
 说明:
   - run 仅申请内存临时租约，不修改 ~/.lid-awake/state.json 中的持久策略（--for 不传 = 一直生效直到 disable）。
   - run 不能带 --for（误带返回退出码 2），定时保活请使用 enable --for。
-  - 低电量护栏（min-battery）始终全局生效；未传租约级 flag 时继承全局配置。
+  - 低电量护栏（min-battery）与温度护栏（heavy 及以上锁定关闭）始终全局生效，不可通过 run 租约覆盖；未传租约级 flag 时继承全局配置。
   - 活跃租约可通过 lid-awake lease list 查看、lid-awake lease stop <lease_id> 停止。
-  - 当前版本不含温度保护。
+  - 温度护栏触发后不自动恢复，需待设备降温后重新运行 lid-awake enable。
 `,
 		lease: `lid-awake lease <list|stop> [args...]
 
@@ -163,7 +163,7 @@ Flags:
   lid-awake status --json
 
 说明:
-  - 当前版本不含温度保护。
+  - 展示实时系统热压力等级与温度护栏状态（heavy 及以上触发锁定保护，不自动恢复）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -187,7 +187,7 @@ Flags:
   lid-awake config set lock-on-lid-close off
 
 说明:
-  - 当前版本不含温度保护。
+  - 修改配置不会解除已触发的温度护栏锁定态（需待设备降温后运行 lid-awake enable）。
 `,
 		install: `sudo lid-awake install
 
@@ -201,7 +201,7 @@ Flags:
 
 说明:
   - 仅支持 Apple Silicon macOS，需管理员权限（sudo），默认处于关闭状态（enabled=false；display-sleep=1、lock-on-lid-close=on）。
-  - 当前版本不含温度保护。
+  - 内置温度护栏（热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定，不自动恢复）。
 `,
 		uninstall: `sudo lid-awake uninstall
 
@@ -295,7 +295,7 @@ Flags:
   - --for 不傳 = 一直生效直到 disable。
   - run 不能帶 --for，定時保活請使用 enable --for；單次任務如需暫時覆寫供電/熄屏/鎖屏策略，可在 run -- 前傳 --on / --display-sleep / --lock-on-lid-close。
   - 合蓋保活期間預設自動熄屏（1 分鐘）並鎖屏，可透過 config set display-sleep / lock-on-lid-close 調整或關閉。
-  - 目前版本不含溫度保護（MVP 不提供溫度護欄）。
+  - 溫度護欄：熱壓力達到 heavy 及以上自動關閉防睡、還原 displaysleep 並鎖定（不自動恢復，需降溫後重新 enable）。
   - 使用 "lid-awake help <command>" 或 "lid-awake <command> --help" 查看子命令詳情。
 `,
 		enable: `lid-awake enable [flags]
@@ -321,7 +321,7 @@ Flags:
   - --for 不傳 = 一直生效直到 disable。
   - run 不能帶 --for，定時保活請使用 enable --for；單次任務如需暫時覆寫供電/熄屏/鎖屏策略，可在 run -- 前傳 --on / --display-sleep / --lock-on-lid-close。
   - 合蓋熄屏與鎖屏預設開啟，可透過 lid-awake config set display-sleep / lock-on-lid-close 調整或關閉。
-  - 目前版本不含溫度保護。
+  - 溫度護欄：熱壓力達到 heavy 及以上自動關閉防睡、還原 displaysleep 並鎖定（不自動恢復，需降溫後重新 enable）；仍請保持裝置通風良好。
 `,
 		disable: `lid-awake disable
 
@@ -336,7 +336,7 @@ Flags:
 
 說明:
   - 若目前仍有活躍的 run 保活任務，任務結束前仍由租約維持防睡，結束後恢復睡眠。
-  - 目前版本不含溫度保護。
+  - 若目前無活躍 run 租約且處於溫度護欄鎖定態，disable 會清除記憶體鎖定態（保持關閉）。
 `,
 		run: `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
@@ -363,9 +363,9 @@ Flags:
 說明:
   - run 僅申請記憶體暫時租約，不修改 ~/.lid-awake/state.json 中的持久策略（--for 不傳 = 一直生效直到 disable）。
   - run 不能帶 --for（誤帶傳回退出碼 2），定時保活請使用 enable --for。
-  - 低電量護欄（min-battery）始終全域生效；未傳租約級 flag 時繼承全域設定。
+  - 低電量護欄（min-battery）與溫度護欄（heavy 及以上鎖定關閉）始終全域生效，不可透過 run 租約覆寫；未傳租約級 flag 時繼承全域設定。
   - 活躍租約可透過 lid-awake lease list 查看、lid-awake lease stop <lease_id> 停止。
-  - 目前版本不含溫度保護。
+  - 溫度護欄觸發後不自動恢復，需待裝置降溫後重新執行 lid-awake enable。
 `,
 		lease: `lid-awake lease <list|stop> [args...]
 
@@ -399,7 +399,7 @@ Flags:
   lid-awake status --json
 
 說明:
-  - 目前版本不含溫度保護。
+  - 展示即時系統熱壓力等級與溫度護欄狀態（heavy 及以上觸發鎖定保護，不自動恢復）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -423,7 +423,7 @@ Flags:
   lid-awake config set lock-on-lid-close off
 
 說明:
-  - 目前版本不含溫度保護。
+  - 修改設定不會解除已觸發的溫度護欄鎖定態（需待裝置降溫後執行 lid-awake enable）。
 `,
 		install: `sudo lid-awake install
 
@@ -437,7 +437,7 @@ Flags:
 
 說明:
   - 僅支援 Apple Silicon macOS，需管理員權限（sudo），預設處於關閉狀態（enabled=false；display-sleep=1、lock-on-lid-close=on）。
-  - 目前版本不含溫度保護。
+  - 內建溫度護欄（熱壓力達到 heavy 及以上自動關閉防睡、還原 displaysleep 並鎖定，不自動恢復）。
 `,
 		uninstall: `sudo lid-awake uninstall
 
@@ -531,7 +531,7 @@ Notes:
   - Omitting --for stays active indefinitely until disable.
   - run cannot take --for; use enable --for for timed keep-awake. To override power/display-sleep/lock policy for a single run, pass --on / --display-sleep / --lock-on-lid-close before --.
   - Display sleep (1 minute) and screen lock on lid close are enabled by default; adjust or disable via config set display-sleep / lock-on-lid-close.
-  - Temperature protection is not included in this version (not provided in MVP).
+  - Thermal guardrail: when thermal pressure reaches heavy or above, keep-awake is automatically disabled, displaysleep is restored, and keep-awake stays locked off (no auto-recovery; run enable after cooling down).
   - Run "lid-awake help <command>" or "lid-awake <command> --help" for subcommand details.
 `,
 		enable: `lid-awake enable [flags]
@@ -558,7 +558,7 @@ Notes:
   - Omitting --for stays active indefinitely until disable.
   - run cannot take --for; use enable --for for timed keep-awake. To temporarily override power/display-sleep/lock policy for a single command, pass --on / --display-sleep / --lock-on-lid-close before run --.
   - Display sleep and screen lock on lid close are enabled by default; adjust or disable with lid-awake config set display-sleep / lock-on-lid-close.
-  - Temperature protection is not included in this version.
+  - Thermal guardrail: when thermal pressure reaches heavy or above, keep-awake is automatically disabled, displaysleep is restored, and keep-awake stays locked off (no auto-recovery; run enable after cooling down). Keep the Mac well ventilated.
 `,
 		disable: `lid-awake disable
 
@@ -573,7 +573,7 @@ Examples:
 
 Notes:
   - If any run keep-awake leases are still active, keep-awake remains active until those tasks finish.
-  - Temperature protection is not included in this version.
+  - If no run leases are active and the thermal guardrail is locked, disable clears the in-memory thermal lock (keeping keep-awake off).
 `,
 		run: `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
@@ -600,9 +600,9 @@ Examples:
 Notes:
   - run acquires an in-memory lease only and never modifies persistent policy in ~/.lid-awake/state.json (omitting --for stays active until disable).
   - run cannot take --for (exits with code 2); use enable --for for timed keep-awake.
-  - The low-battery guardrail (min-battery) always applies globally; omitted per-lease flags inherit global settings.
+  - The low-battery guardrail (min-battery) and thermal guardrail (locked off at heavy or above) always apply globally and cannot be overridden by run leases; omitted per-lease flags inherit global settings.
   - Inspect active leases with lid-awake lease list and stop them with lid-awake lease stop <lease_id>.
-  - Temperature protection is not included in this version.
+  - Once triggered, the thermal guardrail does not auto-recover; wait for the device to cool down and run lid-awake enable.
 `,
 		lease: `lid-awake lease <list|stop> [args...]
 
@@ -637,7 +637,7 @@ Examples:
   lid-awake status --json
 
 Notes:
-  - Temperature protection is not included in this version.
+  - Displays real-time system thermal pressure and thermal guardrail state (triggers and locks at heavy or above with no auto-recovery).
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -661,7 +661,7 @@ Examples:
   lid-awake config set lock-on-lid-close off
 
 Notes:
-  - Temperature protection is not included in this version.
+  - Updating configuration does not clear a triggered thermal guardrail lock (wait for the device to cool down and run lid-awake enable).
 `,
 		install: `sudo lid-awake install
 
@@ -676,7 +676,7 @@ Examples:
 
 Notes:
   - Supports Apple Silicon macOS only, requires administrator privileges (sudo), and starts disabled by default (enabled=false; display-sleep=1, lock-on-lid-close=on).
-  - Temperature protection is not included in this version.
+  - Built-in thermal guardrail (automatically disables keep-awake, restores displaysleep, and locks off at heavy or above with no auto-recovery).
 `,
 		uninstall: `sudo lid-awake uninstall
 
@@ -771,7 +771,7 @@ Examples:
   - --for を省略すると disable するまで継続して有効になります。
   - run には --for を指定できません。期限付きで有効にする場合は enable --for を使用してください。単発タスクの電源/画面消灯/ロック設定を上書きするには run -- の前に --on / --display-sleep / --lock-on-lid-close を指定します。
   - 蓋閉じスリープ防止中は既定で自動画面消灯（1 分）と画面ロックが有効です。config set display-sleep / lock-on-lid-close で変更・無効化できます。
-  - 現在のバージョンには温度保護は含まれていません（MVP では温度ガードレール未提供）。
+  - 温度ガードレール: 熱負荷が heavy 以上に達するとスリープ防止を自動無効化し、displaysleep を復元してロックします（自動再開なし、冷却後に再度 enable が必要）。
   - サブコマンドの詳細は "lid-awake help <command>" または "lid-awake <command> --help" を参照してください。
 `,
 		enable: `lid-awake enable [flags]
@@ -797,7 +797,7 @@ Examples:
   - --for を省略すると disable するまで継続して有効になります。
   - run には --for を指定できません。期限付きで有効にする場合は enable --for を使用してください。単発タスクの電源/画面消灯/ロック設定を一時上書きするには run -- の前に --on / --display-sleep / --lock-on-lid-close を指定します。
   - 蓋閉じ時の画面消灯・ロックは既定で有効です。lid-awake config set display-sleep / lock-on-lid-close で変更・無効化できます。
-  - 現在のバージョンには温度保護は含まれていません。
+  - 温度ガードレール: 熱負荷が heavy 以上に達するとスリープ防止を自動無効化し、displaysleep を復元してロックします（自動再開なし、冷却後に再度 enable が必要）。通気の良い環境で使用してください。
 `,
 		disable: `lid-awake disable
 
@@ -812,7 +812,7 @@ Examples:
 
 説明:
   - 実行中の run スリープ防止タスクが残っている場合、タスク終了まではリースによりスリープ防止が継続し、終了後にスリープへ戻ります。
-  - 現在のバージョンには温度保護は含まれていません。
+  - 実行中 run リースがなく温度ガードレールでロック中の場合、disable はメモリ上のロック状態を解除します（無効のまま維持）。
 `,
 		run: `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
@@ -839,9 +839,9 @@ Examples:
 説明:
   - run はメモリ上の一時リースのみ取得し、~/.lid-awake/state.json の永続ポリシーは変更しません（--for 省略時は disable まで継続有効）。
   - run には --for を指定できません（誤指定時は終了コード 2）。期限付き有効化には enable --for を使用してください。
-  - 低バッテリー保護（min-battery）は常にグローバル適用されます。未指定のリースフラグはグローバル設定を継承します。
+  - 低バッテリー保護（min-battery）と温度ガードレール（heavy 以上でロック無効化）は常にグローバル適用され、run リースでは上書きできません。未指定のリースフラグはグローバル設定を継承します。
   - 実行中リースは lid-awake lease list で確認、lid-awake lease stop <lease_id> で停止できます。
-  - 現在のバージョンには温度保護は含まれていません。
+  - 温度ガードレールが作動すると自動再開しません。デバイスの冷却後に lid-awake enable を再実行してください。
 `,
 		lease: `lid-awake lease <list|stop> [args...]
 
@@ -876,7 +876,7 @@ Examples:
   lid-awake status --json
 
 説明:
-  - 現在のバージョンには温度保護は含まれていません。
+  - リアルタイムのシステム熱負荷レベルと温度ガードレール状態を表示します（heavy 以上でロック保護が作動し自動再開しません）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -900,7 +900,7 @@ Examples:
   lid-awake config set lock-on-lid-close off
 
 説明:
-  - 現在のバージョンには温度保護は含まれていません。
+  - 設定変更では作動済みの温度ガードレールロックは解除されません（冷却後に lid-awake enable を実行してください）。
 `,
 		install: `sudo lid-awake install
 
@@ -914,7 +914,7 @@ Examples:
 
 説明:
   - Apple Silicon macOS のみ対応し、管理者権限（sudo）が必要です。初期状態は無効（enabled=false、display-sleep=1、lock-on-lid-close=on）です。
-  - 現在のバージョンには温度保護は含まれていません。
+  - 温度ガードレール内蔵（熱負荷が heavy 以上でスリープ防止を自動無効化・displaysleep 復元・ロックし、自動再開しません）。
 `,
 		uninstall: `sudo lid-awake uninstall
 
@@ -1008,7 +1008,7 @@ Examples:
   - --for 를 생략하면 disable 할 때까지 계속 유지됩니다.
   - run 에는 --for 를 사용할 수 없습니다. 시간 제한 유지는 enable --for 를 사용하세요. 단일 작업의 전원/화면 끄기/잠금 정책을 임시로 덮어쓰려면 run -- 앞에 --on / --display-sleep / --lock-on-lid-close 를 전달하세요.
   - 덮개 유지 중에는 기본적으로 자동 화면 끄기(1분)와 화면 잠금이 활성화되며, config set display-sleep / lock-on-lid-close 로 조정하거나 끌 수 있습니다.
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다 (MVP에서는 온도 가드레일 미제공).
+  - 온도 가드레일: 발열 압력이 heavy 이상에 도달하면 잠자기 방지를 자동 해제하고 displaysleep 을 복원한 뒤 잠금 유지합니다(자동 복구 안 함, 냉각 후 enable 재실행 필요).
   - 하위 명령 세부 정보는 "lid-awake help <command>" 또는 "lid-awake <command> --help" 로 확인하세요.
 `,
 		enable: `lid-awake enable [flags]
@@ -1034,7 +1034,7 @@ Examples:
   - --for 를 생략하면 disable 할 때까지 계속 유지됩니다.
   - run 에는 --for 를 사용할 수 없습니다. 시간 제한 유지는 enable --for 를 사용하세요. 단일 작업의 전원/화면 끄기/잠금 정책을 임시 덮어쓰려면 run -- 앞에 --on / --display-sleep / --lock-on-lid-close 를 전달하세요.
   - 덮개 화면 끄기와 잠금은 기본 활성화되어 있으며 lid-awake config set display-sleep / lock-on-lid-close 로 조정하거나 끌 수 있습니다.
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다.
+  - 온도 가드레일: 발열 압력이 heavy 이상에 도달하면 잠자기 방지를 자동 해제하고 displaysleep 을 복원한 뒤 잠금 유지합니다(자동 복구 안 함, 냉각 후 enable 재실행 필요). 통풍이 잘되는 환경에서 사용하세요.
 `,
 		disable: `lid-awake disable
 
@@ -1049,7 +1049,7 @@ Examples:
 
 설명:
   - 활성 run 유지 작업이 남아 있으면 해당 작업이 끝날 때까지 리스에 의해 잠자기 방지가 유지되고, 종료 후 잠자기로 복원됩니다.
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다.
+  - 활성 run 리스가 없고 온도 가드레일 잠금 상태인 경우, disable 은 메모리 내 잠금 상태를 해제합니다(비활성 유지).
 `,
 		run: `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 
@@ -1076,9 +1076,9 @@ Examples:
 설명:
   - run 은 메모리 내 임시 리스만 획득하며 ~/.lid-awake/state.json 의 영구 정책을 수정하지 않습니다 (--for 생략 시 disable 까지 계속 유지).
   - run 에는 --for 를 사용할 수 없습니다 (오입력 시 종료 코드 2). 시간 제한 유지는 enable --for 를 사용하세요.
-  - 저배터리 보호(min-battery)는 항상 전역 적용되며, 생략된 리스 플래그는 전역 설정을 상속합니다.
+  - 저배터리 보호(min-battery)와 온도 가드레일(heavy 이상에서 잠금 해제)은 항상 전역 적용되며 run 리스로 재정의할 수 없습니다. 생략된 리스 플래그는 전역 설정을 상속합니다.
   - 활성 리스는 lid-awake lease list 로 확인하고 lid-awake lease stop <lease_id> 로 중지할 수 있습니다.
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다.
+  - 온도 가드레일이 작동하면 자동 복구되지 않으므로 기기가 식은 뒤 lid-awake enable 을 다시 실행하세요.
 `,
 		lease: `lid-awake lease <list|stop> [args...]
 
@@ -1113,7 +1113,7 @@ Examples:
   lid-awake status --json
 
 설명:
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다.
+  - 실시간 시스템 발열 압력 수준과 온도 가드레일 상태를 표시합니다(heavy 이상에서 잠금 보호 작동, 자동 복구 안 함).
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -1137,7 +1137,7 @@ Examples:
   lid-awake config set lock-on-lid-close off
 
 설명:
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다.
+  - 설정을 변경해도 이미 작동한 온도 가드레일 잠금 상태는 해제되지 않습니다(냉각 후 lid-awake enable 실행 필요).
 `,
 		install: `sudo lid-awake install
 
@@ -1151,7 +1151,7 @@ Examples:
 
 설명:
   - Apple Silicon macOS만 지원하며 관리자 권한(sudo)이 필요합니다. 초기 상태는 비활성화(enabled=false, display-sleep=1, lock-on-lid-close=on)입니다.
-  - 현재 버전에는 온도 보호 기능이 포함되어 있지 않습니다.
+  - 내장 온도 가드레일 포함(발열 압력이 heavy 이상이면 잠자기 방지를 자동 해제하고 displaysleep 복원 후 잠금, 자동 복구 안 함).
 `,
 		uninstall: `sudo lid-awake uninstall
 

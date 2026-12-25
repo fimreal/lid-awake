@@ -191,11 +191,14 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 	for _, phrase := range []string{
 		"--for 不传 = 一直生效直到 disable",
 		"run 不能带 --for",
-		"不含温度保护",
+		"温度护栏：热压力达到 heavy 及以上",
 	} {
 		if !strings.Contains(out0, phrase) {
 			t.Fatalf("root help missing mandatory phrase %q", phrase)
 		}
+	}
+	if strings.Contains(out0, "不含温度保护") {
+		t.Fatalf("root help must no longer declare 不含温度保护")
 	}
 
 	// Subcommand help equivalence: help <cmd> == <cmd> --help == <cmd> -h.
@@ -220,17 +223,20 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 		t.Fatalf("`lease` (no args) must match `lease --help` (code=%d)", cl0)
 	}
 
-	// enable --help must clarify --on battery means AC + battery.
+	// enable --help must clarify --on battery means AC + battery and describe thermal guardrail.
 	_, enHelp, _ := runCLI(app, "enable", "--help")
 	for _, must := range []string{
 		"插电和电池供电都生效",
 		"--for 不传 = 一直生效直到 disable",
 		"run 不能带 --for",
-		"不含温度保护",
+		"温度护栏",
 	} {
 		if !strings.Contains(enHelp, must) {
 			t.Fatalf("enable --help missing %q", must)
 		}
+	}
+	if strings.Contains(enHelp, "不含温度保护") {
+		t.Fatalf("enable --help must no longer declare 不含温度保护")
 	}
 
 	// run --help must state run does not modify state.json, accepts lease-level flags, and rejects --for.
@@ -238,7 +244,7 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 	for _, must := range []string{
 		"不修改 ~/.lid-awake/state.json 中的持久策略",
 		"run 不能带 --for",
-		"不含温度保护",
+		"温度护栏",
 		"--detach",
 		"--on <ac|battery>",
 		"--display-sleep <0..180>",
@@ -249,6 +255,9 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 		if !strings.Contains(rHelp, must) {
 			t.Fatalf("run --help missing %q", must)
 		}
+	}
+	if strings.Contains(rHelp, "不含温度保护") {
+		t.Fatalf("run --help must no longer declare 不含温度保护")
 	}
 }
 
@@ -397,12 +406,12 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 		t.Fatalf("unexpected enable-on-battery output: %q", out)
 	}
 
-	// status text should match Sample B.
+	// status text should match Sample F with thermal guardrail enabled.
 	code, stText, _ := runCLI(app, "status")
 	if code != ExitOK {
 		t.Fatalf("status code=%d", code)
 	}
-	if !strings.HasPrefix(stText, "合盖后：会睡眠") || !strings.Contains(stText, "on-battery") || !strings.Contains(stText, "温度保护：不含（MVP 不提供）") {
+	if !strings.HasPrefix(stText, "合盖后：会睡眠") || !strings.Contains(stText, "on-battery") || !strings.Contains(stText, "温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）") {
 		t.Fatalf("unexpected status text:\n%s", stText)
 	}
 
@@ -443,7 +452,7 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 	if report.SchemaVersion != 1 || report.WillSleepOnLidClose || !report.Effective.Awake {
 		t.Fatalf("unexpected StatusReport: %+v", report)
 	}
-	if report.Guardrails.Thermal.Supported || report.Desired.ActiveLeases == nil {
+	if !report.Guardrails.Thermal.Supported || report.Guardrails.Thermal.Active || report.Guardrails.Thermal.Pressure != core.ThermalNominal || report.Desired.ActiveLeases == nil {
 		t.Fatalf("unexpected guardrails/leases: %+v", report)
 	}
 	if report.Desired.DisplaySleep != 1 || !report.Desired.LockOnLidClose {
@@ -475,7 +484,7 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("status on AC code=%d", code)
 	}
-	for _, want := range []string{"合盖后：不会睡眠", "外接屏：", "合盖熄屏：", "合盖锁屏：", "温度保护：不含（MVP 不提供）"} {
+	for _, want := range []string{"合盖后：不会睡眠", "外接屏：", "合盖熄屏：", "合盖锁屏：", "温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）"} {
 		if !strings.Contains(stACText, want) {
 			t.Fatalf("status text missing %q:\n%s", want, stACText)
 		}
@@ -1229,5 +1238,137 @@ func TestCLIUpgradeCommand(t *testing.T) {
 	code, _, stderr = runCLI(&App{UpgradeDeps: depsLinux}, "upgrade")
 	if code != ExitEnvOrPerm || !strings.Contains(stderr, "暂不支持自更新") {
 		t.Fatalf("unsupported platform: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
+	sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  92,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalNominal,
+	})
+	app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
+
+	// 1. Enable at nominal -> succeeds and active.
+	code, out, stderr := runCLI(app, "enable")
+	if code != ExitOK || !strings.Contains(out, "已开启合盖防睡") || stderr != "" {
+		t.Fatalf("enable at nominal: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// 2. Thermal pressure degrades to unknown -> fail-safe pass, text warns on stderr, --json keeps stderr empty!
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  92,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalUnknown,
+	})
+	code, stTxt, stErr := runCLI(app, "status")
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠") || !strings.Contains(stTxt, "当前热压力：unknown") || !strings.Contains(stErr, "降级为 unknown") {
+		t.Fatalf("status text at unknown: code=%d out=%q stderr=%q", code, stTxt, stErr)
+	}
+	code, jsonOut, jsonErr := runCLI(app, "status", "--json")
+	if code != ExitOK || jsonErr != "" {
+		t.Fatalf("status --json at unknown must exit 0 with empty stderr: code=%d stderr=%q", code, jsonErr)
+	}
+	var rep core.StatusReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal status JSON: %v", err)
+	}
+	if !rep.Guardrails.Thermal.Supported || rep.Guardrails.Thermal.Active || rep.Actual.ThermalPressure != core.ThermalUnknown || rep.Guardrails.Thermal.Pressure != core.ThermalUnknown {
+		t.Fatalf("unexpected thermal JSON at unknown: %+v", rep)
+	}
+
+	// 3. Thermal pressure hits heavy -> triggers & locks, disables keep-awake.
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  92,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalHeavy,
+	})
+	code, stTxt, stErr = runCLI(app, "status")
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：会睡眠") || !strings.Contains(stTxt, "（thermal）") || !strings.Contains(stTxt, "温度保护：已触发并锁定") || !strings.Contains(stErr, "温度护栏已触发并锁定") {
+		t.Fatalf("status text at heavy: code=%d out=%q stderr=%q", code, stTxt, stErr)
+	}
+
+	// status --json at heavy MUST have empty stderr and exact 6 top-level keys!
+	code, jsonOut, jsonErr = runCLI(app, "status", "--json")
+	if code != ExitOK || jsonErr != "" {
+		t.Fatalf("status --json at heavy must keep stderr empty: code=%d stderr=%q", code, jsonErr)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &raw); err != nil || len(raw) != 6 {
+		t.Fatalf("status --json top-level contract broken: err=%v keys=%v", err, raw)
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal heavy JSON: %v", err)
+	}
+	if !rep.WillSleepOnLidClose || rep.Effective.Awake || rep.Effective.Reason == nil || *rep.Effective.Reason != core.ReasonThermal || !rep.Guardrails.Thermal.Supported || !rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != core.ThermalHeavy {
+		t.Fatalf("unexpected heavy StatusReport: %+v", rep)
+	}
+
+	// 4. Enable while STILL heavy -> returns exit 0, prints thermal warning and stays locked.
+	code, out, stderr = runCLI(app, "enable")
+	if code != ExitOK || !strings.Contains(out, "当前热压力过高（heavy）") || !strings.Contains(stderr, "温度护栏已触发并锁定") {
+		t.Fatalf("enable while heavy: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// 5. Cool down to nominal -> stays locked (no auto-recovery!), status --json stderr stays empty.
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  92,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalNominal,
+	})
+	code, jsonOut, jsonErr = runCLI(app, "status", "--json")
+	if code != ExitOK || jsonErr != "" {
+		t.Fatalf("status --json cooled: code=%d stderr=%q", code, jsonErr)
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal cooled JSON: %v", err)
+	}
+	if !rep.WillSleepOnLidClose || rep.Effective.Awake || !rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != core.ThermalNominal || rep.Effective.Reason == nil || *rep.Effective.Reason != core.ReasonThermal {
+		t.Fatalf("cooled status must stay locked: %+v", rep)
+	}
+
+	// 6. run while thermally locked prints warning to stderr and still runs command.
+	code, runOut, runErr := runCLI(app, "run", "--", "/bin/sh", "-c", "echo ok")
+	if code != ExitOK || strings.TrimSpace(runOut) != "ok" || !strings.Contains(runErr, "已触发温度护栏并锁定关闭（thermal）") {
+		t.Fatalf("run while locked: code=%d out=%q stderr=%q", code, runOut, runErr)
+	}
+
+	// 7. Explicit enable after cooldown unlocks and restores keep-awake.
+	code, out, stderr = runCLI(app, "enable")
+	if code != ExitOK || !strings.Contains(out, "已开启合盖防睡") || stderr != "" {
+		t.Fatalf("enable after cooldown: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// 8. Offline status (daemon-stopped) reports supported=true, probed pressure, exit 3, pure JSON stderr.
+	offlineApp := &App{
+		SocketPath: filepath.Join(t.TempDir(), "missing.sock"),
+		Power:      &stubPower{},
+		Probe: &stubProbe{snap: core.SystemSnapshot{
+			PowerSource:     core.PowerAC,
+			BatteryPercent:  100,
+			LidState:        core.LidOpen,
+			ThermalPressure: core.ThermalModerate,
+		}},
+		Clock: realClock{},
+	}
+	code, offJSON, offErr := runCLI(offlineApp, "status", "--json")
+	if code != ExitEnvOrPerm || offErr != "" {
+		t.Fatalf("offline status --json: code=%d stderr=%q", code, offErr)
+	}
+	var offRep core.StatusReport
+	if err := json.Unmarshal([]byte(offJSON), &offRep); err != nil {
+		t.Fatalf("unmarshal offline JSON: %v", err)
+	}
+	if !offRep.Guardrails.Thermal.Supported || offRep.Guardrails.Thermal.Active || offRep.Actual.ThermalPressure != core.ThermalModerate || offRep.Guardrails.Thermal.Pressure != core.ThermalModerate {
+		t.Fatalf("unexpected offline thermal state: %+v", offRep)
+	}
+	code, offText, _ := runCLI(offlineApp, "status")
+	if code != ExitEnvOrPerm || !strings.Contains(offText, "温度保护：已启用（后台服务未运行；当前热压力：moderate）") {
+		t.Fatalf("unexpected offline status text: code=%d\n%s", code, offText)
 	}
 }

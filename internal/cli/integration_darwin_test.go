@@ -440,6 +440,9 @@ func TestDarwinRealSystemProbeReadOnly(t *testing.T) {
 	if snap.ExternalDisplay == nil {
 		t.Fatalf("expected non-nil ExternalDisplay on real macOS")
 	}
+	if snap.ThermalPressure == "" || snap.ThermalPressure == core.ThermalUnknown {
+		t.Fatalf("expected real macOS ThermalPressure (nominal..sleeping), got %q", snap.ThermalPressure)
+	}
 
 	pwr := sys.NewPMSetPowerController(nil)
 	if _, err := pwr.GetSleepDisabled(context.Background()); err != nil {

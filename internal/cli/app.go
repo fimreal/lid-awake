@@ -50,6 +50,7 @@ type App struct {
 	ConsoleUser     core.ConsoleUserResolver
 	ScreenLocker    core.ScreenLocker
 	LidWatcher      core.LidEventWatcher
+	ThermalWatcher  core.ThermalEventWatcher
 	LeaseTerminator core.LeaseTerminator
 	LockImmediateFn func() error
 	InstallDeps     *install.Deps
@@ -251,6 +252,12 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 		return a.handleClientError(m.ErrEnableFailedPrefix, err)
 	}
 
+	// Spec section 3.3.1: thermal guardrail re-triggered immediately on enable while still >= heavy.
+	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonThermal {
+		_, _ = fmt.Fprintf(a.Stdout, m.MsgEnableThermalLockedFmt, report.Actual.ThermalPressure)
+		a.printStatusWarnings(report)
+		return ExitOK
+	}
 	// Spec section 3.3.1: on battery with --on ac succeeds (exit 0) and prints clear guidance.
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonOnBattery {
 		_, _ = fmt.Fprintln(a.Stdout, m.MsgEnableOnBattery)
@@ -476,12 +483,15 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 		BatteryPercent:  0,
 		LidState:        core.LidUnknown,
 		ExternalDisplay: nil,
-		ThermalPressure: core.ThermalNominal,
+		ThermalPressure: core.ThermalUnknown,
 	}
 	if a.Probe != nil {
 		if s, err := a.Probe.Snapshot(ctx); err == nil {
 			snap = s
 		}
+	}
+	if snap.ThermalPressure == "" {
+		snap.ThermalPressure = core.ThermalUnknown
 	}
 	sleepDisabled := false
 	if a.Power != nil {
@@ -552,10 +562,10 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 		Guardrails: core.GuardrailsStatus{
 			LowBatteryPaused: false,
 			Thermal: core.ThermalGuardrailState{
-				Supported: false,
+				Supported: true,
 				Active:    false,
 				Pressure:  snap.ThermalPressure,
-				Note:      core.ThermalNotSupportedNote,
+				Note:      core.FormatThermalGuardrailNote(false, false, snap.ThermalPressure, ""),
 			},
 		},
 	}
@@ -826,6 +836,10 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 	if lidWatcher == nil {
 		lidWatcher = sys.NewLidEventWatcher()
 	}
+	thermalWatcher := a.ThermalWatcher
+	if thermalWatcher == nil {
+		thermalWatcher = sys.NewThermalEventWatcher()
+	}
 	leaseTerminator := a.LeaseTerminator
 	if leaseTerminator == nil {
 		leaseTerminator = sys.NewOSLeaseTerminator(nil)
@@ -852,6 +866,7 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 		Logger:            logger,
 		PowerWatcher:      sys.NewPowerEventWatcher(),
 		LidWatcher:        lidWatcher,
+		ThermalWatcher:    thermalWatcher,
 	})
 
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)

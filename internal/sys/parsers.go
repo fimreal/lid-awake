@@ -10,6 +10,11 @@ import (
 	"git.epurs.com/agentteams/lid-awake/internal/core"
 )
 
+const (
+	// ThermalPressureNotifyKey is macOS kOSThermalNotificationPressureLevelName (<libkern/OSThermalNotification.h>).
+	ThermalPressureNotifyKey = "com.apple.system.thermalpressurelevel"
+)
+
 var (
 	reSleepDisabled     = regexp.MustCompile(`(?i)^\s*SleepDisabled\s+(\d+)\s*$`)
 	reDisplaySleep      = regexp.MustCompile(`(?i)^\s*displaysleep\s+(\d+)(?:\s|$)`)
@@ -18,6 +23,7 @@ var (
 	reScreenLockDelay   = regexp.MustCompile(`(?i)screenLock\s+delay\s+is\s+(\d+)\s+seconds?`)
 	reScreenLockImmed   = regexp.MustCompile(`(?i)screenLock\s+delay\s+is\s+immediate`)
 	reScreenLockOff     = regexp.MustCompile(`(?i)screenLock\s+is\s+off`)
+	reThermalNotifyLine = regexp.MustCompile(`(?i)^\s*com\.apple\.system\.thermalpressurelevel\s+(\S+)\s*$`)
 )
 
 // ParsePMSetG parses `pmset -g` output and returns whether SleepDisabled is 1.
@@ -282,4 +288,41 @@ func ParsePSUIDStat(output string) (uid uint32, alive bool, err error) {
 		return uint32(u64), false, nil
 	}
 	return uint32(u64), true, nil
+}
+
+// ParseNotifyUtilThermalPressure parses `notifyutil -g com.apple.system.thermalpressurelevel` output
+// and maps macOS OSThermalPressureLevel integers (0..4) to core.ThermalPressure (spec section 4.2.5).
+// Any unrecognized format, missing key, or out-of-range value degrades fail-safe to core.ThermalUnknown.
+func ParseNotifyUtilThermalPressure(output string) (core.ThermalPressure, error) {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return core.ThermalUnknown, fmt.Errorf("empty notifyutil output")
+	}
+
+	for _, line := range strings.Split(output, "\n") {
+		m := reThermalNotifyLine.FindStringSubmatch(line)
+		if len(m) != 2 {
+			continue
+		}
+		val, err := strconv.Atoi(m[1])
+		if err != nil {
+			return core.ThermalUnknown, fmt.Errorf("invalid thermal pressure level %q: %w", m[1], err)
+		}
+		switch val {
+		case 0:
+			return core.ThermalNominal, nil
+		case 1:
+			return core.ThermalModerate, nil
+		case 2:
+			return core.ThermalHeavy, nil
+		case 3:
+			return core.ThermalTrapping, nil
+		case 4:
+			return core.ThermalSleeping, nil
+		default:
+			return core.ThermalUnknown, fmt.Errorf("out-of-range macOS thermal pressure level %d", val)
+		}
+	}
+
+	return core.ThermalUnknown, fmt.Errorf("thermal pressure key %s not found in notifyutil output", ThermalPressureNotifyKey)
 }

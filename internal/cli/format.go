@@ -17,6 +17,12 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 	if report.Actual.ScreenLockPolicy.Mode == "" {
 		report.Actual.ScreenLockPolicy.Mode = core.ScreenLockUnknown
 	}
+	if report.Actual.ThermalPressure == "" {
+		report.Actual.ThermalPressure = core.ThermalUnknown
+	}
+	if report.Guardrails.Thermal.Pressure == "" {
+		report.Guardrails.Thermal.Pressure = report.Actual.ThermalPressure
+	}
 	b, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return "", err
@@ -51,6 +57,18 @@ func StatusWarningsFor(report core.StatusReport, lang Language) []string {
 	}
 	if report.Guardrails.LowBatteryPaused {
 		warnings = append(warnings, fmt.Sprintf(m.WarnLowBatteryPausedFmt, report.Actual.BatteryPercent, report.Desired.ResumeBattery))
+	}
+	if report.Guardrails.Thermal.Active {
+		pressure := report.Guardrails.Thermal.Pressure
+		if pressure == "" {
+			pressure = report.Actual.ThermalPressure
+		}
+		if pressure == "" {
+			pressure = core.ThermalUnknown
+		}
+		warnings = append(warnings, fmt.Sprintf(m.WarnThermalLockedFmt, pressure))
+	} else if report.Actual.DaemonRunning && report.Actual.ThermalPressure == core.ThermalUnknown {
+		warnings = append(warnings, m.WarnThermalUnknown)
 	}
 	return warnings
 }
@@ -94,6 +112,21 @@ func FormatStatusTextFor(report core.StatusReport, now time.Time, lang Language)
 		case core.ReasonDaemonStopped:
 			b.WriteString(m.StatusReasonDaemonStopped)
 			b.WriteString(m.StatusNextDaemonStopped)
+		case core.ReasonThermal:
+			pressure := report.Actual.ThermalPressure
+			if pressure == "" {
+				pressure = report.Guardrails.Thermal.Pressure
+			}
+			if pressure == "" {
+				pressure = core.ThermalUnknown
+			}
+			if pressure.TriggersGuardrail() {
+				b.WriteString(fmt.Sprintf(m.StatusReasonThermalHighFmt, pressure))
+				b.WriteString(m.StatusNextThermalHigh)
+			} else {
+				b.WriteString(fmt.Sprintf(m.StatusReasonThermalLockedFmt, pressure))
+				b.WriteString(m.StatusNextThermalLocked)
+			}
 		case core.ReasonOnBattery:
 			b.WriteString(m.StatusReasonOnBattery)
 			b.WriteString(m.StatusNextOnBattery)
@@ -169,9 +202,33 @@ func FormatStatusTextFor(report core.StatusReport, now time.Time, lang Language)
 		}
 	}
 
-	// Fixed thermal disclaimer line.
-	b.WriteString(m.StatusThermalDisclaimer)
+	// Thermal guardrail line (spec section 3.3.5).
+	b.WriteString(formatThermalLineFor(report, m) + "\n")
 	return b.String()
+}
+
+func formatThermalLineFor(report core.StatusReport, m *cliCatalog) string {
+	th := report.Guardrails.Thermal
+	pressure := th.Pressure
+	if pressure == "" {
+		pressure = report.Actual.ThermalPressure
+	}
+	if pressure == "" {
+		pressure = core.ThermalUnknown
+	}
+	if !report.Actual.DaemonRunning {
+		return fmt.Sprintf(m.ThermalDaemonStoppedFmt, pressure)
+	}
+	if th.Active {
+		if pressure.TriggersGuardrail() {
+			return fmt.Sprintf(m.ThermalLockedHighFmt, pressure)
+		}
+		return fmt.Sprintf(m.ThermalLockedCooledFmt, pressure)
+	}
+	if pressure == core.ThermalUnknown {
+		return m.ThermalEnabledUnknown
+	}
+	return fmt.Sprintf(m.ThermalEnabledFmt, pressure)
 }
 
 func formatDisplaySleepLineFor(report core.StatusReport, m *cliCatalog) string {
