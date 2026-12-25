@@ -196,35 +196,35 @@ func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
 		exampleWord string
 	}{
 		LanguageSimplifiedChinese: {
-			rootMust:    []string{"可用命令:", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "温度护栏：热压力达到 heavy 及以上"},
+			rootMust:    []string{"可用命令:", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "温度护栏：热压力达到 trapping 及以上"},
 			enableMust:  []string{"插电和电池供电都生效", "--for 不传 = 一直生效直到 disable", "run 不能带 --for", "温度护栏"},
 			runMust:     []string{"不修改 ~/.lid-awake/state.json", "run 不能带 --for", "温度护栏"},
 			forbidden:   "不含温度保护",
 			exampleWord: "示例:",
 		},
 		LanguageTraditionalChinese: {
-			rootMust:    []string{"可用命令:", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "溫度護欄：熱壓力達到 heavy 及以上"},
+			rootMust:    []string{"可用命令:", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "溫度護欄：熱壓力達到 trapping 及以上"},
 			enableMust:  []string{"插電和電池供電都生效", "--for 不傳 = 一直生效直到 disable", "run 不能帶 --for", "溫度護欄"},
 			runMust:     []string{"不修改 ~/.lid-awake/state.json", "run 不能帶 --for", "溫度護欄"},
 			forbidden:   "不含溫度保護",
 			exampleWord: "範例:",
 		},
 		LanguageEnglish: {
-			rootMust:    []string{"Commands:", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Thermal guardrail: when thermal pressure reaches heavy or above"},
+			rootMust:    []string{"Commands:", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Thermal guardrail: when thermal pressure reaches trapping or above"},
 			enableMust:  []string{"Active on both AC and battery power", "Omitting --for stays active indefinitely until disable", "run cannot take --for", "Thermal guardrail"},
 			runMust:     []string{"never modifies persistent policy in ~/.lid-awake/state.json", "run cannot take --for", "thermal guardrail"},
 			forbidden:   "Temperature protection is not included",
 			exampleWord: "Examples:",
 		},
 		LanguageJapanese: {
-			rootMust:    []string{"利用可能なコマンド:", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度ガードレール: 熱負荷が heavy 以上"},
+			rootMust:    []string{"利用可能なコマンド:", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度ガードレール: 熱負荷が trapping 以上"},
 			enableMust:  []string{"AC 電源・バッテリー駆動の両方で有効", "--for を省略すると disable するまで継続して有効", "run には --for を指定できません", "温度ガードレール"},
 			runMust:     []string{"~/.lid-awake/state.json", "run には --for を指定できません", "温度ガードレール"},
 			forbidden:   "温度保護は含まれていません",
 			exampleWord: "例:",
 		},
 		LanguageKorean: {
-			rootMust:    []string{"사용 가능한 명령:", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일: 발열 압력이 heavy 이상"},
+			rootMust:    []string{"사용 가능한 명령:", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일: 발열 압력이 trapping 이상"},
 			enableMust:  []string{"AC 전원과 배터리 구동 모두에서 적용", "--for 를 생략하면 disable 할 때까지 계속 유지", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일"},
 			runMust:     []string{"~/.lid-awake/state.json", "run 에는 --for 를 사용할 수 없습니다", "온도 가드레일"},
 			forbidden:   "온도 보호 기능이 포함되어 있지 않습니다",
@@ -293,6 +293,11 @@ func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
 				if !strings.Contains(rHelp, want) {
 					t.Errorf("[%s] run --help missing %q", lang, want)
 				}
+			}
+
+			_, cfgHelp, _ := runCLI(app, "config", "--help")
+			if !strings.Contains(cfgHelp, "thermal-guardrail") {
+				t.Errorf("[%s] config --help missing thermal-guardrail", lang)
 			}
 		})
 	}
@@ -517,45 +522,87 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 				}
 			}
 
-			// Thermal guardrail branches: heavy active, cooled locked, unknown degraded, daemon stopped.
+			// Thermal guardrail branches: enabled (heavy active, cooled locked, unknown degraded, daemon stopped)
+			// and disabled (off nominal, off heavy warning, off unknown).
 			thermalCases := []struct {
 				name           string
 				daemonRunning  bool
+				guardrailMode  core.ThermalGuardrailMode
 				pressure       core.ThermalPressure
 				active         bool
 				wantSubstrings []string
 				wantWarnCount  int
 			}{
 				{
-					name:           "thermal_heavy_locked",
+					name:           "thermal_trapping_locked",
 					daemonRunning:  true,
-					pressure:       core.ThermalHeavy,
+					guardrailMode:  core.ThermalGuardrailOn,
+					pressure:       core.ThermalTrapping,
 					active:         true,
-					wantSubstrings: []string{"thermal", "heavy", "lid-awake enable"},
+					wantSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
 					wantWarnCount:  1,
 				},
 				{
 					name:           "thermal_cooled_locked",
 					daemonRunning:  true,
+					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalNominal,
 					active:         true,
 					wantSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
 					wantWarnCount:  1,
 				},
 				{
+					name:           "thermal_heavy_silent_on",
+					daemonRunning:  true,
+					guardrailMode:  core.ThermalGuardrailOn,
+					pressure:       core.ThermalHeavy,
+					active:         false,
+					wantSubstrings: []string{"heavy", "trapping"},
+					wantWarnCount:  0,
+				},
+				{
 					name:           "thermal_unknown_degraded",
 					daemonRunning:  true,
+					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalUnknown,
 					active:         false,
-					wantSubstrings: []string{"unknown", "heavy"},
+					wantSubstrings: []string{"unknown", "trapping"},
 					wantWarnCount:  1,
 				},
 				{
 					name:           "thermal_daemon_stopped",
 					daemonRunning:  false,
+					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalModerate,
 					active:         false,
 					wantSubstrings: []string{"moderate"},
+					wantWarnCount:  0,
+				},
+				{
+					name:           "thermal_off_nominal",
+					daemonRunning:  true,
+					guardrailMode:  core.ThermalGuardrailOff,
+					pressure:       core.ThermalNominal,
+					active:         false,
+					wantSubstrings: []string{"nominal"},
+					wantWarnCount:  0,
+				},
+				{
+					name:           "thermal_off_trapping_silent",
+					daemonRunning:  true,
+					guardrailMode:  core.ThermalGuardrailOff,
+					pressure:       core.ThermalTrapping,
+					active:         false,
+					wantSubstrings: []string{"trapping"},
+					wantWarnCount:  0,
+				},
+				{
+					name:           "thermal_off_unknown_silent",
+					daemonRunning:  true,
+					guardrailMode:  core.ThermalGuardrailOff,
+					pressure:       core.ThermalUnknown,
+					active:         false,
+					wantSubstrings: []string{"unknown"},
 					wantWarnCount:  0,
 				},
 			}
@@ -565,6 +612,9 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					WillSleepOnLidClose: tc.active || !tc.daemonRunning,
 					Effective: core.EffectiveStatus{
 						Awake: !tc.active && tc.daemonRunning,
+					},
+					Desired: core.DesiredStatus{
+						ThermalGuardrail: tc.guardrailMode,
 					},
 					Actual: core.ActualStatus{
 						DaemonRunning:   tc.daemonRunning,
@@ -577,6 +627,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					Guardrails: core.GuardrailsStatus{
 						Thermal: core.ThermalGuardrailState{
 							Supported: true,
+							Enabled:   tc.guardrailMode.IsEnabled(),
 							Active:    tc.active,
 							Pressure:  tc.pressure,
 						},
@@ -726,10 +777,23 @@ func TestCLIEndToEndLocalizationContractsAndPrivacy(t *testing.T) {
 				t.Fatalf("[%s] lease list --json changed across locales: code=%d err=%q", lang, code, llJSONErr)
 			}
 
-			// 3. `config get` localized while preserving key names.
+			// 3. `config get` localized while preserving key names, and `config set thermal-guardrail` localized across all 5 languages.
 			code, cfgOut, cfgErr := runCLI(app, "config", "get")
-			if code != ExitOK || cfgErr != "" || !strings.Contains(cfgOut, "display_sleep:") || !strings.Contains(cfgOut, want.configGetUnit) {
+			if code != ExitOK || cfgErr != "" || !strings.Contains(cfgOut, "display_sleep:") || !strings.Contains(cfgOut, "thermal_guardrail:") || !strings.Contains(cfgOut, want.configGetUnit) {
 				t.Fatalf("[%s] config get: code=%d err=%q out=%q", lang, code, cfgErr, cfgOut)
+			}
+			if code, _, stderr := runCLI(app, "config", "set", "thermal-guardrail", "true"); code != ExitInvalidArg || !strings.Contains(stderr, "thermal-guardrail") || strings.Contains(stderr, `\n`) {
+				t.Fatalf("[%s] config set thermal-guardrail true: code=%d stderr=%q", lang, code, stderr)
+			}
+			if code, out, stderr := runCLI(app, "config", "set", "thermal-guardrail", "off"); code != ExitOK || stderr != "" || !strings.Contains(out, "thermal-guardrail") || strings.Contains(out, `\n`) {
+				t.Fatalf("[%s] config set thermal-guardrail off: code=%d out=%q stderr=%q", lang, code, out, stderr)
+			}
+			if code, out, stderr := runCLI(app, "config", "set", "thermal-guardrail", "on"); code != ExitOK || stderr != "" || !strings.Contains(out, "thermal-guardrail") || strings.Contains(out, `\n`) {
+				t.Fatalf("[%s] config set thermal-guardrail on: code=%d out=%q stderr=%q", lang, code, out, stderr)
+			}
+			// 3b. `enable` success output includes localized default thermal guardrail rule hint (trapping + config set off).
+			if code, out, stderr := runCLI(app, "enable"); code != ExitOK || stderr != "" || !strings.Contains(out, "trapping") || !strings.Contains(out, "lid-awake config set thermal-guardrail off") || strings.Contains(out, `\n`) {
+				t.Fatalf("[%s] enable thermal hint: code=%d out=%q stderr=%q", lang, code, out, stderr)
 			}
 
 			// 4. Error paths preserve exit codes and localize messages.
@@ -762,15 +826,19 @@ func TestCLIEndToEndLocalizationContractsAndPrivacy(t *testing.T) {
 		})
 	}
 
-	// 6. Privacy check: state.json must NEVER persist locale, env vars, or thermal private state.
+	// 6. Privacy check: state.json persists user config thermal_guardrail ("on")
+	// and must NEVER persist locale, env vars, or runtime thermal telemetry/lock state.
 	stateBytes, err := os.ReadFile(statePath)
 	if err != nil {
 		t.Fatalf("read state.json: %v", err)
 	}
 	stateStr := string(stateBytes)
-	for _, forbidden := range []string{"LID_AWAKE_LANG", "LC_ALL", "LC_MESSAGES", "zh-Hans", "zh-Hant", "ja_JP", "ko_KR", "lang", "locale", "thermal", "Thermal"} {
+	if !strings.Contains(stateStr, `"thermal_guardrail": "on"`) {
+		t.Fatalf("state.json must persist default thermal_guardrail=on:\n%s", stateStr)
+	}
+	for _, forbidden := range []string{"LID_AWAKE_LANG", "LC_ALL", "LC_MESSAGES", "zh-Hans", "zh-Hant", "ja_JP", "ko_KR", "lang", "locale", "thermal_locked", "thermal_pressure", "thermal_tripped"} {
 		if strings.Contains(stateStr, forbidden) {
-			t.Fatalf("state.json must not persist locale or thermal info %q:\n%s", forbidden, stateStr)
+			t.Fatalf("state.json must not persist locale or runtime thermal state %q:\n%s", forbidden, stateStr)
 		}
 	}
 

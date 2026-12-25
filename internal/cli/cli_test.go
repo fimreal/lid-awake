@@ -191,7 +191,7 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 	for _, phrase := range []string{
 		"--for 不传 = 一直生效直到 disable",
 		"run 不能带 --for",
-		"温度护栏：热压力达到 heavy 及以上",
+		"温度护栏：热压力达到 trapping 及以上",
 	} {
 		if !strings.Contains(out0, phrase) {
 			t.Fatalf("root help missing mandatory phrase %q", phrase)
@@ -320,6 +320,14 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		{"config", "set", "lock-on-lid-close", "1"},
 		{"config", "set", "lock-on-lid-close", "ON"},
 		{"config", "set", "lock-on-lid-close", "yes"},
+		{"config", "set", "thermal-guardrail", "true"},
+		{"config", "set", "thermal-guardrail", "1"},
+		{"config", "set", "thermal-guardrail", "ON"},
+		{"config", "set", "thermal-guardrail", "OFF"},
+		{"config", "set", "thermal-guardrail", "yes"},
+		{"config", "set", "thermal-guardrail", "invalid"},
+		{"enable", "--thermal-guardrail", "off"},
+		{"run", "--thermal-guardrail", "off", "--", "echo", "hi"},
 		{"__lock-screen", "extra-arg"},
 		{"upgrade", "--unknown-flag"},
 		{"upgrade", "v0.2.0", "extra"},
@@ -355,6 +363,8 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		{[]string{"config", "set", "display-sleep", "1"}, "display-sleep = 1"},
 		{[]string{"config", "set", "lock-on-lid-close", "off"}, "lock-on-lid-close = off"},
 		{[]string{"config", "set", "lock-on-lid-close", "on"}, "lock-on-lid-close = on"},
+		{[]string{"config", "set", "thermal-guardrail", "off"}, "thermal-guardrail = off"},
+		{[]string{"config", "set", "thermal-guardrail", "on"}, "thermal-guardrail = on"},
 	} {
 		code, out, stderr := runCLI(app, tc.args...)
 		if code != ExitOK || !strings.Contains(out, tc.wantText) {
@@ -362,11 +372,16 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 		}
 	}
 
+	// Unknown config key lists all valid keys including thermal-guardrail.
+	if code, _, stderr := runCLI(app, "config", "set", "bogus-key", "1"); code != ExitInvalidArg || !strings.Contains(stderr, "thermal-guardrail") {
+		t.Fatalf("unknown config key should exit 2 and list thermal-guardrail: code=%d stderr=%q", code, stderr)
+	}
+
 	code, cfgOut, stderr := runCLI(app, "config", "get")
 	if code != ExitOK {
 		t.Fatalf("config get: code=%d stderr=%q", code, stderr)
 	}
-	for _, want := range []string{"display_sleep:", "1 分钟", "lock_on_lid_close:", "on"} {
+	for _, want := range []string{"display_sleep:", "1 分钟", "lock_on_lid_close:", "on", "thermal_guardrail:", "on"} {
 		if !strings.Contains(cfgOut, want) {
 			t.Fatalf("config get missing %q:\n%s", want, cfgOut)
 		}
@@ -411,7 +426,7 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("status code=%d", code)
 	}
-	if !strings.HasPrefix(stText, "合盖后：会睡眠") || !strings.Contains(stText, "on-battery") || !strings.Contains(stText, "温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）") {
+	if !strings.HasPrefix(stText, "合盖后：会睡眠") || !strings.Contains(stText, "on-battery") || !strings.Contains(stText, "温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）") {
 		t.Fatalf("unexpected status text:\n%s", stText)
 	}
 
@@ -484,7 +499,7 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("status on AC code=%d", code)
 	}
-	for _, want := range []string{"合盖后：不会睡眠", "外接屏：", "合盖熄屏：", "合盖锁屏：", "温度保护：已启用（当前热压力：nominal；heavy 及以上自动关闭并锁定）"} {
+	for _, want := range []string{"合盖后：不会睡眠", "外接屏：", "合盖熄屏：", "合盖锁屏：", "温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）"} {
 		if !strings.Contains(stACText, want) {
 			t.Fatalf("status text missing %q:\n%s", want, stACText)
 		}
@@ -1251,10 +1266,22 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 	})
 	app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
 
-	// 1. Enable at nominal -> succeeds and active.
+	// 1. Enable at nominal -> succeeds, active, and prints default trapping guardrail hint.
 	code, out, stderr := runCLI(app, "enable")
-	if code != ExitOK || !strings.Contains(out, "已开启合盖防睡") || stderr != "" {
+	if code != ExitOK || !strings.Contains(out, "已开启合盖防睡") || !strings.Contains(out, "trapping") || !strings.Contains(out, "lid-awake config set thermal-guardrail off") || stderr != "" {
 		t.Fatalf("enable at nominal: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// 1b. Heavy under default on mode -> NO warning, NO lock, stays awake!
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  92,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalHeavy,
+	})
+	code, stTxt, stErr := runCLI(app, "status")
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠") || !strings.Contains(stTxt, "温度保护：已启用（当前热压力：heavy；trapping 及以上自动关闭并锁定）") || stErr != "" {
+		t.Fatalf("status at heavy (on): code=%d out=%q stderr=%q", code, stTxt, stErr)
 	}
 
 	// 2. Thermal pressure degrades to unknown -> fail-safe pass, text warns on stderr, --json keeps stderr empty!
@@ -1264,7 +1291,7 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 		LidState:        core.LidOpen,
 		ThermalPressure: core.ThermalUnknown,
 	})
-	code, stTxt, stErr := runCLI(app, "status")
+	code, stTxt, stErr = runCLI(app, "status")
 	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠") || !strings.Contains(stTxt, "当前热压力：unknown") || !strings.Contains(stErr, "降级为 unknown") {
 		t.Fatalf("status text at unknown: code=%d out=%q stderr=%q", code, stTxt, stErr)
 	}
@@ -1276,42 +1303,42 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
 		t.Fatalf("unmarshal status JSON: %v", err)
 	}
-	if !rep.Guardrails.Thermal.Supported || rep.Guardrails.Thermal.Active || rep.Actual.ThermalPressure != core.ThermalUnknown || rep.Guardrails.Thermal.Pressure != core.ThermalUnknown {
+	if !rep.Guardrails.Thermal.Supported || !rep.Guardrails.Thermal.Enabled || rep.Guardrails.Thermal.Active || rep.Actual.ThermalPressure != core.ThermalUnknown || rep.Guardrails.Thermal.Pressure != core.ThermalUnknown {
 		t.Fatalf("unexpected thermal JSON at unknown: %+v", rep)
 	}
 
-	// 3. Thermal pressure hits heavy -> triggers & locks, disables keep-awake.
+	// 3. Thermal pressure hits trapping -> triggers & locks, disables keep-awake.
 	prb.set(core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  92,
 		LidState:        core.LidOpen,
-		ThermalPressure: core.ThermalHeavy,
+		ThermalPressure: core.ThermalTrapping,
 	})
 	code, stTxt, stErr = runCLI(app, "status")
 	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：会睡眠") || !strings.Contains(stTxt, "（thermal）") || !strings.Contains(stTxt, "温度保护：已触发并锁定") || !strings.Contains(stErr, "温度护栏已触发并锁定") {
-		t.Fatalf("status text at heavy: code=%d out=%q stderr=%q", code, stTxt, stErr)
+		t.Fatalf("status text at trapping: code=%d out=%q stderr=%q", code, stTxt, stErr)
 	}
 
-	// status --json at heavy MUST have empty stderr and exact 6 top-level keys!
+	// status --json at trapping MUST have empty stderr and exact 6 top-level keys!
 	code, jsonOut, jsonErr = runCLI(app, "status", "--json")
 	if code != ExitOK || jsonErr != "" {
-		t.Fatalf("status --json at heavy must keep stderr empty: code=%d stderr=%q", code, jsonErr)
+		t.Fatalf("status --json at trapping must keep stderr empty: code=%d stderr=%q", code, jsonErr)
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(jsonOut), &raw); err != nil || len(raw) != 6 {
 		t.Fatalf("status --json top-level contract broken: err=%v keys=%v", err, raw)
 	}
 	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
-		t.Fatalf("unmarshal heavy JSON: %v", err)
+		t.Fatalf("unmarshal trapping JSON: %v", err)
 	}
-	if !rep.WillSleepOnLidClose || rep.Effective.Awake || rep.Effective.Reason == nil || *rep.Effective.Reason != core.ReasonThermal || !rep.Guardrails.Thermal.Supported || !rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != core.ThermalHeavy {
-		t.Fatalf("unexpected heavy StatusReport: %+v", rep)
+	if !rep.WillSleepOnLidClose || rep.Effective.Awake || rep.Effective.Reason == nil || *rep.Effective.Reason != core.ReasonThermal || !rep.Guardrails.Thermal.Supported || !rep.Guardrails.Thermal.Enabled || !rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != core.ThermalTrapping {
+		t.Fatalf("unexpected trapping StatusReport: %+v", rep)
 	}
 
-	// 4. Enable while STILL heavy -> returns exit 0, prints thermal warning and stays locked.
+	// 4. Enable while STILL trapping -> returns exit 0, prints thermal warning and stays locked.
 	code, out, stderr = runCLI(app, "enable")
-	if code != ExitOK || !strings.Contains(out, "当前热压力过高（heavy）") || !strings.Contains(stderr, "温度护栏已触发并锁定") {
-		t.Fatalf("enable while heavy: code=%d out=%q stderr=%q", code, out, stderr)
+	if code != ExitOK || !strings.Contains(out, "当前热压力过高（trapping）") || !strings.Contains(stderr, "温度护栏已触发并锁定") {
+		t.Fatalf("enable while trapping: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
 	// 5. Cool down to nominal -> stays locked (no auto-recovery!), status --json stderr stays empty.
@@ -1494,5 +1521,87 @@ func TestCLIInstallSuccessMessageMatchesPersistedEnabledState(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestCLIThermalGuardrailOffEndToEndAndJSONPurity(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
+	sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  95,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalNominal,
+	})
+	app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
+
+	// 1. Set thermal-guardrail off & enable -> enable hints that thermal guardrail is off.
+	if code, out, stderr := runCLI(app, "config", "set", "thermal-guardrail", "off"); code != ExitOK || !strings.Contains(out, "thermal-guardrail = off") || stderr != "" {
+		t.Fatalf("config set thermal-guardrail off: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if code, out, stderr := runCLI(app, "enable"); code != ExitOK || !strings.Contains(out, "已开启合盖防睡") || !strings.Contains(out, "thermal-guardrail=off") || stderr != "" {
+		t.Fatalf("enable: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// 2. Normal pressure with guardrail off -> status mentions guardrail disabled, no stderr warning.
+	code, stTxt, stErr := runCLI(app, "status")
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠") || !strings.Contains(stTxt, "温度保护：已关闭（当前热压力：nominal；护栏已关闭") || stErr != "" {
+		t.Fatalf("status off+nominal: code=%d out=%q stderr=%q", code, stTxt, stErr)
+	}
+
+	// 3. Trapping pressure with guardrail off -> still keeps awake, NO stderr warning, --json stays pure.
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  95,
+		LidState:        core.LidOpen,
+		ThermalPressure: core.ThermalTrapping,
+	})
+	code, stTxt, stErr = runCLI(app, "status")
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠") || !strings.Contains(stTxt, "温度保护：已关闭（当前热压力：trapping；护栏已关闭，不告警不阻断）") || stErr != "" {
+		t.Fatalf("status off+trapping: code=%d out=%q stderr=%q", code, stTxt, stErr)
+	}
+	code, jsonOut, jsonErr := runCLI(app, "status", "--json")
+	if code != ExitOK || jsonErr != "" {
+		t.Fatalf("status --json off+trapping: code=%d stderr=%q", code, jsonErr)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &raw); err != nil || len(raw) != 6 {
+		t.Fatalf("status --json top-level contract broken: err=%v keys=%v", err, raw)
+	}
+	var rep core.StatusReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal off+trapping JSON: %v", err)
+	}
+	if rep.WillSleepOnLidClose || !rep.Effective.Awake || rep.Effective.Reason != nil || !rep.Desired.Enabled || rep.Desired.ThermalGuardrail != core.ThermalGuardrailOff || !rep.Guardrails.Thermal.Supported || rep.Guardrails.Thermal.Enabled || rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != core.ThermalTrapping {
+		t.Fatalf("unexpected off+trapping StatusReport: %+v", rep)
+	}
+
+	// 4. Switching back to on while trapping immediately triggers lock & disables keep-awake.
+	if code, _, _ := runCLI(app, "config", "set", "thermal-guardrail", "on"); code != ExitOK {
+		t.Fatalf("config set thermal-guardrail on: code=%d", code)
+	}
+	code, jsonOut, jsonErr = runCLI(app, "status", "--json")
+	if code != ExitOK || jsonErr != "" {
+		t.Fatalf("status --json after on: code=%d stderr=%q", code, jsonErr)
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal after on: %v", err)
+	}
+	if !rep.WillSleepOnLidClose || rep.Effective.Awake || !rep.Guardrails.Thermal.Enabled || !rep.Guardrails.Thermal.Active || rep.Desired.Enabled {
+		t.Fatalf("expected locked & disabled after switching to on at trapping: %+v", rep)
+	}
+
+	// 5. Switching on -> off clears lock without auto-enabling.
+	if code, _, _ := runCLI(app, "config", "set", "thermal-guardrail", "off"); code != ExitOK {
+		t.Fatalf("config set thermal-guardrail off: code=%d", code)
+	}
+	code, jsonOut, jsonErr = runCLI(app, "status", "--json")
+	if code != ExitOK || jsonErr != "" {
+		t.Fatalf("status --json after on->off: code=%d stderr=%q", code, jsonErr)
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("unmarshal after on->off: %v", err)
+	}
+	if rep.Guardrails.Thermal.Active || rep.Desired.Enabled || rep.Effective.Awake {
+		t.Fatalf("expected lock cleared without auto-enable after on->off: %+v", rep)
 	}
 }

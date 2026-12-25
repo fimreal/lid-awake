@@ -221,7 +221,7 @@ func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
 	}
 	statePath := filepath.Join(stateDir, StateFileName)
 
-	// 1. Legacy MVP state.json omits display_sleep & lock_on_lid_close -> backfill defaults (1, true) without corrupt backup.
+	// 1. Legacy MVP state.json omits display_sleep, lock_on_lid_close & thermal_guardrail -> backfill defaults (1, true, "on") without corrupt backup.
 	legacyJSON := `{
   "schema_version": 1,
   "enabled": true,
@@ -238,11 +238,33 @@ func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy state load must not error: %v", err)
 	}
-	if loaded.DisplaySleep != 1 || !loaded.LockOnLidClose || !loaded.Enabled {
-		t.Fatalf("expected backfilled defaults (display_sleep=1, lock_on_lid_close=true), got %+v", loaded)
+	if loaded.DisplaySleep != 1 || !loaded.LockOnLidClose || loaded.ThermalGuardrail != core.ThermalGuardrailOn || !loaded.Enabled {
+		t.Fatalf("expected backfilled defaults (display_sleep=1, lock_on_lid_close=true, thermal_guardrail=on), got %+v", loaded)
 	}
 
-	// 2. Explicit 0 and false MUST be preserved (NOT overwritten by defaults).
+	// 1b. Pre-QEST-317 v0.1.5 state.json has display_sleep & lock_on_lid_close but omits thermal_guardrail -> backfills "on".
+	legacyV015JSON := `{
+  "schema_version": 1,
+  "enabled": true,
+  "on": "battery",
+  "min_battery": 25,
+  "display_sleep": 2,
+  "lock_on_lid_close": false,
+  "expires_at": null,
+  "updated_at": "2026-12-24T12:00:00Z"
+}`
+	if err := os.WriteFile(statePath, []byte(legacyV015JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = st.Load()
+	if err != nil {
+		t.Fatalf("v0.1.5 state load must not error: %v", err)
+	}
+	if loaded.DisplaySleep != 2 || loaded.LockOnLidClose || loaded.ThermalGuardrail != core.ThermalGuardrailOn {
+		t.Fatalf("expected v0.1.5 state backfilled with thermal_guardrail=on, got %+v", loaded)
+	}
+
+	// 2. Explicit 0, false, and "off" MUST be preserved (NOT overwritten by defaults).
 	explicitZeroJSON := `{
   "schema_version": 1,
   "enabled": true,
@@ -250,6 +272,7 @@ func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
   "min_battery": 30,
   "display_sleep": 0,
   "lock_on_lid_close": false,
+  "thermal_guardrail": "off",
   "expires_at": null,
   "updated_at": "2026-12-20T12:00:00Z"
 }`
@@ -258,10 +281,10 @@ func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
 	}
 	loaded, err = st.Load()
 	if err != nil {
-		t.Fatalf("explicit 0/false state load error: %v", err)
+		t.Fatalf("explicit 0/false/off state load error: %v", err)
 	}
-	if loaded.DisplaySleep != 0 || loaded.LockOnLidClose {
-		t.Fatalf("expected explicit display_sleep=0 and lock_on_lid_close=false, got %+v", loaded)
+	if loaded.DisplaySleep != 0 || loaded.LockOnLidClose || loaded.ThermalGuardrail != core.ThermalGuardrailOff {
+		t.Fatalf("expected explicit display_sleep=0, lock_on_lid_close=false, thermal_guardrail=off, got %+v", loaded)
 	}
 
 	// 3. Out-of-range display_sleep (181) must be treated as corrupt and quarantined.
@@ -272,6 +295,7 @@ func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
   "min_battery": 20,
   "display_sleep": 181,
   "lock_on_lid_close": true,
+  "thermal_guardrail": "on",
   "expires_at": null,
   "updated_at": "2026-12-20T12:00:00Z"
 }`
@@ -282,8 +306,33 @@ func TestFileStateStoreLegacyBackwardCompatAndExplicitZeroFalse(t *testing.T) {
 	if !errors.Is(err, core.ErrCorruptState) {
 		t.Fatalf("expected ErrCorruptState for display_sleep=181, got %v", err)
 	}
-	if loaded.DisplaySleep != 1 || !loaded.LockOnLidClose || loaded.Enabled {
+	if loaded.DisplaySleep != 1 || !loaded.LockOnLidClose || loaded.ThermalGuardrail != core.ThermalGuardrailOn || loaded.Enabled {
 		t.Fatalf("expected safe defaults after quarantine, got %+v", loaded)
+	}
+
+	// 4. Invalid thermal_guardrail values ("", "true", "invalid", boolean) must be quarantined and fall back to "on".
+	for _, rawVal := range []string{`""`, `"true"`, `"invalid"`, `false`} {
+		badTGJSON := `{
+  "schema_version": 1,
+  "enabled": true,
+  "on": "ac",
+  "min_battery": 20,
+  "display_sleep": 1,
+  "lock_on_lid_close": true,
+  "thermal_guardrail": ` + rawVal + `,
+  "expires_at": null,
+  "updated_at": "2026-12-20T12:00:00Z"
+}`
+		if err := os.WriteFile(statePath, []byte(badTGJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err = st.Load()
+		if !errors.Is(err, core.ErrCorruptState) {
+			t.Fatalf("expected ErrCorruptState for thermal_guardrail=%s, got %v", rawVal, err)
+		}
+		if loaded.ThermalGuardrail != core.ThermalGuardrailOn || loaded.Enabled {
+			t.Fatalf("expected safe default thermal_guardrail=on after quarantine for %s, got %+v", rawVal, loaded)
+		}
 	}
 }
 

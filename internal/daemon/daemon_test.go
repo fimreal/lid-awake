@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1004,13 +1006,13 @@ func TestDaemonThermalWatcherTriggersImmediateGuardrailLock(t *testing.T) {
 		t.Fatalf("expected active keep-awake & displaysleep=1 before thermal event, got disabled=%v disp=%d", pwr.disabled, disp.current)
 	}
 
-	// Simulate macOS thermal pressure spike to Heavy and notify via ThermalWatcher.
+	// Simulate macOS thermal pressure spike to Trapping and notify via ThermalWatcher.
 	prb.set(core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  90,
 		LidState:        core.LidClosed,
 		ExternalDisplay: &extFalse,
-		ThermalPressure: core.ThermalHeavy,
+		ThermalPressure: core.ThermalTrapping,
 	})
 	thermWatcher.ch <- struct{}{}
 
@@ -1030,5 +1032,120 @@ func TestDaemonThermalWatcherTriggersImmediateGuardrailLock(t *testing.T) {
 	}
 	if !rep.Guardrails.Thermal.Active || rep.Effective.Reason == nil || *rep.Effective.Reason != core.ReasonThermal {
 		t.Fatalf("expected thermal lock active after watcher event, got %+v", rep)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestDaemonThermalWatcherOffModeSilentNoDisabling(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+
+	extFalse := false
+	pwr := &fakePower{}
+	prb := &fakeProbe{snap: core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  90,
+		LidState:        core.LidClosed,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalNominal,
+	}}
+	disp := &fakeDisplay{current: 10, profile: core.DisplaySleepProfile{AC: 10, Battery: 5}}
+	thermWatcher := &stubEventWatcher{ch: make(chan struct{}, 1)}
+	var logs syncBuffer
+	logger := log.New(&logs, "", 0)
+
+	eng := core.NewEngine(
+		pwr,
+		prb,
+		realClock{},
+		nil,
+		logger,
+		core.WithDisplayController(disp),
+	)
+	d := New(eng, realClock{}, Options{
+		SocketPath:        sock,
+		ReconcileInterval: time.Hour,
+		LidPollInterval:   time.Hour,
+		Logger:            logger,
+		ThermalWatcher:    thermWatcher,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- d.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+
+	client := ipc.NewClient(sock)
+	waitDaemon(t, 2*time.Second, func() bool {
+		_, err := client.Ping(context.Background())
+		return err == nil
+	})
+
+	if _, err := client.ConfigSetThermalGuardrail(context.Background(), core.ThermalGuardrailOff); err != nil {
+		t.Fatalf("ConfigSetThermalGuardrail(off): %v", err)
+	}
+	if _, err := client.Enable(context.Background(), core.OnAC, ""); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	// Spike thermal pressure to Trapping and notify via ThermalWatcher.
+	prb.set(core.SystemSnapshot{
+		PowerSource:     core.PowerAC,
+		BatteryPercent:  90,
+		LidState:        core.LidClosed,
+		ExternalDisplay: &extFalse,
+		ThermalPressure: core.ThermalTrapping,
+	})
+	thermWatcher.ch <- struct{}{}
+
+	waitDaemon(t, 2*time.Second, func() bool {
+		rep, err := client.Status(context.Background())
+		return err == nil && rep.Actual.ThermalPressure == core.ThermalTrapping
+	})
+
+	rep, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !rep.Effective.Awake || rep.WillSleepOnLidClose || !rep.Desired.Enabled {
+		t.Fatalf("expected keep-awake to stay enabled in off mode, got %+v", rep)
+	}
+	if rep.Guardrails.Thermal.Enabled || rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != core.ThermalTrapping {
+		t.Fatalf("unexpected thermal guardrail state in off mode: %+v", rep.Guardrails.Thermal)
+	}
+	if strings.Contains(logs.String(), "thermal guardrail") {
+		t.Fatalf("expected no thermal guardrail warning log in off mode, got: %q", logs.String())
+	}
+	pwr.mu.Lock()
+	sd := pwr.disabled
+	pwr.mu.Unlock()
+	disp.mu.Lock()
+	ds := disp.current
+	disp.mu.Unlock()
+	if !sd || ds != 1 {
+		t.Fatalf("expected disablesleep=1 & displaysleep=1 preserved, got disabled=%v disp=%d", sd, ds)
 	}
 }

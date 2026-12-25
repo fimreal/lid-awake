@@ -101,11 +101,11 @@ func TestIPCBasicOps(t *testing.T) {
 	}
 
 	gotCfg, err := client.ConfigGet(ctx)
-	if err != nil || gotCfg.MinBattery != 30 || !gotCfg.Enabled || gotCfg.DisplaySleep != 1 || !gotCfg.LockOnLidClose {
+	if err != nil || gotCfg.MinBattery != 30 || !gotCfg.Enabled || gotCfg.DisplaySleep != 1 || !gotCfg.LockOnLidClose || gotCfg.ThermalGuardrail != core.ThermalGuardrailOn {
 		t.Fatalf("ConfigGet = (%+v, %v)", gotCfg, err)
 	}
 
-	// ConfigSet display-sleep & lock-on-lid-close (string values).
+	// ConfigSet display-sleep, lock-on-lid-close & thermal-guardrail (string values).
 	cfg, err = client.ConfigSetDisplaySleep(ctx, 2)
 	if err != nil || cfg.DisplaySleep != 2 || !cfg.LockOnLidClose {
 		t.Fatalf("ConfigSetDisplaySleep(2) = (%+v, %v)", cfg, err)
@@ -122,11 +122,22 @@ func TestIPCBasicOps(t *testing.T) {
 	if err != nil || !cfg.LockOnLidClose {
 		t.Fatalf("ConfigSetLockOnLidClose(true) = (%+v, %v)", cfg, err)
 	}
+	cfg, err = client.ConfigSetThermalGuardrail(ctx, core.ThermalGuardrailOff)
+	if err != nil || cfg.ThermalGuardrail != core.ThermalGuardrailOff {
+		t.Fatalf("ConfigSetThermalGuardrail(off) = (%+v, %v)", cfg, err)
+	}
+	cfg, err = client.ConfigSetThermalGuardrail(ctx, core.ThermalGuardrailOn)
+	if err != nil || cfg.ThermalGuardrail != core.ThermalGuardrailOn {
+		t.Fatalf("ConfigSetThermalGuardrail(on) = (%+v, %v)", cfg, err)
+	}
 
-	// Reject invalid lock-on-lid-close values ("true", "1").
-	for _, bad := range []string{"true", "1", "ON", "yes"} {
+	// Reject invalid lock-on-lid-close and thermal-guardrail values ("true", "1", "ON", "yes").
+	for _, bad := range []string{"true", "1", "ON", "OFF", "yes", ""} {
 		if _, err := client.ConfigSet(ctx, ConfigKeyLockOnLidClose, bad); err == nil {
 			t.Fatalf("expected error for lock-on-lid-close=%q", bad)
+		}
+		if _, err := client.ConfigSet(ctx, ConfigKeyThermalGuardrail, bad); err == nil {
+			t.Fatalf("expected error for thermal-guardrail=%q", bad)
 		}
 	}
 
