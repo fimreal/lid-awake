@@ -608,8 +608,24 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 	}
 
 	_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallSuccessLine1Fmt, admin.Username, admin.HomeDir)
-	_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessLine2)
+	if readInstalledEnabled(admin.HomeDir) {
+		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessEnabledLine2)
+	} else {
+		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessLine2)
+	}
 	return ExitOK
+}
+
+func readInstalledEnabled(homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	statePath := filepath.Join(homeDir, store.StateDirName, store.StateFileName)
+	st, err := store.ReadState(statePath)
+	if err != nil {
+		return false
+	}
+	return st.Enabled
 }
 
 func (a *App) cmdUninstall(ctx context.Context, args []string) int {

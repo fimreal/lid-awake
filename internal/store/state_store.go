@@ -134,9 +134,31 @@ func (s *FileStateStore) Load() (core.PersistedState, error) {
 		return core.DefaultState(now), fmt.Errorf("read state file: %w", err)
 	}
 
+	st, ok := parsePersistedState(data)
+	if !ok {
+		return s.quarantineCorruptState(now)
+	}
+
+	return st, nil
+}
+
+// ReadState reads and validates state.json without modifying or quarantining the file.
+func ReadState(statePath string) (core.PersistedState, error) {
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		return core.PersistedState{}, err
+	}
+	st, ok := parsePersistedState(data)
+	if !ok {
+		return core.PersistedState{}, core.ErrCorruptState
+	}
+	return st, nil
+}
+
+func parsePersistedState(data []byte) (core.PersistedState, bool) {
 	var raw persistedStateRaw
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return s.quarantineCorruptState(now)
+		return core.PersistedState{}, false
 	}
 
 	displaySleep := core.DefaultDisplaySleep
@@ -159,10 +181,9 @@ func (s *FileStateStore) Load() (core.PersistedState, error) {
 		UpdatedAt:      raw.UpdatedAt,
 	}
 	if !validatePersistedState(st) {
-		return s.quarantineCorruptState(now)
+		return core.PersistedState{}, false
 	}
-
-	return st, nil
+	return st, true
 }
 
 func (s *FileStateStore) quarantineCorruptState(now time.Time) (core.PersistedState, error) {
