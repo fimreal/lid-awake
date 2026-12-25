@@ -1,7 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log"
+	"strings"
 	"testing"
 	"time"
 )
@@ -13,8 +17,8 @@ func TestEvalThermalGuardrailLevelMatrix(t *testing.T) {
 	}{
 		{ThermalNominal, true},
 		{ThermalModerate, true},
+		{ThermalHeavy, true},
 		{ThermalUnknown, true},
-		{ThermalHeavy, false},
 		{ThermalTrapping, false},
 		{ThermalSleeping, false},
 	}
@@ -25,16 +29,63 @@ func TestEvalThermalGuardrailLevelMatrix(t *testing.T) {
 			if got != tc.pass {
 				t.Fatalf("evalThermalGuardrail(%s) = %v, want %v", tc.level, got, tc.pass)
 			}
+			if gotOn := evalThermalGuardrailForMode(ThermalGuardrailOn, SystemSnapshot{ThermalPressure: tc.level}); gotOn != tc.pass {
+				t.Fatalf("evalThermalGuardrailForMode(on, %s) = %v, want %v", tc.level, gotOn, tc.pass)
+			}
+			if gotOff := evalThermalGuardrailForMode(ThermalGuardrailOff, SystemSnapshot{ThermalPressure: tc.level}); !gotOff {
+				t.Fatalf("evalThermalGuardrailForMode(off, %s) = %v, want true", tc.level, gotOff)
+			}
 		})
 	}
 }
 
-func TestThermalGuardrailTriggersOnHeavyTrappingSleeping(t *testing.T) {
+func TestThermalGuardrailTriggersOnTrappingAndSleepingOnly(t *testing.T) {
 	ctx := context.Background()
 
-	for _, triggerLevel := range []ThermalPressure{ThermalHeavy, ThermalTrapping, ThermalSleeping} {
+	// Heavy under default on mode must NOT warn, NOT trigger, and NOT lock (normal active throttling).
+	t.Run("heavy_does_not_warn_or_trigger_when_on", func(t *testing.T) {
+		f := newDisplayLockHarness(LidClosed, ptrBool(false))
+		var logBuf bytes.Buffer
+		f.eng.logger = log.New(&logBuf, "", 0)
+		defer f.eng.Close()
+		f.prb.set(SystemSnapshot{
+			PowerSource:     PowerAC,
+			BatteryPercent:  95,
+			LidState:        LidClosed,
+			ExternalDisplay: ptrBool(false),
+			ThermalPressure: ThermalNominal,
+		})
+		if _, err := f.eng.Enable(ctx, OnAC, nil); err != nil {
+			t.Fatalf("Enable error: %v", err)
+		}
+		f.prb.set(SystemSnapshot{
+			PowerSource:     PowerAC,
+			BatteryPercent:  95,
+			LidState:        LidClosed,
+			ExternalDisplay: ptrBool(false),
+			ThermalPressure: ThermalHeavy,
+		})
+		rep, err := f.eng.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile at heavy error: %v", err)
+		}
+		if !rep.Effective.Awake || rep.WillSleepOnLidClose || !f.pwr.sleepDisabled || f.disp.current != 1 {
+			t.Fatalf("heavy must not interrupt keep-awake: awake=%v willSleep=%v sleepDisabled=%v disp=%d",
+				rep.Effective.Awake, rep.WillSleepOnLidClose, f.pwr.sleepDisabled, f.disp.current)
+		}
+		if rep.Guardrails.Thermal.Active || !rep.Guardrails.Thermal.Enabled || rep.Effective.Reason != nil || !rep.Desired.Enabled {
+			t.Fatalf("heavy must not trigger thermal lock: %+v", rep)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("heavy must not log any thermal guardrail warning, got: %q", logBuf.String())
+		}
+	})
+
+	for _, triggerLevel := range []ThermalPressure{ThermalTrapping, ThermalSleeping} {
 		t.Run(string(triggerLevel), func(t *testing.T) {
 			f := newDisplayLockHarness(LidClosed, ptrBool(false))
+			var logBuf bytes.Buffer
+			f.eng.logger = log.New(&logBuf, "", 0)
 			defer f.eng.Close()
 			f.prb.set(SystemSnapshot{
 				PowerSource:     PowerAC,
@@ -56,7 +107,7 @@ func TestThermalGuardrailTriggersOnHeavyTrappingSleeping(t *testing.T) {
 				t.Fatalf("expected displaysleep overridden to 1 while lid closed, got managed=%v current=%d", rep.Effective.DisplaySleep.Managed, f.disp.current)
 			}
 
-			// Thermal pressure spikes to Heavy / Trapping / Sleeping.
+			// Thermal pressure spikes to Trapping / Sleeping -> warns, disables & locks.
 			f.prb.set(SystemSnapshot{
 				PowerSource:     PowerAC,
 				BatteryPercent:  95,
@@ -80,7 +131,7 @@ func TestThermalGuardrailTriggersOnHeavyTrappingSleeping(t *testing.T) {
 			if rep.Effective.Reason == nil || *rep.Effective.Reason != ReasonThermal {
 				t.Fatalf("expected reason=thermal, got %v", rep.Effective.Reason)
 			}
-			if !rep.Guardrails.Thermal.Supported || !rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != triggerLevel {
+			if !rep.Guardrails.Thermal.Supported || !rep.Guardrails.Thermal.Enabled || !rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != triggerLevel {
 				t.Fatalf("unexpected thermal guardrail state: %+v", rep.Guardrails.Thermal)
 			}
 			if rep.Actual.ThermalPressure != triggerLevel {
@@ -91,6 +142,9 @@ func TestThermalGuardrailTriggersOnHeavyTrappingSleeping(t *testing.T) {
 			}
 			if f.st.state.Enabled || f.st.state.ExpiresAt != nil {
 				t.Fatalf("expected state.json persisted with enabled=false & expires_at=nil, got %+v", f.st.state)
+			}
+			if !strings.Contains(logBuf.String(), "warning: thermal guardrail triggered at pressure="+string(triggerLevel)) {
+				t.Fatalf("expected warn log on %s, got: %q", triggerLevel, logBuf.String())
 			}
 		})
 	}
@@ -132,21 +186,21 @@ func TestThermalGuardrailLatchNoAutoRecoveryAndUnlock(t *testing.T) {
 		t.Fatalf("unknown while unlocked must fail-safe pass: %+v", rep)
 	}
 
-	// Spike to Heavy -> trips & latches.
+	// Spike to Trapping -> trips & latches.
 	f.prb.set(SystemSnapshot{
 		PowerSource:     PowerAC,
 		BatteryPercent:  90,
 		LidState:        LidClosed,
 		ExternalDisplay: ptrBool(false),
-		ThermalPressure: ThermalHeavy,
+		ThermalPressure: ThermalTrapping,
 	})
 	rep, err = f.eng.Reconcile(ctx)
 	if err != nil || rep.Effective.Awake || !rep.Guardrails.Thermal.Active {
-		t.Fatalf("expected heavy to trigger and latch: rep=%+v err=%v", rep, err)
+		t.Fatalf("expected trapping to trigger and latch: rep=%+v err=%v", rep, err)
 	}
 
-	// Cooldown through moderate -> nominal -> unknown: MUST stay locked (never auto-recover).
-	for _, coolLevel := range []ThermalPressure{ThermalModerate, ThermalNominal, ThermalUnknown} {
+	// Cooldown through heavy -> moderate -> nominal -> unknown: MUST stay locked (never auto-recover).
+	for _, coolLevel := range []ThermalPressure{ThermalHeavy, ThermalModerate, ThermalNominal, ThermalUnknown} {
 		f.prb.set(SystemSnapshot{
 			PowerSource:     PowerAC,
 			BatteryPercent:  90,
@@ -200,7 +254,26 @@ func TestThermalGuardrailLatchNoAutoRecoveryAndUnlock(t *testing.T) {
 		t.Fatalf("config set must not unlock thermal guardrail: %+v", rep)
 	}
 
-	// Explicit enable while STILL Heavy must immediately re-trigger and re-lock.
+	// Explicit enable while STILL Trapping must immediately re-trigger and re-lock.
+	f.prb.set(SystemSnapshot{
+		PowerSource:     PowerAC,
+		BatteryPercent:  90,
+		LidState:        LidOpen,
+		ExternalDisplay: ptrBool(false),
+		ThermalPressure: ThermalTrapping,
+	})
+	rep, err = f.eng.Enable(ctx, OnAC, nil)
+	if err != nil {
+		t.Fatalf("Enable while trapping error: %v", err)
+	}
+	if rep.Effective.Awake || f.pwr.sleepDisabled || !rep.Guardrails.Thermal.Active || rep.Desired.Enabled {
+		t.Fatalf("Enable while trapping must re-trigger lock: %+v", rep)
+	}
+	if rep.Effective.Reason == nil || *rep.Effective.Reason != ReasonThermal {
+		t.Fatalf("Enable while trapping reason = %v, want thermal", rep.Effective.Reason)
+	}
+
+	// Explicit enable after cooling below trapping (e.g. Heavy or Nominal) unlocks and resumes keep-awake.
 	f.prb.set(SystemSnapshot{
 		PowerSource:     PowerAC,
 		BatteryPercent:  90,
@@ -210,29 +283,10 @@ func TestThermalGuardrailLatchNoAutoRecoveryAndUnlock(t *testing.T) {
 	})
 	rep, err = f.eng.Enable(ctx, OnAC, nil)
 	if err != nil {
-		t.Fatalf("Enable while heavy error: %v", err)
-	}
-	if rep.Effective.Awake || f.pwr.sleepDisabled || !rep.Guardrails.Thermal.Active || rep.Desired.Enabled {
-		t.Fatalf("Enable while heavy must re-trigger lock: %+v", rep)
-	}
-	if rep.Effective.Reason == nil || *rep.Effective.Reason != ReasonThermal {
-		t.Fatalf("Enable while heavy reason = %v, want thermal", rep.Effective.Reason)
-	}
-
-	// Explicit enable after cooling to Nominal unlocks and resumes keep-awake.
-	f.prb.set(SystemSnapshot{
-		PowerSource:     PowerAC,
-		BatteryPercent:  90,
-		LidState:        LidOpen,
-		ExternalDisplay: ptrBool(false),
-		ThermalPressure: ThermalNominal,
-	})
-	rep, err = f.eng.Enable(ctx, OnAC, nil)
-	if err != nil {
-		t.Fatalf("Enable after cooldown error: %v", err)
+		t.Fatalf("Enable after cooldown to heavy error: %v", err)
 	}
 	if !rep.Effective.Awake || !f.pwr.sleepDisabled || rep.Guardrails.Thermal.Active || !rep.Desired.Enabled {
-		t.Fatalf("Enable after cooldown must unlock and resume: %+v", rep)
+		t.Fatalf("Enable after cooldown to heavy must unlock and resume: %+v", rep)
 	}
 }
 
@@ -346,16 +400,16 @@ func TestThermalGuardrailIdleHeavyAndRestartNonAutoRecovery(t *testing.T) {
 	f := newDisplayLockHarness(LidOpen, ptrBool(false))
 	defer f.eng.Close()
 
-	// 1. Idle (enabled=false, no leases) experiencing transient heavy -> nominal must NOT prematurely lock.
+	// 1. Idle (enabled=false, no leases) experiencing transient trapping -> nominal must NOT prematurely lock.
 	f.prb.set(SystemSnapshot{
 		PowerSource:     PowerAC,
 		BatteryPercent:  90,
 		LidState:        LidOpen,
-		ThermalPressure: ThermalHeavy,
+		ThermalPressure: ThermalTrapping,
 	})
 	rep, err := f.eng.Reconcile(ctx)
 	if err != nil || rep.Guardrails.Thermal.Active {
-		t.Fatalf("idle heavy should not prematurely lock: rep=%+v err=%v", rep, err)
+		t.Fatalf("idle trapping should not prematurely lock: rep=%+v err=%v", rep, err)
 	}
 
 	f.prb.set(SystemSnapshot{
@@ -366,11 +420,11 @@ func TestThermalGuardrailIdleHeavyAndRestartNonAutoRecovery(t *testing.T) {
 	})
 	acq, err := f.eng.AcquireLease(ctx, 2001, "idle-then-run", false)
 	if err != nil || !acq.Awake {
-		t.Fatalf("run after idle heavy->nominal should succeed: acq=%+v err=%v", acq, err)
+		t.Fatalf("run after idle trapping->nominal should succeed: acq=%+v err=%v", acq, err)
 	}
 	_, _ = f.eng.ReleaseLease(ctx, acq.LeaseID)
 
-	// 2. Persistent enable -> Heavy trips -> persisted state.Enabled=false -> simulated daemon restart at Nominal
+	// 2. Persistent enable -> Trapping trips -> persisted state.Enabled=false -> simulated daemon restart at Nominal
 	// MUST NOT auto-recover.
 	dur := time.Hour
 	if _, err := f.eng.Enable(ctx, OnAC, &dur); err != nil {
@@ -380,10 +434,10 @@ func TestThermalGuardrailIdleHeavyAndRestartNonAutoRecovery(t *testing.T) {
 		PowerSource:     PowerAC,
 		BatteryPercent:  90,
 		LidState:        LidOpen,
-		ThermalPressure: ThermalHeavy,
+		ThermalPressure: ThermalTrapping,
 	})
 	if _, err := f.eng.Reconcile(ctx); err != nil {
-		t.Fatalf("Reconcile heavy: %v", err)
+		t.Fatalf("Reconcile trapping: %v", err)
 	}
 
 	// Simulate daemon restart with same StateStore and Nominal pressure.
@@ -402,4 +456,186 @@ func TestThermalGuardrailIdleHeavyAndRestartNonAutoRecovery(t *testing.T) {
 	if rep.Desired.Enabled || rep.Effective.Awake || f.pwr.sleepDisabled {
 		t.Fatalf("daemon restart after thermal shutdown must NOT auto-recover: %+v", rep)
 	}
+}
+
+func TestThermalGuardrailOffNoWarnNoBlockingNoLocking(t *testing.T) {
+	ctx := context.Background()
+	f := newDisplayLockHarness(LidClosed, ptrBool(false))
+	var logBuf bytes.Buffer
+	f.eng.logger = log.New(&logBuf, "", 0)
+	defer f.eng.Close()
+
+	f.prb.set(SystemSnapshot{
+		PowerSource:     PowerAC,
+		BatteryPercent:  95,
+		LidState:        LidClosed,
+		ExternalDisplay: ptrBool(false),
+		ThermalPressure: ThermalNominal,
+	})
+
+	dur := 2 * time.Hour
+	rep, err := f.eng.Enable(ctx, OnAC, &dur)
+	if err != nil || !rep.Effective.Awake || !f.pwr.sleepDisabled || f.disp.current != 1 {
+		t.Fatalf("initial Enable failed: rep=%+v err=%v", rep, err)
+	}
+	origExpires := rep.Desired.ExpiresAt
+
+	// Switch thermal-guardrail to off: must NOT alter enabled, on, expires_at, or active leases.
+	cfg, err := f.eng.ConfigSetThermalGuardrail(ctx, ThermalGuardrailOff)
+	if err != nil {
+		t.Fatalf("ConfigSetThermalGuardrail(off): %v", err)
+	}
+	if cfg.ThermalGuardrail != ThermalGuardrailOff || !cfg.Enabled || cfg.On != OnAC || cfg.ExpiresAt == nil || !cfg.ExpiresAt.Equal(*origExpires) {
+		t.Fatalf("ConfigSetThermalGuardrail(off) unexpectedly altered policy: %+v", cfg)
+	}
+
+	// Spike through heavy -> trapping -> sleeping: must NOT log any guardrail warn, keep want_awake=true,
+	// thermal_locked=false, disablesleep=1, displaysleep=1, and persistent enabled=true.
+	for _, level := range []ThermalPressure{ThermalHeavy, ThermalTrapping, ThermalSleeping} {
+		f.prb.set(SystemSnapshot{
+			PowerSource:     PowerAC,
+			BatteryPercent:  95,
+			LidState:        LidClosed,
+			ExternalDisplay: ptrBool(false),
+			ThermalPressure: level,
+		})
+		rep, err = f.eng.Reconcile(ctx)
+		if err != nil {
+			t.Fatalf("Reconcile at %s: %v", level, err)
+		}
+		if !rep.Effective.Awake || rep.WillSleepOnLidClose || !f.pwr.sleepDisabled {
+			t.Fatalf("thermal-guardrail=off must keep awake at %s: awake=%v willSleep=%v sleepDisabled=%v",
+				level, rep.Effective.Awake, rep.WillSleepOnLidClose, f.pwr.sleepDisabled)
+		}
+		if rep.Effective.Reason != nil {
+			t.Fatalf("thermal-guardrail=off must not set reason at %s: got %v", level, *rep.Effective.Reason)
+		}
+		if !rep.Effective.DisplaySleep.Managed || f.disp.current != 1 {
+			t.Fatalf("displaysleep must remain managed=1 at %s: managed=%v cur=%d", level, rep.Effective.DisplaySleep.Managed, f.disp.current)
+		}
+		if !rep.Guardrails.Thermal.Supported || rep.Guardrails.Thermal.Enabled || rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Pressure != level {
+			t.Fatalf("unexpected thermal state at %s: %+v", level, rep.Guardrails.Thermal)
+		}
+		if !rep.Desired.Enabled || rep.Desired.ExpiresAt == nil || !rep.Desired.ExpiresAt.Equal(*origExpires) || rep.Desired.ThermalGuardrail != ThermalGuardrailOff {
+			t.Fatalf("desired policy modified unexpectedly at %s: %+v", level, rep.Desired)
+		}
+		if !f.st.state.Enabled || f.st.state.ThermalGuardrail != ThermalGuardrailOff {
+			t.Fatalf("persisted state modified unexpectedly at %s: %+v", level, f.st.state)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("thermal-guardrail=off must not log any guardrail warn at %s, got:\n%s", level, logBuf.String())
+		}
+	}
+
+	// Power/battery guardrails must STILL apply while thermal-guardrail=off.
+	f.prb.set(SystemSnapshot{
+		PowerSource:     PowerBattery,
+		BatteryPercent:  80,
+		LidState:        LidClosed,
+		ExternalDisplay: ptrBool(false),
+		ThermalPressure: ThermalTrapping,
+	})
+	rep, err = f.eng.Reconcile(ctx)
+	if err != nil {
+		t.Fatalf("Reconcile on battery: %v", err)
+	}
+	if rep.Effective.Awake || f.pwr.sleepDisabled || rep.Effective.Reason == nil || *rep.Effective.Reason != ReasonOnBattery {
+		t.Fatalf("power guardrail must still block on battery: rep=%+v sleepDisabled=%v", rep, f.pwr.sleepDisabled)
+	}
+	if rep.Guardrails.Thermal.Active {
+		t.Fatalf("thermal_locked must stay false while off: %+v", rep.Guardrails.Thermal)
+	}
+}
+
+func TestThermalGuardrailSwitchTransitionsAndLockClearing(t *testing.T) {
+	ctx := context.Background()
+	f := newDisplayLockHarness(LidClosed, ptrBool(false))
+	defer f.eng.Close()
+
+	// Invalid mode must be rejected.
+	if _, err := f.eng.ConfigSetThermalGuardrail(ctx, ThermalGuardrailMode("true")); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for invalid mode, got %v", err)
+	}
+
+	// 1. Trigger lock under default on mode at Trapping (persistent policy only, no active leases).
+	f.prb.set(SystemSnapshot{
+		PowerSource:     PowerAC,
+		BatteryPercent:  90,
+		LidState:        LidClosed,
+		ExternalDisplay: ptrBool(false),
+		ThermalPressure: ThermalNominal,
+	})
+	if _, err := f.eng.Enable(ctx, OnAC, nil); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	f.prb.set(SystemSnapshot{
+		PowerSource:     PowerAC,
+		BatteryPercent:  90,
+		LidState:        LidClosed,
+		ExternalDisplay: ptrBool(false),
+		ThermalPressure: ThermalTrapping,
+	})
+	rep, err := f.eng.Reconcile(ctx)
+	if err != nil || !rep.Guardrails.Thermal.Active || rep.Desired.Enabled {
+		t.Fatalf("expected locked & disabled after trapping: rep=%+v err=%v", rep, err)
+	}
+
+	// 2. Switch on -> off clears in-memory thermalLocked WITHOUT auto-enabling persistent policy.
+	cfg, err := f.eng.ConfigSetThermalGuardrail(ctx, ThermalGuardrailOff)
+	if err != nil {
+		t.Fatalf("ConfigSetThermalGuardrail(off): %v", err)
+	}
+	if cfg.Enabled || cfg.ThermalGuardrail != ThermalGuardrailOff {
+		t.Fatalf("on->off must not auto-enable: %+v", cfg)
+	}
+	rep, err = f.eng.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status after on->off: %v", err)
+	}
+	if rep.Guardrails.Thermal.Active || rep.Guardrails.Thermal.Enabled || rep.Desired.Enabled || rep.Effective.Awake || rep.Effective.Reason != nil {
+		t.Fatalf("expected lock cleared and still disabled after on->off: %+v", rep)
+	}
+
+	// 3. User can now explicitly enable even while pressure is still Trapping!
+	rep, err = f.eng.Enable(ctx, OnAC, nil)
+	if err != nil {
+		t.Fatalf("Enable while off+trapping: %v", err)
+	}
+	if !rep.Effective.Awake || !f.pwr.sleepDisabled || !rep.Desired.Enabled || rep.Guardrails.Thermal.Active {
+		t.Fatalf("Enable under off+trapping should succeed without locking: %+v", rep)
+	}
+
+	// 4. Switch off -> on while demand_awake && trapping immediately triggers guardrail & locks.
+	cfg, err = f.eng.ConfigSetThermalGuardrail(ctx, ThermalGuardrailOn)
+	if err != nil {
+		t.Fatalf("ConfigSetThermalGuardrail(on): %v", err)
+	}
+	if cfg.ThermalGuardrail != ThermalGuardrailOn || cfg.Enabled {
+		t.Fatalf("off->on while trapping should trigger lock and persist enabled=false: %+v", cfg)
+	}
+	rep, err = f.eng.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status after off->on: %v", err)
+	}
+	if rep.Effective.Awake || f.pwr.sleepDisabled || f.disp.current != 10 || !rep.Guardrails.Thermal.Active || !rep.Guardrails.Thermal.Enabled {
+		t.Fatalf("off->on while trapping must enforce guardrail immediately: rep=%+v sleepDisabled=%v disp=%d", rep, f.pwr.sleepDisabled, f.disp.current)
+	}
+
+	// 5. With an active run lease while thermally locked, switching on -> off clears lock
+	// and allows the active lease to resume keep-awake without auto-enabling persistent policy.
+	acq, err := f.eng.AcquireLease(ctx, 3001, "remote-agent", true)
+	if err != nil || acq.Awake {
+		t.Fatalf("lease while locked should be blocked: acq=%+v err=%v", acq, err)
+	}
+	if _, err := f.eng.ConfigSetThermalGuardrail(ctx, ThermalGuardrailOff); err != nil {
+		t.Fatalf("ConfigSetThermalGuardrail(off) with active lease: %v", err)
+	}
+	rep, err = f.eng.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status with lease after on->off: %v", err)
+	}
+	if rep.Desired.Enabled || !rep.Effective.Awake || !f.pwr.sleepDisabled || rep.Guardrails.Thermal.Active {
+		t.Fatalf("active lease should resume after on->off without auto-enabling policy: %+v", rep)
+	}
+	_, _ = f.eng.ReleaseLease(ctx, acq.LeaseID)
 }

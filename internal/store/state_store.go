@@ -106,14 +106,15 @@ func (s *FileStateStore) checkHomeAvailable() error {
 // persistedStateRaw uses pointer fields for newly added keys so Load distinguishes
 // omitted legacy keys (backfilled with spec defaults) from explicit 0/false values (spec section 5.3).
 type persistedStateRaw struct {
-	SchemaVersion  int           `json:"schema_version"`
-	Enabled        bool          `json:"enabled"`
-	On             core.OnPolicy `json:"on"`
-	MinBattery     int           `json:"min_battery"`
-	DisplaySleep   *int          `json:"display_sleep"`
-	LockOnLidClose *bool         `json:"lock_on_lid_close"`
-	ExpiresAt      *time.Time    `json:"expires_at"`
-	UpdatedAt      time.Time     `json:"updated_at"`
+	SchemaVersion    int                        `json:"schema_version"`
+	Enabled          bool                       `json:"enabled"`
+	On               core.OnPolicy              `json:"on"`
+	MinBattery       int                        `json:"min_battery"`
+	DisplaySleep     *int                       `json:"display_sleep"`
+	LockOnLidClose   *bool                      `json:"lock_on_lid_close"`
+	ThermalGuardrail *core.ThermalGuardrailMode `json:"thermal_guardrail"`
+	ExpiresAt        *time.Time                 `json:"expires_at"`
+	UpdatedAt        time.Time                  `json:"updated_at"`
 }
 
 // Load reads and validates state.json (spec section 5.1 & 5.3).
@@ -169,16 +170,21 @@ func parsePersistedState(data []byte) (core.PersistedState, bool) {
 	if raw.LockOnLidClose != nil {
 		lockOnLidClose = *raw.LockOnLidClose
 	}
+	thermalGuardrail := core.DefaultThermalGuardrail
+	if raw.ThermalGuardrail != nil {
+		thermalGuardrail = *raw.ThermalGuardrail
+	}
 
 	st := core.PersistedState{
-		SchemaVersion:  raw.SchemaVersion,
-		Enabled:        raw.Enabled,
-		On:             raw.On,
-		MinBattery:     raw.MinBattery,
-		DisplaySleep:   displaySleep,
-		LockOnLidClose: lockOnLidClose,
-		ExpiresAt:      raw.ExpiresAt,
-		UpdatedAt:      raw.UpdatedAt,
+		SchemaVersion:    raw.SchemaVersion,
+		Enabled:          raw.Enabled,
+		On:               raw.On,
+		MinBattery:       raw.MinBattery,
+		DisplaySleep:     displaySleep,
+		LockOnLidClose:   lockOnLidClose,
+		ThermalGuardrail: thermalGuardrail,
+		ExpiresAt:        raw.ExpiresAt,
+		UpdatedAt:        raw.UpdatedAt,
 	}
 	if !validatePersistedState(st) {
 		return core.PersistedState{}, false
@@ -205,6 +211,9 @@ func validatePersistedState(st core.PersistedState) bool {
 	if !core.ValidateDisplaySleep(st.DisplaySleep) {
 		return false
 	}
+	if !st.ThermalGuardrail.Valid() {
+		return false
+	}
 	return true
 }
 
@@ -228,6 +237,9 @@ func (s *FileStateStore) Save(state core.PersistedState) error {
 
 	if state.SchemaVersion == 0 {
 		state.SchemaVersion = core.SchemaVersion
+	}
+	if state.ThermalGuardrail == "" {
+		state.ThermalGuardrail = core.DefaultThermalGuardrail
 	}
 	payload, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {

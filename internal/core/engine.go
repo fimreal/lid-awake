@@ -613,14 +613,15 @@ func (e *Engine) configViewLocked() ConfigView {
 		exp = &t
 	}
 	return ConfigView{
-		Enabled:        e.state.Enabled,
-		On:             e.state.On,
-		MinBattery:     e.state.MinBattery,
-		ResumeBattery:  ResumeBattery(e.state.MinBattery),
-		DisplaySleep:   e.state.DisplaySleep,
-		LockOnLidClose: e.state.LockOnLidClose,
-		ExpiresAt:      exp,
-		StateLoaded:    e.stateLoaded,
+		Enabled:          e.state.Enabled,
+		On:               e.state.On,
+		MinBattery:       e.state.MinBattery,
+		ResumeBattery:    ResumeBattery(e.state.MinBattery),
+		DisplaySleep:     e.state.DisplaySleep,
+		LockOnLidClose:   e.state.LockOnLidClose,
+		ThermalGuardrail: e.state.ThermalGuardrail.Normalized(),
+		ExpiresAt:        exp,
+		StateLoaded:      e.stateLoaded,
 	}
 }
 
@@ -740,6 +741,54 @@ func (e *Engine) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (Con
 	}
 
 	e.state = next
+	e.mu.Unlock()
+
+	snap, seq := e.sampleSnapshot(ctx)
+
+	e.mu.Lock()
+	report, pendingLock, err := e.reconcileWithSnapshotLocked(ctx, snap, seq, true)
+	view := e.configViewLocked()
+	e.mu.Unlock()
+	_, _ = e.finishPendingLock(report, pendingLock, err)
+	return view, nil
+}
+
+// ConfigSetThermalGuardrail updates only thermal_guardrail ("on" | "off") and reconciles (spec section 3.3.3 & 4.2.5).
+// Switching from on -> off clears any in-memory thermalLocked latch without auto-enabling persistent policy.
+func (e *Engine) ConfigSetThermalGuardrail(ctx context.Context, mode ThermalGuardrailMode) (ConfigView, error) {
+	if !mode.Valid() {
+		return ConfigView{}, fmt.Errorf("%w: thermal-guardrail must be \"on\" or \"off\"", ErrInvalidArg)
+	}
+
+	e.mu.Lock()
+	if e.writesSuspended {
+		e.mu.Unlock()
+		return ConfigView{}, ErrWritesSuspended
+	}
+	e.tryLoadOverrideLocked()
+	e.tryLoadStateLocked()
+
+	now := e.clock.Now().UTC()
+	next := e.state
+	next.SchemaVersion = SchemaVersion
+	next.ThermalGuardrail = mode
+	next.UpdatedAt = now
+
+	if e.store != nil {
+		if err := e.store.Save(next); err != nil {
+			e.mu.Unlock()
+			return ConfigView{}, fmt.Errorf("save state: %w", err)
+		}
+		e.stateLoaded = true
+	}
+
+	e.state = next
+	if mode == ThermalGuardrailOff {
+		// Clear existing in-memory thermal lock without modifying enabled/on/expires_at or auto-enabling.
+		e.thermalLocked = false
+		e.thermalTrippedAt = nil
+		e.thermalTrippedPressure = ""
+	}
 	e.mu.Unlock()
 
 	snap, seq := e.sampleSnapshot(ctx)
@@ -1982,6 +2031,9 @@ func (e *Engine) buildStatusReportLocked(
 		pressure = ThermalUnknown
 	}
 
+	thermalMode := e.state.ThermalGuardrail.Normalized()
+	thermalEnabled := thermalMode.IsEnabled()
+
 	return StatusReport{
 		SchemaVersion:       SchemaVersion,
 		WillSleepOnLidClose: !actualSleepDisabled,
@@ -2000,14 +2052,15 @@ func (e *Engine) buildStatusReportLocked(
 			LockOnLidClose: e.effectiveLockStatusLocked(lockState),
 		},
 		Desired: DesiredStatus{
-			Enabled:        e.state.Enabled,
-			On:             e.state.On,
-			MinBattery:     e.state.MinBattery,
-			ResumeBattery:  ResumeBattery(e.state.MinBattery),
-			DisplaySleep:   e.state.DisplaySleep,
-			LockOnLidClose: e.state.LockOnLidClose,
-			ExpiresAt:      expCopy,
-			ActiveLeases:   activeLeases,
+			Enabled:          e.state.Enabled,
+			On:               e.state.On,
+			MinBattery:       e.state.MinBattery,
+			ResumeBattery:    ResumeBattery(e.state.MinBattery),
+			DisplaySleep:     e.state.DisplaySleep,
+			LockOnLidClose:   e.state.LockOnLidClose,
+			ThermalGuardrail: thermalMode,
+			ExpiresAt:        expCopy,
+			ActiveLeases:     activeLeases,
 		},
 		Actual: ActualStatus{
 			DaemonRunning:        true,
@@ -2026,9 +2079,10 @@ func (e *Engine) buildStatusReportLocked(
 			LowBatteryPaused: e.lowBatteryPaused,
 			Thermal: ThermalGuardrailState{
 				Supported: true,
+				Enabled:   thermalEnabled,
 				Active:    e.thermalLocked,
 				Pressure:  pressure,
-				Note:      FormatThermalGuardrailNote(true, e.thermalLocked, pressure, e.thermalTrippedPressure),
+				Note:      FormatThermalGuardrailNote(true, thermalEnabled, e.thermalLocked, pressure, e.thermalTrippedPressure),
 			},
 		},
 	}
@@ -2114,16 +2168,29 @@ func (e *Engine) evalPowerAndBatteryGuardrailLocked(snap SystemSnapshot, effecti
 	}
 }
 
-// evalThermalGuardrail reports whether the snapshot's thermal pressure alone is below Heavy
-// (true for nominal/moderate/unknown; false for heavy/trapping/sleeping) (spec section 4.2.5).
+// evalThermalGuardrail reports whether the snapshot's thermal pressure alone is below Trapping
+// (true for nominal/moderate/heavy/unknown; false for trapping/sleeping) (spec section 4.2.5).
 func evalThermalGuardrail(snap SystemSnapshot) bool {
-	return !snap.ThermalPressure.TriggersGuardrail()
+	return !snap.ThermalPressure.TriggersThermalShutdown()
 }
 
-// evalThermalGuardrailLocked enforces the latching, non-auto-recovering global thermal guardrail:
-// heavy/trapping/sleeping while demandAwake trips and latches thermalLocked, turns off and persists
-// state.Enabled=false, and keeps blocking even after pressure drops until explicit enable (spec section 4.2.5).
+// evalThermalGuardrailForMode evaluates thermal guardrail pass/fail respecting thermal_guardrail mode.
+// When mode is "off", it always passes with no warnings or blocking.
+func evalThermalGuardrailForMode(mode ThermalGuardrailMode, snap SystemSnapshot) bool {
+	if mode.IsOff() {
+		return true
+	}
+	return evalThermalGuardrail(snap)
+}
+
+// evalThermalGuardrailLocked enforces the latching, non-auto-recovering global thermal guardrail when
+// thermal_guardrail=on (triggering only at trapping/sleeping; heavy and below are silent no-ops),
+// and completely skips warnings, locking, and blocking at all levels when thermal_guardrail=off (spec section 4.2.5).
 func (e *Engine) evalThermalGuardrailLocked(now time.Time, snap SystemSnapshot, demandAwake bool) (bool, *Reason) {
+	if e.state.ThermalGuardrail.IsOff() {
+		return true, nil
+	}
+
 	if !e.thermalLocked && demandAwake && !evalThermalGuardrail(snap) {
 		e.thermalLocked = true
 		t := now
