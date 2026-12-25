@@ -663,6 +663,8 @@ func (a *App) warnIfGuardrailPaused(res core.LeaseAcquireResult) {
 		return
 	}
 	switch *res.Reason {
+	case core.ReasonThermal:
+		_, _ = fmt.Fprintln(a.Stderr, "警告：已登记保活租约，但当前已触发温度护栏并锁定关闭（thermal），暂未阻止睡眠；请待设备降温后运行 lid-awake enable 解除。")
 	case core.ReasonOnBattery:
 		_, _ = fmt.Fprintln(a.Stderr, "警告：已登记保活租约，但当前电池供电且策略为「仅接电源」（on-battery），暂未阻止睡眠；接通电源后自动生效。")
 	case core.ReasonLowBattery:

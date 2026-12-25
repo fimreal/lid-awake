@@ -40,7 +40,7 @@ const rootHelp = `lid-awake - 让 Apple Silicon MacBook 合上盖子后保持运
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖保活期间默认自动熄屏（1 分钟）并锁屏，可通过 config set display-sleep / lock-on-lid-close 调整或关闭。
-  - 当前版本不含温度保护（MVP 不提供温度护栏）。
+  - 温度护栏：热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定（不自动恢复，需降温后重新 enable）。
   - 使用 "lid-awake help <command>" 或 "lid-awake <command> --help" 查看子命令详情。
 `
 
@@ -67,7 +67,7 @@ Flags:
   - --for 不传 = 一直生效直到 disable。
   - run 不能带 --for，定时保活请使用 enable --for；单次任务如需临时覆盖供电/熄屏/锁屏策略，可在 run -- 前传 --on / --display-sleep / --lock-on-lid-close。
   - 合盖熄屏与锁屏默认开启，可通过 lid-awake config set display-sleep / lock-on-lid-close 调整或关闭。
-  - 当前版本不含温度保护。
+  - 温度护栏：热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定（不自动恢复，需降温后重新 enable）；仍请保持设备通风良好。
 `
 
 const disableHelp = `lid-awake disable
@@ -83,7 +83,7 @@ Flags:
 
 说明:
   - 若当前仍有活跃的 run 保活任务，任务结束前仍由租约维持防睡，结束后恢复睡眠。
-  - 当前版本不含温度保护。
+  - 若当前无活跃 run 租约且处于温度护栏锁定态，disable 会清除内存锁定态（保持关闭）。
 `
 
 const runHelp = `lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
@@ -111,9 +111,9 @@ Flags:
 说明:
   - run 仅申请内存临时租约，不修改 ~/.lid-awake/state.json 中的持久策略（--for 不传 = 一直生效直到 disable）。
   - run 不能带 --for（误带返回退出码 2），定时保活请使用 enable --for。
-  - 低电量护栏（min-battery）始终全局生效；未传租约级 flag 时继承全局配置。
+  - 低电量护栏（min-battery）与温度护栏（heavy 及以上锁定关闭）始终全局生效，不可通过 run 租约覆盖；未传租约级 flag 时继承全局配置。
   - 活跃租约可通过 lid-awake lease list 查看、lid-awake lease stop <lease_id> 停止。
-  - 当前版本不含温度保护。
+  - 温度护栏触发后不自动恢复，需待设备降温后重新运行 lid-awake enable。
 `
 
 const leaseHelp = `lid-awake lease <list|stop> [args...]
@@ -149,7 +149,7 @@ Flags:
   lid-awake status --json
 
 说明:
-  - 当前版本不含温度保护。
+  - 展示实时系统热压力等级与温度护栏状态（heavy 及以上触发锁定保护，不自动恢复）。
 `
 
 const configHelp = `lid-awake config <get|set> [key] [value]
@@ -174,7 +174,7 @@ Flags:
   lid-awake config set lock-on-lid-close off
 
 说明:
-  - 当前版本不含温度保护。
+  - 修改配置不会解除已触发的温度护栏锁定态（需待设备降温后运行 lid-awake enable）。
 `
 
 const installHelp = `sudo lid-awake install
@@ -189,7 +189,7 @@ Flags:
 
 说明:
   - 仅支持 Apple Silicon macOS，需管理员权限（sudo），默认处于关闭状态（enabled=false；display-sleep=1、lock-on-lid-close=on）。
-  - 当前版本不含温度保护。
+  - 内置温度护栏（热压力达到 heavy 及以上自动关闭防睡、还原 displaysleep 并锁定，不自动恢复）。
 `
 
 const uninstallHelp = `sudo lid-awake uninstall

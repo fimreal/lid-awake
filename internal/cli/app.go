@@ -50,6 +50,7 @@ type App struct {
 	ConsoleUser     core.ConsoleUserResolver
 	ScreenLocker    core.ScreenLocker
 	LidWatcher      core.LidEventWatcher
+	ThermalWatcher  core.ThermalEventWatcher
 	LeaseTerminator core.LeaseTerminator
 	LockImmediateFn func() error
 	InstallDeps     *install.Deps
@@ -240,6 +241,13 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 		return a.handleClientError("开启防睡策略失败", err)
 	}
 
+	// Spec section 3.3.1: thermal guardrail re-triggered immediately on enable while still >= heavy.
+	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonThermal {
+		_, _ = fmt.Fprintf(a.Stdout, "! 当前热压力过高（%s），温度护栏已触发并锁定关闭；请待设备降温后重新运行 lid-awake enable。\n",
+			report.Actual.ThermalPressure)
+		a.printStatusWarnings(report)
+		return ExitOK
+	}
 	// Spec section 3.3.1: on battery with --on ac succeeds (exit 0) and prints clear guidance.
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonOnBattery {
 		_, _ = fmt.Fprintln(a.Stdout, "✓ 已开启策略，但当前电池供电暂不生效；接通电源后自动生效，或运行 lid-awake enable --on battery")
@@ -452,12 +460,15 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 		BatteryPercent:  0,
 		LidState:        core.LidUnknown,
 		ExternalDisplay: nil,
-		ThermalPressure: core.ThermalNominal,
+		ThermalPressure: core.ThermalUnknown,
 	}
 	if a.Probe != nil {
 		if s, err := a.Probe.Snapshot(ctx); err == nil {
 			snap = s
 		}
+	}
+	if snap.ThermalPressure == "" {
+		snap.ThermalPressure = core.ThermalUnknown
 	}
 	sleepDisabled := false
 	if a.Power != nil {
@@ -528,10 +539,10 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 		Guardrails: core.GuardrailsStatus{
 			LowBatteryPaused: false,
 			Thermal: core.ThermalGuardrailState{
-				Supported: false,
+				Supported: true,
 				Active:    false,
 				Pressure:  snap.ThermalPressure,
-				Note:      core.ThermalNotSupportedNote,
+				Note:      core.FormatThermalGuardrailNote(false, false, snap.ThermalPressure, ""),
 			},
 		},
 	}
@@ -786,6 +797,10 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 	if lidWatcher == nil {
 		lidWatcher = sys.NewLidEventWatcher()
 	}
+	thermalWatcher := a.ThermalWatcher
+	if thermalWatcher == nil {
+		thermalWatcher = sys.NewThermalEventWatcher()
+	}
 	leaseTerminator := a.LeaseTerminator
 	if leaseTerminator == nil {
 		leaseTerminator = sys.NewOSLeaseTerminator(nil)
@@ -812,6 +827,7 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) int {
 		Logger:            logger,
 		PowerWatcher:      sys.NewPowerEventWatcher(),
 		LidWatcher:        lidWatcher,
+		ThermalWatcher:    thermalWatcher,
 	})
 
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)

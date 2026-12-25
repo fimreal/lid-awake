@@ -138,7 +138,7 @@ type SystemProbeOptions struct {
 }
 
 // MacSystemProbe queries `pmset -g batt`, `ioreg -r -k AppleClamshellState`,
-// and `system_profiler SPDisplaysDataType -json`.
+// `notifyutil -g com.apple.system.thermalpressurelevel`, and `system_profiler SPDisplaysDataType -json`.
 type MacSystemProbe struct {
 	runner            CommandRunner
 	cmdTimeout        time.Duration
@@ -279,7 +279,7 @@ func (p *MacSystemProbe) Snapshot(ctx context.Context) (core.SystemSnapshot, err
 		BatteryPercent:  0,
 		LidState:        core.LidUnknown,
 		ExternalDisplay: nil,
-		ThermalPressure: core.ThermalNominal,
+		ThermalPressure: core.ThermalUnknown,
 	}
 
 	var battErr, lidErr error
@@ -314,6 +314,18 @@ func (p *MacSystemProbe) Snapshot(ctx context.Context) (core.SystemSnapshot, err
 		lidErr = err
 	} else {
 		lidErr = lidCtxErr
+	}
+
+	// Thermal pressure probe via `notifyutil -g com.apple.system.thermalpressurelevel`
+	// (CGO_ENABLED=0 compatible, spec section 4.2.5); failure/timeout degrades fail-safe to unknown.
+	thermCtx, thermCancel := withBoundedTimeout(ctx, p.cmdTimeout)
+	out, err = p.runner.Output(thermCtx, "notifyutil", "-g", ThermalPressureNotifyKey)
+	thermCtxErr := thermCtx.Err()
+	thermCancel()
+	if err == nil && thermCtxErr == nil {
+		if pressure, tErr := ParseNotifyUtilThermalPressure(string(out)); tErr == nil {
+			snap.ThermalPressure = pressure
+		}
 	}
 
 	// External display probe is best-effort with independent short timeout (and optional TTL cache);

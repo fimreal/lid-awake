@@ -25,7 +25,7 @@ const (
 	DefaultStatusPolicyWait   = 50 * time.Millisecond
 	DefaultLeaseStopGrace     = 2 * time.Second
 
-	ThermalNotSupportedNote = "MVP 不含温度保护（预留 v1.1）"
+	ThermalSupportedNote = "已启用（heavy 及以上触发保护并锁定，不自动恢复）"
 )
 
 type OnPolicy string
@@ -66,9 +66,46 @@ const (
 	ThermalUnknown  ThermalPressure = "unknown"
 )
 
+// TriggersGuardrail reports whether p is at or above Heavy (heavy / trapping / sleeping).
+func (p ThermalPressure) TriggersGuardrail() bool {
+	switch p {
+	case ThermalHeavy, ThermalTrapping, ThermalSleeping:
+		return true
+	default:
+		return false
+	}
+}
+
+// FormatThermalGuardrailNote returns the spec-aligned human-readable note for guardrails.thermal.note.
+func FormatThermalGuardrailNote(daemonRunning, active bool, current, tripped ThermalPressure) string {
+	if current == "" {
+		current = ThermalUnknown
+	}
+	if !daemonRunning {
+		if current == ThermalUnknown {
+			return "后台服务未运行；无法读取系统热压力等级（已安全降级为 unknown）"
+		}
+		return "后台服务未运行（温度护栏由 daemon 实时监控，heavy 及以上触发锁定保护）"
+	}
+	if active {
+		if current.TriggersGuardrail() {
+			return "已触发温度护栏（当前 " + string(current) + "），已关闭防睡并锁定，不自动恢复；待降温后需显式运行 lid-awake enable"
+		}
+		if tripped != "" && tripped != ThermalUnknown {
+			return "已触发温度护栏（触发时 " + string(tripped) + "，当前 " + string(current) + "），仍处于锁定状态且不自动恢复；请显式运行 lid-awake enable 解除"
+		}
+		return "已触发温度护栏（当前 " + string(current) + "），仍处于锁定状态且不自动恢复；请显式运行 lid-awake enable 解除"
+	}
+	if current == ThermalUnknown {
+		return "无法读取系统热压力等级（已安全降级为 unknown，暂未触发保护）"
+	}
+	return ThermalSupportedNote
+}
+
 type Reason string
 
 const (
+	ReasonThermal       Reason = "thermal"
 	ReasonOnBattery     Reason = "on-battery"
 	ReasonLowBattery    Reason = "low-battery"
 	ReasonExpired       Reason = "expired"

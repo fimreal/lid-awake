@@ -17,6 +17,12 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 	if report.Actual.ScreenLockPolicy.Mode == "" {
 		report.Actual.ScreenLockPolicy.Mode = core.ScreenLockUnknown
 	}
+	if report.Actual.ThermalPressure == "" {
+		report.Actual.ThermalPressure = core.ThermalUnknown
+	}
+	if report.Guardrails.Thermal.Pressure == "" {
+		report.Guardrails.Thermal.Pressure = report.Actual.ThermalPressure
+	}
 	b, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return "", err
@@ -45,6 +51,15 @@ func StatusWarnings(report core.StatusReport) []string {
 	}
 	if report.Guardrails.LowBatteryPaused {
 		warnings = append(warnings, fmt.Sprintf("低电量护栏已暂停保活（当前 %d%%，恢复阈值 %d%%）。", report.Actual.BatteryPercent, report.Desired.ResumeBattery))
+	}
+	if report.Guardrails.Thermal.Active {
+		pressure := report.Guardrails.Thermal.Pressure
+		if pressure == "" {
+			pressure = report.Actual.ThermalPressure
+		}
+		warnings = append(warnings, fmt.Sprintf("温度护栏已触发并锁定关闭（当前热压力：%s），不自动恢复；请待设备降温后运行 lid-awake enable 解除。", pressure))
+	} else if report.Actual.DaemonRunning && report.Actual.ThermalPressure == core.ThermalUnknown {
+		warnings = append(warnings, "无法读取系统热压力等级（已安全降级为 unknown），温度护栏暂未触发。")
 	}
 	return warnings
 }
@@ -81,6 +96,21 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 		case core.ReasonDaemonStopped:
 			b.WriteString("原因：后台服务未运行（daemon-stopped）\n")
 			b.WriteString("下一步：运行 sudo lid-awake install 安装并启动服务\n")
+		case core.ReasonThermal:
+			pressure := report.Actual.ThermalPressure
+			if pressure == "" {
+				pressure = report.Guardrails.Thermal.Pressure
+			}
+			if pressure == "" {
+				pressure = core.ThermalUnknown
+			}
+			if pressure.TriggersGuardrail() {
+				b.WriteString(fmt.Sprintf("原因：当前热压力过高（%s），已触发温度保护并锁定关闭，不自动恢复（thermal）\n", pressure))
+				b.WriteString("下一步：请待设备降温后重新运行 lid-awake enable\n")
+			} else {
+				b.WriteString(fmt.Sprintf("原因：已触发温度保护并锁定关闭（当前热压力：%s），不自动恢复（thermal）\n", pressure))
+				b.WriteString("下一步：确认设备已降温后运行 lid-awake enable 重新开启\n")
+			}
 		case core.ReasonOnBattery:
 			b.WriteString("原因：当前电池供电，策略为「仅接电源」（on-battery）\n")
 			b.WriteString("下一步：接上电源后自动生效，或运行 lid-awake enable --on battery\n")
@@ -156,9 +186,33 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 		}
 	}
 
-	// Fixed thermal disclaimer line.
-	b.WriteString("温度保护：不含（MVP 不提供）\n")
+	// Thermal guardrail line (spec section 3.3.5).
+	b.WriteString(formatThermalLine(report) + "\n")
 	return b.String()
+}
+
+func formatThermalLine(report core.StatusReport) string {
+	th := report.Guardrails.Thermal
+	pressure := th.Pressure
+	if pressure == "" {
+		pressure = report.Actual.ThermalPressure
+	}
+	if pressure == "" {
+		pressure = core.ThermalUnknown
+	}
+	if !report.Actual.DaemonRunning {
+		return fmt.Sprintf("温度保护：已启用（后台服务未运行；当前热压力：%s）", pressure)
+	}
+	if th.Active {
+		if pressure.TriggersGuardrail() {
+			return fmt.Sprintf("温度保护：已触发并锁定（当前热压力：%s；已关闭防睡且不自动恢复，降温后需运行 lid-awake enable）", pressure)
+		}
+		return fmt.Sprintf("温度保护：已触发并锁定（当前热压力：%s；仍保持关闭且不自动恢复，请运行 lid-awake enable 解除）", pressure)
+	}
+	if pressure == core.ThermalUnknown {
+		return "温度保护：已启用（当前热压力：unknown，读取失败已安全降级；heavy 及以上自动关闭并锁定）"
+	}
+	return fmt.Sprintf("温度保护：已启用（当前热压力：%s；heavy 及以上自动关闭并锁定）", pressure)
 }
 
 func formatDisplaySleepLine(report core.StatusReport) string {

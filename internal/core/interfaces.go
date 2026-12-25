@@ -92,6 +92,12 @@ type LidEventWatcher interface {
 	Watch(ctx context.Context) <-chan struct{}
 }
 
+// ThermalEventWatcher emits notifications when macOS Thermal Pressure level changes
+// (pure Go via `notifyutil -w com.apple.system.thermalpressurelevel`, CGO_ENABLED=0 compatible) (spec section 9.1).
+type ThermalEventWatcher interface {
+	Watch(ctx context.Context) <-chan struct{}
+}
+
 // LeaseTerminator abstracts verifying process owner UID (anti-PID-reuse) and stopping
 // a lease's wrapper/child process (SIGTERM with grace timeout -> SIGKILL escalation) (spec section 9.1).
 type LeaseTerminator interface {
