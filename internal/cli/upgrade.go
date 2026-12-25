@@ -48,7 +48,7 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 	var targetTag string
 	for _, arg := range args {
 		if arg == "-h" || arg == "--help" {
-			_, _ = io.WriteString(a.Stdout, upgradeHelp)
+			_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "upgrade", upgradeHelp))
 			return ExitOK
 		}
 		if strings.HasPrefix(arg, "-") {

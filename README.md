@@ -114,3 +114,8 @@ go test -v -tags=integration ./...   # macOS 集成测试
 ```
 
 更多细节（状态机、安全护栏、退出码、IPC、配置项与完整恢复流程）见 [docs/spec.md](docs/spec.md)。许可证见 [LICENSE](LICENSE)。
+
+
+### Language selection
+
+Root help recognizes Simplified Chinese, Traditional Chinese, English, Japanese, and Korean. `LID_AWAKE_LANG` overrides the process locale; otherwise `LC_ALL`, `LC_MESSAGES`, then `LANG` are checked. Values such as `zh_CN`, `zh-Hans`, `zh_TW`, `en_US`, `ja_JP`, and `ko_KR` are accepted. Unknown/empty values fall back to English. Locale data is not persisted.

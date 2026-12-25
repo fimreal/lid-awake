@@ -1507,3 +1507,8 @@ type DaemonChecker interface {
 | **v2** | 菜单栏 GUI | 远期规划 | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
 | **v2** | Apple Developer ID 签名与 Notarization | 远期规划 | 为 GitHub Release 产物补齐 Apple Developer ID 正式签名与 Notarization 公证，消除首次运行 Gatekeeper 拦截 |
 | **远期探索** | Agent 活动感知（hook-only 试点） | 仅作方向记录（不入 MVP / v1.1） | 未来如需支持，仅按单工具、hook-only、用户态 helper 试点，复用现有 `run` 租约与状态机，失败回退显式 `run` |
+
+
+## Locale behavior
+
+The CLI locale resolver supports `zh_CN`/`zh-Hans`, Traditional Chinese variants (`zh-Hant`, `zh_TW`, `zh_HK`, `zh_MO`), English, Japanese, and Korean. Plain `zh` defaults to Simplified Chinese. `LID_AWAKE_LANG` overrides `LC_ALL`, `LC_MESSAGES`, and `LANG` (in that order); unsupported or missing locales fall back to English. Locale values are read per invocation and never written to logs, state, IPC, or shared storage. Machine-readable JSON and daemon behavior are unchanged.

@@ -151,7 +151,7 @@ func formatCommandSummary(cmdArgs []string) string {
 func (a *App) cmdRun(ctx context.Context, args []string) int {
 	detached, policy, showHelp, cmdArgs, errMsg := parseRunArgs(args)
 	if showHelp {
-		_, _ = io.WriteString(a.Stdout, runHelp)
+		_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "run", runHelp))
 		return ExitOK
 	}
 	if errMsg != "" {

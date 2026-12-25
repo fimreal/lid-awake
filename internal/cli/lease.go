@@ -12,7 +12,7 @@ import (
 
 func (a *App) cmdLease(ctx context.Context, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, _ = io.WriteString(a.Stdout, leaseHelp)
+		_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "lease", leaseHelp))
 		return ExitOK
 	}
 
@@ -35,7 +35,7 @@ func (a *App) cmdLeaseList(ctx context.Context, args []string) int {
 	for _, arg := range args {
 		switch arg {
 		case "-h", "--help":
-			_, _ = io.WriteString(a.Stdout, leaseHelp)
+			_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "lease", leaseHelp))
 			return ExitOK
 		case "--json":
 			asJSON = true
@@ -68,7 +68,7 @@ func (a *App) cmdLeaseList(ctx context.Context, args []string) int {
 func (a *App) cmdLeaseStop(ctx context.Context, args []string) int {
 	for _, arg := range args {
 		if arg == "-h" || arg == "--help" {
-			_, _ = io.WriteString(a.Stdout, leaseHelp)
+			_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "lease", leaseHelp))
 			return ExitOK
 		}
 	}

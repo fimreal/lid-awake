@@ -102,7 +102,7 @@ func (a *App) now() time.Time {
 // Run executes args (excluding argv[0]) and returns the process exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		_, _ = io.WriteString(a.Stdout, rootHelp)
+		_, _ = io.WriteString(a.Stdout, localizedRootHelp(CurrentLanguage()))
 		return ExitOK
 	}
 
@@ -111,7 +111,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 	switch cmd {
 	case "-h", "--help":
-		_, _ = io.WriteString(a.Stdout, rootHelp)
+		_, _ = io.WriteString(a.Stdout, localizedRootHelp(CurrentLanguage()))
 		return ExitOK
 	case "help":
 		return a.cmdHelp(rest)
@@ -153,7 +153,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 func (a *App) cmdHelp(args []string) int {
 	if len(args) == 0 {
-		_, _ = io.WriteString(a.Stdout, rootHelp)
+		_, _ = io.WriteString(a.Stdout, localizedRootHelp(CurrentLanguage()))
 		return ExitOK
 	}
 	if len(args) > 1 {
@@ -161,7 +161,7 @@ func (a *App) cmdHelp(args []string) int {
 		return ExitInvalidArg
 	}
 	if args[0] == "-h" || args[0] == "--help" {
-		_, _ = io.WriteString(a.Stdout, rootHelp)
+		_, _ = io.WriteString(a.Stdout, localizedRootHelp(CurrentLanguage()))
 		return ExitOK
 	}
 	txt, err := CommandHelp(args[0])
@@ -266,7 +266,7 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 func (a *App) cmdDisable(ctx context.Context, args []string) int {
 	for _, arg := range args {
 		if arg == "-h" || arg == "--help" {
-			_, _ = io.WriteString(a.Stdout, disableHelp)
+			_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "disable", disableHelp))
 			return ExitOK
 		}
 		_, _ = fmt.Fprintf(a.Stderr, "参数错误：disable 不支持参数 %q。\n", arg)
@@ -396,7 +396,7 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	for _, arg := range args {
 		switch arg {
 		case "-h", "--help":
-			_, _ = io.WriteString(a.Stdout, statusHelp)
+			_, _ = io.WriteString(a.Stdout, localizedHelp(CurrentLanguage(), "status", statusHelp))
 			return ExitOK
 		case "--json":
 			asJSON = true
