@@ -9,10 +9,11 @@ const (
 	MinBatteryHigh    = 95
 	BatteryHysteresis = 5
 
-	DefaultDisplaySleep   = 1
-	DisplaySleepMin       = 0
-	DisplaySleepMax       = 180
-	DefaultLockOnLidClose = true
+	DefaultDisplaySleep     = 1
+	DisplaySleepMin         = 0
+	DisplaySleepMax         = 180
+	DefaultLockOnLidClose   = true
+	DefaultThermalGuardrail = ThermalGuardrailOn
 
 	DefaultLidCloseDebounce   = 1500 * time.Millisecond
 	DefaultLockCooldown       = 5 * time.Second
@@ -25,7 +26,7 @@ const (
 	DefaultStatusPolicyWait   = 50 * time.Millisecond
 	DefaultLeaseStopGrace     = 2 * time.Second
 
-	ThermalSupportedNote = "已启用（heavy 及以上触发保护并锁定，不自动恢复）"
+	ThermalSupportedNote = "已启用（trapping 及以上触发保护并锁定，不自动恢复）"
 )
 
 type OnPolicy string
@@ -55,6 +56,34 @@ const (
 	LidUnknown LidState = "unknown"
 )
 
+type ThermalGuardrailMode string
+
+const (
+	ThermalGuardrailOn  ThermalGuardrailMode = "on"
+	ThermalGuardrailOff ThermalGuardrailMode = "off"
+)
+
+func (m ThermalGuardrailMode) Valid() bool {
+	return m == ThermalGuardrailOn || m == ThermalGuardrailOff
+}
+
+// Normalized returns ThermalGuardrailOff only when explicitly set to "off";
+// all other values (including empty zero value) default safely to ThermalGuardrailOn.
+func (m ThermalGuardrailMode) Normalized() ThermalGuardrailMode {
+	if m == ThermalGuardrailOff {
+		return ThermalGuardrailOff
+	}
+	return ThermalGuardrailOn
+}
+
+func (m ThermalGuardrailMode) IsOff() bool {
+	return m == ThermalGuardrailOff
+}
+
+func (m ThermalGuardrailMode) IsEnabled() bool {
+	return m != ThermalGuardrailOff
+}
+
 type ThermalPressure string
 
 const (
@@ -66,18 +95,24 @@ const (
 	ThermalUnknown  ThermalPressure = "unknown"
 )
 
-// TriggersGuardrail reports whether p is at or above Heavy (heavy / trapping / sleeping).
-func (p ThermalPressure) TriggersGuardrail() bool {
+// TriggersThermalShutdown reports whether p is at or above Trapping (trapping / sleeping).
+// Nominal, moderate, and heavy (normal Apple Silicon active throttling) do not trigger shutdown.
+func (p ThermalPressure) TriggersThermalShutdown() bool {
 	switch p {
-	case ThermalHeavy, ThermalTrapping, ThermalSleeping:
+	case ThermalTrapping, ThermalSleeping:
 		return true
 	default:
 		return false
 	}
 }
 
+// TriggersGuardrail is retained as an alias for TriggersThermalShutdown.
+func (p ThermalPressure) TriggersGuardrail() bool {
+	return p.TriggersThermalShutdown()
+}
+
 // FormatThermalGuardrailNote returns the spec-aligned human-readable note for guardrails.thermal.note.
-func FormatThermalGuardrailNote(daemonRunning, active bool, current, tripped ThermalPressure) string {
+func FormatThermalGuardrailNote(daemonRunning, enabled, active bool, current, tripped ThermalPressure) string {
 	if current == "" {
 		current = ThermalUnknown
 	}
@@ -85,10 +120,16 @@ func FormatThermalGuardrailNote(daemonRunning, active bool, current, tripped The
 		if current == ThermalUnknown {
 			return "后台服务未运行；无法读取系统热压力等级（已安全降级为 unknown）"
 		}
-		return "后台服务未运行（温度护栏由 daemon 实时监控，heavy 及以上触发锁定保护）"
+		return "后台服务未运行（温度护栏由 daemon 实时监控，trapping 及以上触发锁定保护）"
+	}
+	if !enabled {
+		if current == ThermalUnknown {
+			return "温度护栏已关闭（无法读取系统热压力等级，已安全降级为 unknown）"
+		}
+		return "已关闭（护栏已关闭，不告警不阻断）"
 	}
 	if active {
-		if current.TriggersGuardrail() {
+		if current.TriggersThermalShutdown() {
 			return "已触发温度护栏（当前 " + string(current) + "），已关闭防睡并锁定，不自动恢复；待降温后需显式运行 lid-awake enable"
 		}
 		if tripped != "" && tripped != ThermalUnknown {
@@ -206,27 +247,29 @@ func ValidateDisplaySleep(minutes int) bool {
 
 // PersistedState matches spec section 5.3 state.json schema.
 type PersistedState struct {
-	SchemaVersion  int        `json:"schema_version"`
-	Enabled        bool       `json:"enabled"`
-	On             OnPolicy   `json:"on"`
-	MinBattery     int        `json:"min_battery"`
-	DisplaySleep   int        `json:"display_sleep"`
-	LockOnLidClose bool       `json:"lock_on_lid_close"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	SchemaVersion    int                  `json:"schema_version"`
+	Enabled          bool                 `json:"enabled"`
+	On               OnPolicy             `json:"on"`
+	MinBattery       int                  `json:"min_battery"`
+	DisplaySleep     int                  `json:"display_sleep"`
+	LockOnLidClose   bool                 `json:"lock_on_lid_close"`
+	ThermalGuardrail ThermalGuardrailMode `json:"thermal_guardrail"`
+	ExpiresAt        *time.Time           `json:"expires_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
 }
 
 // DefaultState returns the safe default persisted state.
 func DefaultState(now time.Time) PersistedState {
 	return PersistedState{
-		SchemaVersion:  SchemaVersion,
-		Enabled:        false,
-		On:             OnAC,
-		MinBattery:     DefaultMinBattery,
-		DisplaySleep:   DefaultDisplaySleep,
-		LockOnLidClose: DefaultLockOnLidClose,
-		ExpiresAt:      nil,
-		UpdatedAt:      now.UTC(),
+		SchemaVersion:    SchemaVersion,
+		Enabled:          false,
+		On:               OnAC,
+		MinBattery:       DefaultMinBattery,
+		DisplaySleep:     DefaultDisplaySleep,
+		LockOnLidClose:   DefaultLockOnLidClose,
+		ThermalGuardrail: DefaultThermalGuardrail,
+		ExpiresAt:        nil,
+		UpdatedAt:        now.UTC(),
 	}
 }
 
@@ -348,14 +391,15 @@ type EffectiveLockOnLidClose struct {
 }
 
 type DesiredStatus struct {
-	Enabled        bool       `json:"enabled"`
-	On             OnPolicy   `json:"on"`
-	MinBattery     int        `json:"min_battery"`
-	ResumeBattery  int        `json:"resume_battery"`
-	DisplaySleep   int        `json:"display_sleep"`
-	LockOnLidClose bool       `json:"lock_on_lid_close"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	ActiveLeases   []Lease    `json:"active_leases"`
+	Enabled          bool                 `json:"enabled"`
+	On               OnPolicy             `json:"on"`
+	MinBattery       int                  `json:"min_battery"`
+	ResumeBattery    int                  `json:"resume_battery"`
+	DisplaySleep     int                  `json:"display_sleep"`
+	LockOnLidClose   bool                 `json:"lock_on_lid_close"`
+	ThermalGuardrail ThermalGuardrailMode `json:"thermal_guardrail"`
+	ExpiresAt        *time.Time           `json:"expires_at"`
+	ActiveLeases     []Lease              `json:"active_leases"`
 }
 
 type ActualStatus struct {
@@ -379,6 +423,7 @@ type GuardrailsStatus struct {
 
 type ThermalGuardrailState struct {
 	Supported bool            `json:"supported"`
+	Enabled   bool            `json:"enabled"`
 	Active    bool            `json:"active"`
 	Pressure  ThermalPressure `json:"pressure"`
 	Note      string          `json:"note"`
@@ -386,14 +431,15 @@ type ThermalGuardrailState struct {
 
 // ConfigView is returned by `config get` and `config set`.
 type ConfigView struct {
-	Enabled        bool       `json:"enabled"`
-	On             OnPolicy   `json:"on"`
-	MinBattery     int        `json:"min_battery"`
-	ResumeBattery  int        `json:"resume_battery"`
-	DisplaySleep   int        `json:"display_sleep"`
-	LockOnLidClose bool       `json:"lock_on_lid_close"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	StateLoaded    bool       `json:"state_loaded"`
+	Enabled          bool                 `json:"enabled"`
+	On               OnPolicy             `json:"on"`
+	MinBattery       int                  `json:"min_battery"`
+	ResumeBattery    int                  `json:"resume_battery"`
+	DisplaySleep     int                  `json:"display_sleep"`
+	LockOnLidClose   bool                 `json:"lock_on_lid_close"`
+	ThermalGuardrail ThermalGuardrailMode `json:"thermal_guardrail"`
+	ExpiresAt        *time.Time           `json:"expires_at"`
+	StateLoaded      bool                 `json:"state_loaded"`
 }
 
 // LeaseAcquireResult is returned by acquire_lease.

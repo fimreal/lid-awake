@@ -28,9 +28,10 @@ const (
 	ErrCodeUnknownOp    = "unknown_op"
 	ErrCodeInternal     = "internal_error"
 
-	ConfigKeyMinBattery     = "min-battery"
-	ConfigKeyDisplaySleep   = "display-sleep"
-	ConfigKeyLockOnLidClose = "lock-on-lid-close"
+	ConfigKeyMinBattery       = "min-battery"
+	ConfigKeyDisplaySleep     = "display-sleep"
+	ConfigKeyLockOnLidClose   = "lock-on-lid-close"
+	ConfigKeyThermalGuardrail = "thermal-guardrail"
 )
 
 type Request struct {

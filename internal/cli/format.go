@@ -17,6 +17,9 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 	if report.Actual.ScreenLockPolicy.Mode == "" {
 		report.Actual.ScreenLockPolicy.Mode = core.ScreenLockUnknown
 	}
+	if report.Desired.ThermalGuardrail == "" {
+		report.Desired.ThermalGuardrail = core.DefaultThermalGuardrail
+	}
 	if report.Actual.ThermalPressure == "" {
 		report.Actual.ThermalPressure = core.ThermalUnknown
 	}
@@ -28,6 +31,16 @@ func FormatStatusJSON(report core.StatusReport) (string, error) {
 		return "", err
 	}
 	return string(b) + "\n", nil
+}
+
+func isThermalGuardrailOff(report core.StatusReport) bool {
+	if report.Guardrails.Thermal.Active {
+		return false
+	}
+	if report.Desired.ThermalGuardrail == core.ThermalGuardrailOff {
+		return true
+	}
+	return report.Desired.ThermalGuardrail == "" && report.Guardrails.Thermal.Supported && !report.Guardrails.Thermal.Enabled
 }
 
 // StatusWarnings returns user-facing warnings for human-readable commands in the active locale.
@@ -58,17 +71,19 @@ func StatusWarningsFor(report core.StatusReport, lang Language) []string {
 	if report.Guardrails.LowBatteryPaused {
 		warnings = append(warnings, fmt.Sprintf(m.WarnLowBatteryPausedFmt, report.Actual.BatteryPercent, report.Desired.ResumeBattery))
 	}
-	if report.Guardrails.Thermal.Active {
-		pressure := report.Guardrails.Thermal.Pressure
-		if pressure == "" {
-			pressure = report.Actual.ThermalPressure
+	pressure := report.Guardrails.Thermal.Pressure
+	if pressure == "" {
+		pressure = report.Actual.ThermalPressure
+	}
+	if pressure == "" {
+		pressure = core.ThermalUnknown
+	}
+	if !isThermalGuardrailOff(report) {
+		if report.Guardrails.Thermal.Active {
+			warnings = append(warnings, fmt.Sprintf(m.WarnThermalLockedFmt, pressure))
+		} else if report.Actual.DaemonRunning && report.Actual.ThermalPressure == core.ThermalUnknown {
+			warnings = append(warnings, m.WarnThermalUnknown)
 		}
-		if pressure == "" {
-			pressure = core.ThermalUnknown
-		}
-		warnings = append(warnings, fmt.Sprintf(m.WarnThermalLockedFmt, pressure))
-	} else if report.Actual.DaemonRunning && report.Actual.ThermalPressure == core.ThermalUnknown {
-		warnings = append(warnings, m.WarnThermalUnknown)
 	}
 	return warnings
 }
@@ -120,7 +135,7 @@ func FormatStatusTextFor(report core.StatusReport, now time.Time, lang Language)
 			if pressure == "" {
 				pressure = core.ThermalUnknown
 			}
-			if pressure.TriggersGuardrail() {
+			if pressure.TriggersThermalShutdown() {
 				b.WriteString(fmt.Sprintf(m.StatusReasonThermalHighFmt, pressure))
 				b.WriteString(m.StatusNextThermalHigh)
 			} else {
@@ -219,8 +234,14 @@ func formatThermalLineFor(report core.StatusReport, m *cliCatalog) string {
 	if !report.Actual.DaemonRunning {
 		return fmt.Sprintf(m.ThermalDaemonStoppedFmt, pressure)
 	}
+	if isThermalGuardrailOff(report) {
+		if pressure == core.ThermalUnknown {
+			return m.ThermalOffUnknown
+		}
+		return fmt.Sprintf(m.ThermalOffFmt, pressure)
+	}
 	if th.Active {
-		if pressure.TriggersGuardrail() {
+		if pressure.TriggersThermalShutdown() {
 			return fmt.Sprintf(m.ThermalLockedHighFmt, pressure)
 		}
 		return fmt.Sprintf(m.ThermalLockedCooledFmt, pressure)
@@ -428,6 +449,7 @@ func FormatConfigTextFor(cfg core.ConfigView, lang Language) string {
 		lockVal = "on"
 	}
 	b.WriteString(fmt.Sprintf("lock_on_lid_close:  %s\n", lockVal))
+	b.WriteString(fmt.Sprintf("thermal_guardrail:  %s\n", cfg.ThermalGuardrail.Normalized()))
 	if cfg.ExpiresAt == nil {
 		b.WriteString(m.CfgExpiresNullLine)
 	} else {

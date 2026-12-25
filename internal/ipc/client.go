@@ -203,6 +203,10 @@ func (c *Client) ConfigSetLockOnLidClose(ctx context.Context, enabled bool) (cor
 	return c.ConfigSet(ctx, ConfigKeyLockOnLidClose, val)
 }
 
+func (c *Client) ConfigSetThermalGuardrail(ctx context.Context, mode core.ThermalGuardrailMode) (core.ConfigView, error) {
+	return c.ConfigSet(ctx, ConfigKeyThermalGuardrail, string(mode))
+}
+
 func (c *Client) LeaseList(ctx context.Context) (core.LeaseListResult, error) {
 	var out core.LeaseListResult
 	err := c.call(ctx, OpLeaseList, nil, &out)

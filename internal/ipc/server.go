@@ -366,8 +366,23 @@ func (s *Server) dispatch(ctx context.Context, req Request, cred PeerCred, conn 
 			}
 			return okResponse(cfg)
 
+		case ConfigKeyThermalGuardrail:
+			enabled, err := parseConfigOnOff(p.Value)
+			if err != nil {
+				return errResponse(ErrCodeInvalidArg, "thermal-guardrail must be \"on\" or \"off\"")
+			}
+			mode := core.ThermalGuardrailOff
+			if enabled {
+				mode = core.ThermalGuardrailOn
+			}
+			cfg, err := s.engine.ConfigSetThermalGuardrail(ctx, mode)
+			if err != nil {
+				return mapEngineError(err)
+			}
+			return okResponse(cfg)
+
 		default:
-			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("unsupported config key %q (supported: min-battery, display-sleep, lock-on-lid-close)", p.Key))
+			return errResponse(ErrCodeInvalidArg, fmt.Sprintf("unsupported config key %q (supported: min-battery, display-sleep, lock-on-lid-close, thermal-guardrail)", p.Key))
 		}
 
 	case OpAcquireLease:

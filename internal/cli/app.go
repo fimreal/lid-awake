@@ -228,6 +228,9 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 		case arg == "--lock-on-lid-close" || strings.HasPrefix(arg, "--lock-on-lid-close="):
 			_, _ = fmt.Fprintln(a.Stderr, m.ErrEnableNoLockOnLidClose)
 			return ExitInvalidArg
+		case arg == "--thermal-guardrail" || strings.HasPrefix(arg, "--thermal-guardrail="):
+			_, _ = fmt.Fprintln(a.Stderr, m.ErrEnableNoThermalGuardrail)
+			return ExitInvalidArg
 		default:
 			_, _ = fmt.Fprintf(a.Stderr, m.ErrEnableUnsupportedArgFmt, arg)
 			return ExitInvalidArg
@@ -252,7 +255,7 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 		return a.handleClientError(m.ErrEnableFailedPrefix, err)
 	}
 
-	// Spec section 3.3.1: thermal guardrail re-triggered immediately on enable while still >= heavy.
+	// Spec section 3.3.1: thermal guardrail re-triggered immediately on enable while still >= trapping.
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonThermal {
 		_, _ = fmt.Fprintf(a.Stdout, m.MsgEnableThermalLockedFmt, report.Actual.ThermalPressure)
 		a.printStatusWarnings(report)
@@ -261,12 +264,14 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 	// Spec section 3.3.1: on battery with --on ac succeeds (exit 0) and prints clear guidance.
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonOnBattery {
 		_, _ = fmt.Fprintln(a.Stdout, m.MsgEnableOnBattery)
+		a.printEnableThermalHint(report, m)
 		a.printStatusWarnings(report)
 		return ExitOK
 	}
 	if report.Effective.Reason != nil && *report.Effective.Reason == core.ReasonLowBattery {
 		_, _ = fmt.Fprintf(a.Stdout, m.MsgEnableLowBatteryFmt,
 			report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery)
+		a.printEnableThermalHint(report, m)
 		a.printStatusWarnings(report)
 		return ExitOK
 	}
@@ -277,8 +282,17 @@ func (a *App) cmdEnable(ctx context.Context, args []string) int {
 	} else {
 		_, _ = fmt.Fprintf(a.Stdout, m.MsgEnableIndefiniteFmt, report.Desired.On)
 	}
+	a.printEnableThermalHint(report, m)
 	a.printStatusWarnings(report)
 	return ExitOK
+}
+
+func (a *App) printEnableThermalHint(report core.StatusReport, m *cliCatalog) {
+	if isThermalGuardrailOff(report) {
+		_, _ = fmt.Fprintln(a.Stdout, m.MsgEnableThermalHintOff)
+		return
+	}
+	_, _ = fmt.Fprintln(a.Stdout, m.MsgEnableThermalHintOn)
 }
 
 func (a *App) cmdDisable(ctx context.Context, args []string) int {
@@ -403,6 +417,26 @@ func (a *App) cmdConfig(ctx context.Context, args []string) int {
 				_, _ = fmt.Fprintln(a.Stdout, m.MsgConfigLockOnLidCloseOn)
 			} else {
 				_, _ = fmt.Fprintln(a.Stdout, m.MsgConfigLockOnLidCloseOff)
+			}
+			return ExitOK
+
+		case ipc.ConfigKeyThermalGuardrail:
+			if val != "on" && val != "off" {
+				_, _ = fmt.Fprintln(a.Stderr, m.ErrConfigThermalGuardrailVal)
+				return ExitInvalidArg
+			}
+			mode := core.ThermalGuardrailOff
+			if val == "on" {
+				mode = core.ThermalGuardrailOn
+			}
+			cfg, err := client.ConfigSetThermalGuardrail(ctx, mode)
+			if err != nil {
+				return a.handleClientError(m.ErrConfigSetFailedPrefix, err)
+			}
+			if cfg.ThermalGuardrail.IsOff() {
+				_, _ = fmt.Fprintln(a.Stdout, m.MsgConfigThermalGuardrailOff)
+			} else {
+				_, _ = fmt.Fprintln(a.Stdout, m.MsgConfigThermalGuardrailOn)
 			}
 			return ExitOK
 
@@ -537,14 +571,15 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 			},
 		},
 		Desired: core.DesiredStatus{
-			Enabled:        false,
-			On:             core.OnAC,
-			MinBattery:     core.DefaultMinBattery,
-			ResumeBattery:  core.ResumeBattery(core.DefaultMinBattery),
-			DisplaySleep:   core.DefaultDisplaySleep,
-			LockOnLidClose: core.DefaultLockOnLidClose,
-			ExpiresAt:      nil,
-			ActiveLeases:   []core.Lease{},
+			Enabled:          false,
+			On:               core.OnAC,
+			MinBattery:       core.DefaultMinBattery,
+			ResumeBattery:    core.ResumeBattery(core.DefaultMinBattery),
+			DisplaySleep:     core.DefaultDisplaySleep,
+			LockOnLidClose:   core.DefaultLockOnLidClose,
+			ThermalGuardrail: core.DefaultThermalGuardrail,
+			ExpiresAt:        nil,
+			ActiveLeases:     []core.Lease{},
 		},
 		Actual: core.ActualStatus{
 			DaemonRunning:        false,
@@ -563,9 +598,10 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 			LowBatteryPaused: false,
 			Thermal: core.ThermalGuardrailState{
 				Supported: true,
+				Enabled:   true,
 				Active:    false,
 				Pressure:  snap.ThermalPressure,
-				Note:      core.FormatThermalGuardrailNote(false, false, snap.ThermalPressure, ""),
+				Note:      core.FormatThermalGuardrailNote(false, true, false, snap.ThermalPressure, ""),
 			},
 		},
 	}

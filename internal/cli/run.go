@@ -119,6 +119,8 @@ func parseRunArgs(args []string, m *cliCatalog) (detached bool, policy core.Leas
 			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoFor
 		case arg == "--min-battery" || strings.HasPrefix(arg, "--min-battery="):
 			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoMinBattery
+		case arg == "--thermal-guardrail" || strings.HasPrefix(arg, "--thermal-guardrail="):
+			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoThermalGuardrail
 		case arg == "--duration" || strings.HasPrefix(arg, "--duration="):
 			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoDuration
 		case arg == "--on-battery" || strings.HasPrefix(arg, "--on-battery=") || arg == "--allow-battery" || strings.HasPrefix(arg, "--allow-battery="):

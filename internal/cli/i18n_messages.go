@@ -22,6 +22,7 @@ type cliCatalog struct {
 	ErrEnableNoMinBattery         string
 	ErrEnableNoDisplaySleep       string
 	ErrEnableNoLockOnLidClose     string
+	ErrEnableNoThermalGuardrail   string
 	ErrEnableUnsupportedArgFmt    string
 	ErrEnableInvalidOnFmt         string
 	ErrEnableInvalidForFmt        string
@@ -31,6 +32,8 @@ type cliCatalog struct {
 	MsgEnableLowBatteryFmt        string
 	MsgEnableWithExpiryFmt        string
 	MsgEnableIndefiniteFmt        string
+	MsgEnableThermalHintOn        string
+	MsgEnableThermalHintOff       string
 
 	// Disable
 	ErrDisableUnsupportedArgFmt string
@@ -51,8 +54,11 @@ type cliCatalog struct {
 	MsgConfigDisplaySleepMinsFmt  string
 	ErrConfigLockOnLidCloseVal    string
 	MsgConfigLockOnLidCloseOn     string
-	MsgConfigLockOnLidCloseOff    string
-	ErrConfigUnsupportedKeyFmt    string
+	MsgConfigLockOnLidCloseOff     string
+	ErrConfigThermalGuardrailVal   string
+	MsgConfigThermalGuardrailOn    string
+	MsgConfigThermalGuardrailOff   string
+	ErrConfigUnsupportedKeyFmt     string
 	ErrConfigUnknownSubcmdFmt     string
 
 	// Config text format
@@ -171,6 +177,8 @@ type cliCatalog struct {
 	ThermalLockedCooledFmt   string
 	ThermalEnabledUnknown    string
 	ThermalEnabledFmt        string
+	ThermalOffUnknown        string
+	ThermalOffFmt            string
 
 	// Lease list / stop
 	ErrLeaseUnknownSubcmdFmt    string
@@ -201,6 +209,7 @@ type cliCatalog struct {
 	ErrRunInvalidLock          string
 	ErrRunNoFor                string
 	ErrRunNoMinBattery         string
+	ErrRunNoThermalGuardrail   string
 	ErrRunNoDuration           string
 	ErrRunNoOnBatteryAlias     string
 	ErrRunUnsupportedArgFmt    string
@@ -311,7 +320,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableNoOnBatteryAlias:  "参数错误：不支持该参数，请使用 --on battery。",
 		ErrEnableNoMinBattery:      "参数错误：enable 不接受 --min-battery，请使用：lid-awake config set min-battery <pct>",
 		ErrEnableNoDisplaySleep:    "参数错误：enable 不接受 --display-sleep，请使用：lid-awake config set display-sleep <分钟>",
-		ErrEnableNoLockOnLidClose:  "参数错误：enable 不接受 --lock-on-lid-close，请使用：lid-awake config set lock-on-lid-close <on|off>",
+		ErrEnableNoLockOnLidClose:   "参数错误：enable 不接受 --lock-on-lid-close，请使用：lid-awake config set lock-on-lid-close <on|off>",
+		ErrEnableNoThermalGuardrail: "参数错误：enable 不接受 --thermal-guardrail，请使用：lid-awake config set thermal-guardrail <on|off>",
 		ErrEnableUnsupportedArgFmt: "参数错误：enable 不支持参数 %q。运行 lid-awake enable --help 查看用法。\n",
 		ErrEnableInvalidOnFmt:      "参数错误：--on 仅支持 ac 或 battery，收到 %q。\n",
 		ErrEnableInvalidForFmt:     "参数错误：--for 必须为大于 0 的合法时长（如 30m、2h、1h30m），收到 %q。\n",
@@ -321,6 +331,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgEnableLowBatteryFmt:     "! 已开启策略（--on battery），但当前电量 %d%% 低于下限 %d%% 暂不生效；充回 %d%% 自动恢复。\n",
 		MsgEnableWithExpiryFmt:     "✓ 已开启合盖防睡（--on %s，到期：%s）。\n",
 		MsgEnableIndefiniteFmt:     "✓ 已开启合盖防睡（--on %s，一直生效直到 disable）。\n",
+		MsgEnableThermalHintOn:     "提示：默认热压力达到 trapping 才自动关闭防睡（heavy 属正常降频不干预），可用 lid-awake config set thermal-guardrail off 关闭。",
+		MsgEnableThermalHintOff:    "提示：当前温度护栏已关闭（thermal-guardrail=off），合盖保活不受热压力触发中断，请自行保证物理散热。",
 
 		ErrDisableUnsupportedArgFmt: "参数错误：disable 不支持参数 %q。\n",
 		ErrDisableFailedPrefix:      "关闭防睡策略失败",
@@ -330,7 +342,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 
 		ErrConfigGetExtraArgFmt:       "参数错误：config get 不接受额外参数 %q。\n",
 		ErrConfigGetFailedPrefix:      "读取配置失败",
-		ErrConfigSetUsage:             "参数错误：用法为 lid-awake config set <min-battery|display-sleep|lock-on-lid-close> <value>。",
+		ErrConfigSetUsage:             "参数错误：用法为 lid-awake config set <min-battery|display-sleep|lock-on-lid-close|thermal-guardrail> <value>。",
 		ErrConfigMinBatteryRangeFmt:   "参数错误：min-battery 必须为 %d..%d 之间的整数，收到 %q。例：lid-awake config set min-battery 20\n",
 		ErrConfigSetFailedPrefix:      "更新配置失败",
 		MsgConfigMinBatteryUpdatedFmt: "已更新 min-battery = %d%%（恢复阈值自动为 %d%%）。\n",
@@ -340,7 +352,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrConfigLockOnLidCloseVal:    "参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake config set lock-on-lid-close on",
 		MsgConfigLockOnLidCloseOn:     "已更新 lock-on-lid-close = on（合盖保活时自动锁屏）。",
 		MsgConfigLockOnLidCloseOff:    "已更新 lock-on-lid-close = off（合盖保活时不自动锁屏）。",
-		ErrConfigUnsupportedKeyFmt:    "参数错误：不支持的配置键 %q（支持：min-battery、display-sleep、lock-on-lid-close）。\n",
+		ErrConfigThermalGuardrailVal:  "参数错误：thermal-guardrail 仅支持 on 或 off。例：lid-awake config set thermal-guardrail off",
+		MsgConfigThermalGuardrailOn:   "已更新 thermal-guardrail = on（热压力达到 trapping 及以上时自动关闭防睡并锁定，heavy 及以下不干预）。",
+		MsgConfigThermalGuardrailOff:  "已更新 thermal-guardrail = off（已关闭温度护栏，任何热压力等级均不告警不阻断，请自行保证物理散热）。",
+		ErrConfigUnsupportedKeyFmt:    "参数错误：不支持的配置键 %q（支持：min-battery、display-sleep、lock-on-lid-close、thermal-guardrail）。\n",
 		ErrConfigUnknownSubcmdFmt:     "参数错误：未知 config 子命令 %q（仅支持 get / set）。\n",
 
 		CfgMinBatteryLineFmt:    "min_battery:        %d%% (恢复阈值: %d%%)\n",
@@ -453,8 +468,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalDaemonStoppedFmt:  "温度保护：已启用（后台服务未运行；当前热压力：%s）",
 		ThermalLockedHighFmt:     "温度保护：已触发并锁定（当前热压力：%s；已关闭防睡且不自动恢复，降温后需运行 lid-awake enable）",
 		ThermalLockedCooledFmt:   "温度保护：已触发并锁定（当前热压力：%s；仍保持关闭且不自动恢复，请运行 lid-awake enable 解除）",
-		ThermalEnabledUnknown:    "温度保护：已启用（当前热压力：unknown，读取失败已安全降级；heavy 及以上自动关闭并锁定）",
-		ThermalEnabledFmt:        "温度保护：已启用（当前热压力：%s；heavy 及以上自动关闭并锁定）",
+		ThermalEnabledUnknown:    "温度保护：已启用（当前热压力：unknown，读取失败已安全降级；trapping 及以上自动关闭并锁定）",
+		ThermalEnabledFmt:        "温度保护：已启用（当前热压力：%s；trapping 及以上自动关闭并锁定）",
+		ThermalOffUnknown:        "温度保护：已关闭（当前热压力：unknown，读取失败已安全降级；护栏已关闭）",
+		ThermalOffFmt:            "温度保护：已关闭（当前热压力：%s；护栏已关闭，不告警不阻断）",
 
 		ErrLeaseUnknownSubcmdFmt:   "参数错误：未知 lease 子命令 %q（仅支持 list / stop）。运行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "参数错误：lease list 不支持参数 %q。\n",
@@ -483,6 +500,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrRunInvalidLock:         "参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake run --lock-on-lid-close off -- <cmd>",
 		ErrRunNoFor:               "参数错误：run 不支持 --for 参数。定时保活请使用：lid-awake enable --for <duration>",
 		ErrRunNoMinBattery:        "参数错误：run 不支持 --min-battery（低电量护栏全局生效）。请使用：lid-awake config set min-battery <pct>",
+		ErrRunNoThermalGuardrail:  "参数错误：run 不支持 --thermal-guardrail（温度护栏全局生效）。请使用：lid-awake config set thermal-guardrail <on|off>",
 		ErrRunNoDuration:          "参数错误：不支持 --duration；定时保活请使用：lid-awake enable --for <duration>",
 		ErrRunNoOnBatteryAlias:    "参数错误：不支持该参数，请使用 --on battery。",
 		ErrRunUnsupportedArgFmt:   "参数错误：run 不支持参数 %q。运行 lid-awake run --help 查看用法。",
@@ -590,7 +608,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableNoOnBatteryAlias:  "參數錯誤：不支援該參數，請使用 --on battery。",
 		ErrEnableNoMinBattery:      "參數錯誤：enable 不接受 --min-battery，請使用：lid-awake config set min-battery <pct>",
 		ErrEnableNoDisplaySleep:    "參數錯誤：enable 不接受 --display-sleep，請使用：lid-awake config set display-sleep <分鐘>",
-		ErrEnableNoLockOnLidClose:  "參數錯誤：enable 不接受 --lock-on-lid-close，請使用：lid-awake config set lock-on-lid-close <on|off>",
+		ErrEnableNoLockOnLidClose:   "參數錯誤：enable 不接受 --lock-on-lid-close，請使用：lid-awake config set lock-on-lid-close <on|off>",
+		ErrEnableNoThermalGuardrail: "參數錯誤：enable 不接受 --thermal-guardrail，請使用：lid-awake config set thermal-guardrail <on|off>",
 		ErrEnableUnsupportedArgFmt: "參數錯誤：enable 不支援參數 %q。執行 lid-awake enable --help 查看用法。\n",
 		ErrEnableInvalidOnFmt:      "參數錯誤：--on 僅支援 ac 或 battery，收到 %q。\n",
 		ErrEnableInvalidForFmt:     "參數錯誤：--for 必須為大於 0 的合法時長（如 30m、2h、1h30m），收到 %q。\n",
@@ -600,6 +619,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgEnableLowBatteryFmt:     "! 已開啟策略（--on battery），但目前電量 %d%% 低於下限 %d%% 暫不生效；充回 %d%% 自動恢復。\n",
 		MsgEnableWithExpiryFmt:     "✓ 已開啟合蓋防睡（--on %s，到期：%s）。\n",
 		MsgEnableIndefiniteFmt:     "✓ 已開啟合蓋防睡（--on %s，一直生效直到 disable）。\n",
+		MsgEnableThermalHintOn:     "提示：預設熱壓力達到 trapping 才自動關閉防睡（heavy 屬正常降頻不干預），可用 lid-awake config set thermal-guardrail off 關閉。",
+		MsgEnableThermalHintOff:    "提示：目前溫度護欄已關閉（thermal-guardrail=off），合蓋保活不受熱壓力觸發中斷，請自行保證物理散熱。",
 
 		ErrDisableUnsupportedArgFmt: "參數錯誤：disable 不支援參數 %q。\n",
 		ErrDisableFailedPrefix:      "關閉防睡策略失敗",
@@ -609,7 +630,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 
 		ErrConfigGetExtraArgFmt:       "參數錯誤：config get 不接受額外參數 %q。\n",
 		ErrConfigGetFailedPrefix:      "讀取設定失敗",
-		ErrConfigSetUsage:             "參數錯誤：用法為 lid-awake config set <min-battery|display-sleep|lock-on-lid-close> <value>。",
+		ErrConfigSetUsage:             "參數錯誤：用法為 lid-awake config set <min-battery|display-sleep|lock-on-lid-close|thermal-guardrail> <value>。",
 		ErrConfigMinBatteryRangeFmt:   "參數錯誤：min-battery 必須為 %d..%d 之間的整數，收到 %q。例：lid-awake config set min-battery 20\n",
 		ErrConfigSetFailedPrefix:      "更新設定失敗",
 		MsgConfigMinBatteryUpdatedFmt: "已更新 min-battery = %d%%（恢復閾值自動為 %d%%）。\n",
@@ -619,7 +640,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrConfigLockOnLidCloseVal:    "參數錯誤：lock-on-lid-close 僅支援 on 或 off。例：lid-awake config set lock-on-lid-close on",
 		MsgConfigLockOnLidCloseOn:     "已更新 lock-on-lid-close = on（合蓋保活時自動鎖屏）。",
 		MsgConfigLockOnLidCloseOff:    "已更新 lock-on-lid-close = off（合蓋保活時不自動鎖屏）。",
-		ErrConfigUnsupportedKeyFmt:    "參數錯誤：不支援的設定鍵 %q（支援：min-battery、display-sleep、lock-on-lid-close）。\n",
+		ErrConfigThermalGuardrailVal:  "參數錯誤：thermal-guardrail 僅支援 on 或 off。例：lid-awake config set thermal-guardrail off",
+		MsgConfigThermalGuardrailOn:   "已更新 thermal-guardrail = on（熱壓力達到 trapping 及以上時自動關閉防睡並鎖定，heavy 及以下不干預）。",
+		MsgConfigThermalGuardrailOff:  "已更新 thermal-guardrail = off（已關閉溫度護欄，任何熱壓力等級均不告警不阻斷，請自行保證物理散熱）。",
+		ErrConfigUnsupportedKeyFmt:    "參數錯誤：不支援的設定鍵 %q（支援：min-battery、display-sleep、lock-on-lid-close、thermal-guardrail）。\n",
 		ErrConfigUnknownSubcmdFmt:     "參數錯誤：未知 config 子命令 %q（僅支援 get / set）。\n",
 
 		CfgMinBatteryLineFmt:    "min_battery:        %d%% (恢復閾值: %d%%)\n",
@@ -732,8 +756,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalDaemonStoppedFmt:  "溫度保護：已啟用（背景服務未執行；目前熱壓力：%s）",
 		ThermalLockedHighFmt:     "溫度保護：已觸發並鎖定（目前熱壓力：%s；已關閉防睡且不自動恢復，降溫後需執行 lid-awake enable）",
 		ThermalLockedCooledFmt:   "溫度保護：已觸發並鎖定（目前熱壓力：%s；仍保持關閉且不自動恢復，請執行 lid-awake enable 解除）",
-		ThermalEnabledUnknown:    "溫度保護：已啟用（目前熱壓力：unknown，讀取失敗已安全降級；heavy 及以上自動關閉並鎖定）",
-		ThermalEnabledFmt:        "溫度保護：已啟用（目前熱壓力：%s；heavy 及以上自動關閉並鎖定）",
+		ThermalEnabledUnknown:    "溫度保護：已啟用（目前熱壓力：unknown，讀取失敗已安全降級；trapping 及以上自動關閉並鎖定）",
+		ThermalEnabledFmt:        "溫度保護：已啟用（目前熱壓力：%s；trapping 及以上自動關閉並鎖定）",
+		ThermalOffUnknown:        "溫度保護：已關閉（目前熱壓力：unknown，讀取失敗已安全降級；護欄已關閉）",
+		ThermalOffFmt:            "溫度保護：已關閉（目前熱壓力：%s；護欄已關閉，不告警不阻斷）",
 
 		ErrLeaseUnknownSubcmdFmt:   "參數錯誤：未知 lease 子命令 %q（僅支援 list / stop）。執行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "參數錯誤：lease list 不支援參數 %q。\n",
@@ -762,6 +788,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrRunInvalidLock:         "參數錯誤：lock-on-lid-close 僅支援 on 或 off。例：lid-awake run --lock-on-lid-close off -- <cmd>",
 		ErrRunNoFor:               "參數錯誤：run 不支援 --for 參數。定時保活請使用：lid-awake enable --for <duration>",
 		ErrRunNoMinBattery:        "參數錯誤：run 不支援 --min-battery（低電量護欄全域生效）。請使用：lid-awake config set min-battery <pct>",
+		ErrRunNoThermalGuardrail:  "參數錯誤：run 不支援 --thermal-guardrail（溫度護欄全域生效）。請使用：lid-awake config set thermal-guardrail <on|off>",
 		ErrRunNoDuration:          "參數錯誤：不支援 --duration；定時保活請使用：lid-awake enable --for <duration>",
 		ErrRunNoOnBatteryAlias:    "參數錯誤：不支援該參數，請使用 --on battery。",
 		ErrRunUnsupportedArgFmt:   "參數錯誤：run 不支援參數 %q。執行 lid-awake run --help 查看用法。",
@@ -869,7 +896,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableNoOnBatteryAlias:  "Invalid argument: unsupported flag; use --on battery.",
 		ErrEnableNoMinBattery:      "Invalid argument: enable does not accept --min-battery; use: lid-awake config set min-battery <pct>",
 		ErrEnableNoDisplaySleep:    "Invalid argument: enable does not accept --display-sleep; use: lid-awake config set display-sleep <minutes>",
-		ErrEnableNoLockOnLidClose:  "Invalid argument: enable does not accept --lock-on-lid-close; use: lid-awake config set lock-on-lid-close <on|off>",
+		ErrEnableNoLockOnLidClose:   "Invalid argument: enable does not accept --lock-on-lid-close; use: lid-awake config set lock-on-lid-close <on|off>",
+		ErrEnableNoThermalGuardrail: "Invalid argument: enable does not accept --thermal-guardrail; use: lid-awake config set thermal-guardrail <on|off>",
 		ErrEnableUnsupportedArgFmt: "Invalid argument: enable does not support %q. Run \"lid-awake enable --help\" for usage.\n",
 		ErrEnableInvalidOnFmt:      "Invalid argument: --on only accepts ac or battery, got %q.\n",
 		ErrEnableInvalidForFmt:     "Invalid argument: --for must be a positive duration (e.g. 30m, 2h, 1h30m), got %q.\n",
@@ -879,6 +907,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgEnableLowBatteryFmt:     "! Policy enabled (--on battery), but paused because battery %d%% is below %d%%; resumes automatically at %d%%.\n",
 		MsgEnableWithExpiryFmt:     "✓ Lid-closed keep-awake enabled (--on %s, expires: %s).\n",
 		MsgEnableIndefiniteFmt:     "✓ Lid-closed keep-awake enabled (--on %s, stays active until disable).\n",
+		MsgEnableThermalHintOn:     "Note: by default, thermal guardrail disables keep-awake only at trapping or above (heavy throttling is normal); run \"lid-awake config set thermal-guardrail off\" to disable it.",
+		MsgEnableThermalHintOff:    "Note: thermal guardrail is currently off (thermal-guardrail=off); keep-awake will not be interrupted by thermal pressure. Ensure adequate physical cooling.",
 
 		ErrDisableUnsupportedArgFmt: "Invalid argument: disable does not support %q.\n",
 		ErrDisableFailedPrefix:      "Failed to disable keep-awake policy",
@@ -888,7 +918,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 
 		ErrConfigGetExtraArgFmt:       "Invalid argument: config get does not accept extra argument %q.\n",
 		ErrConfigGetFailedPrefix:      "Failed to read configuration",
-		ErrConfigSetUsage:             "Invalid argument: usage is lid-awake config set <min-battery|display-sleep|lock-on-lid-close> <value>.",
+		ErrConfigSetUsage:             "Invalid argument: usage is lid-awake config set <min-battery|display-sleep|lock-on-lid-close|thermal-guardrail> <value>.",
 		ErrConfigMinBatteryRangeFmt:   "Invalid argument: min-battery must be an integer between %d and %d, got %q. Example: lid-awake config set min-battery 20\n",
 		ErrConfigSetFailedPrefix:      "Failed to update configuration",
 		MsgConfigMinBatteryUpdatedFmt: "Updated min-battery = %d%% (resume threshold automatically set to %d%%).\n",
@@ -898,7 +928,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrConfigLockOnLidCloseVal:    "Invalid argument: lock-on-lid-close only accepts on or off. Example: lid-awake config set lock-on-lid-close on",
 		MsgConfigLockOnLidCloseOn:     "Updated lock-on-lid-close = on (automatically lock screen on lid close while awake).",
 		MsgConfigLockOnLidCloseOff:    "Updated lock-on-lid-close = off (do not automatically lock screen on lid close).",
-		ErrConfigUnsupportedKeyFmt:    "Invalid argument: unsupported config key %q (supported: min-battery, display-sleep, lock-on-lid-close).\n",
+		ErrConfigThermalGuardrailVal:  "Invalid argument: thermal-guardrail only accepts on or off. Example: lid-awake config set thermal-guardrail off",
+		MsgConfigThermalGuardrailOn:   "Updated thermal-guardrail = on (automatically disable keep-awake and lock at trapping thermal pressure or above; heavy and below are ignored).",
+		MsgConfigThermalGuardrailOff:  "Updated thermal-guardrail = off (guardrail disabled; no thermal warnings or forced sleep at any level; ensure adequate physical cooling).",
+		ErrConfigUnsupportedKeyFmt:    "Invalid argument: unsupported config key %q (supported: min-battery, display-sleep, lock-on-lid-close, thermal-guardrail).\n",
 		ErrConfigUnknownSubcmdFmt:     "Invalid argument: unknown config subcommand %q (only get / set supported).\n",
 
 		CfgMinBatteryLineFmt:    "min_battery:        %d%% (resume threshold: %d%%)\n",
@@ -1011,8 +1044,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalDaemonStoppedFmt:  "Thermal protection: enabled (background daemon not running; current thermal pressure: %s)",
 		ThermalLockedHighFmt:     "Thermal protection: triggered and locked (current thermal pressure: %s; keep-awake disabled with no auto-recovery; run \"lid-awake enable\" after cooling down)",
 		ThermalLockedCooledFmt:   "Thermal protection: triggered and locked (current thermal pressure: %s; still disabled with no auto-recovery; run \"lid-awake enable\" to unlock)",
-		ThermalEnabledUnknown:    "Thermal protection: enabled (current thermal pressure: unknown, read failed and safely degraded; auto-disables and locks at heavy or above)",
-		ThermalEnabledFmt:        "Thermal protection: enabled (current thermal pressure: %s; auto-disables and locks at heavy or above)",
+		ThermalEnabledUnknown:    "Thermal protection: enabled (current thermal pressure: unknown, read failed and safely degraded; auto-disables and locks at trapping or above)",
+		ThermalEnabledFmt:        "Thermal protection: enabled (current thermal pressure: %s; auto-disables and locks at trapping or above)",
+		ThermalOffUnknown:        "Thermal protection: off (current thermal pressure: unknown, read failed and safely degraded; guardrail disabled)",
+		ThermalOffFmt:            "Thermal protection: off (current thermal pressure: %s; guardrail disabled, no warnings or blocking)",
 
 		ErrLeaseUnknownSubcmdFmt:   "Invalid argument: unknown lease subcommand %q (only list / stop supported). Run \"lid-awake lease --help\" for usage.\n",
 		ErrLeaseListUnsupportedArg: "Invalid argument: lease list does not support %q.\n",
@@ -1041,6 +1076,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrRunInvalidLock:         "Invalid argument: lock-on-lid-close only accepts on or off. Example: lid-awake run --lock-on-lid-close off -- <cmd>",
 		ErrRunNoFor:               "Invalid argument: run does not support --for. For timed keep-awake, use: lid-awake enable --for <duration>",
 		ErrRunNoMinBattery:        "Invalid argument: run does not support --min-battery (low-battery guardrail is global). Use: lid-awake config set min-battery <pct>",
+		ErrRunNoThermalGuardrail:  "Invalid argument: run does not support --thermal-guardrail (thermal guardrail is global). Use: lid-awake config set thermal-guardrail <on|off>",
 		ErrRunNoDuration:          "Invalid argument: --duration is not supported; for timed keep-awake, use: lid-awake enable --for <duration>",
 		ErrRunNoOnBatteryAlias:    "Invalid argument: unsupported flag; use --on battery.",
 		ErrRunUnsupportedArgFmt:   "Invalid argument: run does not support %q. Run \"lid-awake run --help\" for usage.",
@@ -1148,7 +1184,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableNoOnBatteryAlias:  "引数エラー: 非対応のフラグです。--on battery を使用してください。",
 		ErrEnableNoMinBattery:      "引数エラー: enable では --min-battery を指定できません。lid-awake config set min-battery <pct> を使用してください。",
 		ErrEnableNoDisplaySleep:    "引数エラー: enable では --display-sleep を指定できません。lid-awake config set display-sleep <分> を使用してください。",
-		ErrEnableNoLockOnLidClose:  "引数エラー: enable では --lock-on-lid-close を指定できません。lid-awake config set lock-on-lid-close <on|off> を使用してください。",
+		ErrEnableNoLockOnLidClose:   "引数エラー: enable では --lock-on-lid-close を指定できません。lid-awake config set lock-on-lid-close <on|off> を使用してください。",
+		ErrEnableNoThermalGuardrail: "引数エラー: enable では --thermal-guardrail を指定できません。lid-awake config set thermal-guardrail <on|off> を使用してください。",
 		ErrEnableUnsupportedArgFmt: "引数エラー: enable は %q に対応していません。lid-awake enable --help を確認してください。\n",
 		ErrEnableInvalidOnFmt:      "引数エラー: --on は ac または battery のみ指定可能です（入力: %q）。\n",
 		ErrEnableInvalidForFmt:     "引数エラー: --for は 0 より大きい有効な期間（例: 30m、2h、1h30m）を指定してください（入力: %q）。\n",
@@ -1158,6 +1195,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgEnableLowBatteryFmt:     "! ポリシーを有効化しましたが（--on battery）、現在バッテリー残量 %d%% が下限 %d%% を下回っているため一時停止中です。%d%% まで充電すると自動再開します。\n",
 		MsgEnableWithExpiryFmt:     "✓ 蓋閉じスリープ防止を有効化しました（--on %s、期限: %s）。\n",
 		MsgEnableIndefiniteFmt:     "✓ 蓋閉じスリープ防止を有効化しました（--on %s、disable まで継続有効）。\n",
+		MsgEnableThermalHintOn:     "ヒント: 既定では熱負荷が trapping 以上に達した場合のみスリープ防止を自動無効化します（heavy の通常スロットリングは介入しません）。無効にするには lid-awake config set thermal-guardrail off を実行してください。",
+		MsgEnableThermalHintOff:    "ヒント: 温度ガードレールは現在オフ（thermal-guardrail=off）のため熱負荷による自動無効化は行われません。物理的な放熱環境を確保してください。",
 
 		ErrDisableUnsupportedArgFmt: "引数エラー: disable は %q に対応していません。\n",
 		ErrDisableFailedPrefix:      "スリープ防止ポリシーの無効化に失敗しました",
@@ -1167,7 +1206,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 
 		ErrConfigGetExtraArgFmt:       "引数エラー: config get に余分な引数 %q は指定できません。\n",
 		ErrConfigGetFailedPrefix:      "設定の読み込みに失敗しました",
-		ErrConfigSetUsage:             "引数エラー: 使い方: lid-awake config set <min-battery|display-sleep|lock-on-lid-close> <value>",
+		ErrConfigSetUsage:             "引数エラー: 使い方: lid-awake config set <min-battery|display-sleep|lock-on-lid-close|thermal-guardrail> <value>",
 		ErrConfigMinBatteryRangeFmt:   "引数エラー: min-battery は %d..%d の整数で指定してください（入力: %q）。例: lid-awake config set min-battery 20\n",
 		ErrConfigSetFailedPrefix:      "設定の更新に失敗しました",
 		MsgConfigMinBatteryUpdatedFmt: "min-battery を %d%% に更新しました（再開しきい値は自動で %d%% に設定）。\n",
@@ -1177,7 +1216,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrConfigLockOnLidCloseVal:    "引数エラー: lock-on-lid-close は on または off のみ指定可能です。例: lid-awake config set lock-on-lid-close on",
 		MsgConfigLockOnLidCloseOn:     "lock-on-lid-close を on に更新しました（蓋閉じスリープ防止時に自動で画面ロック）。",
 		MsgConfigLockOnLidCloseOff:    "lock-on-lid-close を off に更新しました（蓋閉じ時に自動ロックしない）。",
-		ErrConfigUnsupportedKeyFmt:    "引数エラー: 非対応の設定キー %q（対応: min-battery, display-sleep, lock-on-lid-close）。\n",
+		ErrConfigThermalGuardrailVal:  "引数エラー: thermal-guardrail は on または off のみ指定可能です。例: lid-awake config set thermal-guardrail off",
+		MsgConfigThermalGuardrailOn:   "thermal-guardrail を on に更新しました（熱負荷が trapping 以上でスリープ防止を自動無効化・ロック、heavy 以下は介入しません）。",
+		MsgConfigThermalGuardrailOff:  "thermal-guardrail を off に更新しました（温度ガードレール無効。すべての熱負荷レベルで警告・強制スリープを行いません。物理的な放熱環境を確保してください）。",
+		ErrConfigUnsupportedKeyFmt:    "引数エラー: 非対応の設定キー %q（対応: min-battery, display-sleep, lock-on-lid-close, thermal-guardrail）。\n",
 		ErrConfigUnknownSubcmdFmt:     "引数エラー: 不明な config サブコマンド %q（get / set のみ対応）。\n",
 
 		CfgMinBatteryLineFmt:    "min_battery:        %d%% (再開しきい値: %d%%)\n",
@@ -1290,8 +1332,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalDaemonStoppedFmt:  "温度保護: 有効（バックグラウンドサービス停止中、現在の熱負荷: %s）",
 		ThermalLockedHighFmt:     "温度保護: 作動・ロック中（現在の熱負荷: %s、スリープ防止を無効化し自動再開なし、冷却後に lid-awake enable が必要）",
 		ThermalLockedCooledFmt:   "温度保護: 作動・ロック中（現在の熱負荷: %s、無効状態を維持し自動再開なし、解除するには lid-awake enable を実行）",
-		ThermalEnabledUnknown:    "温度保護: 有効（現在の熱負荷: unknown、読み取り失敗により安全フォールバック中、heavy 以上で自動無効化・ロック）",
-		ThermalEnabledFmt:        "温度保護: 有効（現在の熱負荷: %s、heavy 以上で自動無効化・ロック）",
+		ThermalEnabledUnknown:    "温度保護: 有効（現在の熱負荷: unknown、読み取り失敗により安全フォールバック中、trapping 以上で自動無効化・ロック）",
+		ThermalEnabledFmt:        "温度保護: 有効（現在の熱負荷: %s、trapping 以上で自動無効化・ロック）",
+		ThermalOffUnknown:        "温度保護: 無効（現在の熱負荷: unknown、読み取り失敗により安全フォールバック中、ガードレール無効）",
+		ThermalOffFmt:            "温度保護: 無効（現在の熱負荷: %s、ガードレール無効、警告・強制停止なし）",
 
 		ErrLeaseUnknownSubcmdFmt:   "引数エラー: 不明な lease サブコマンド %q（list / stop のみ対応）。lid-awake lease --help を確認してください。\n",
 		ErrLeaseListUnsupportedArg: "引数エラー: lease list は %q に対応していません。\n",
@@ -1320,6 +1364,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrRunInvalidLock:         "引数エラー: lock-on-lid-close は on または off のみ指定可能です。例: lid-awake run --lock-on-lid-close off -- <cmd>",
 		ErrRunNoFor:               "引数エラー: run は --for に対応していません。期限付き有効化には次を使用してください: lid-awake enable --for <duration>",
 		ErrRunNoMinBattery:        "引数エラー: run は --min-battery に対応していません（低バッテリー保護はグローバル適用）。次を使用してください: lid-awake config set min-battery <pct>",
+		ErrRunNoThermalGuardrail:  "引数エラー: run は --thermal-guardrail に対応していません（温度ガードレールはグローバル適用）。次を使用してください: lid-awake config set thermal-guardrail <on|off>",
 		ErrRunNoDuration:          "引数エラー: --duration は非対応です。期限付き有効化には次を使用してください: lid-awake enable --for <duration>",
 		ErrRunNoOnBatteryAlias:    "引数エラー: 非対応のフラグです。--on battery を使用してください。",
 		ErrRunUnsupportedArgFmt:   "引数エラー: run は %q に対応していません。lid-awake run --help を確認してください。",
@@ -1427,7 +1472,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrEnableNoOnBatteryAlias:  "인수 오류: 지원하지 않는 플래그입니다. --on battery 를 사용하세요.",
 		ErrEnableNoMinBattery:      "인수 오류: enable 은 --min-battery 를 받지 않습니다. lid-awake config set min-battery <pct> 를 사용하세요.",
 		ErrEnableNoDisplaySleep:    "인수 오류: enable 은 --display-sleep 을 받지 않습니다. lid-awake config set display-sleep <분> 을 사용하세요.",
-		ErrEnableNoLockOnLidClose:  "인수 오류: enable 은 --lock-on-lid-close 를 받지 않습니다. lid-awake config set lock-on-lid-close <on|off> 를 사용하세요.",
+		ErrEnableNoLockOnLidClose:   "인수 오류: enable 은 --lock-on-lid-close 를 받지 않습니다. lid-awake config set lock-on-lid-close <on|off> 를 사용하세요.",
+		ErrEnableNoThermalGuardrail: "인수 오류: enable 은 --thermal-guardrail 을 받지 않습니다. lid-awake config set thermal-guardrail <on|off> 를 사용하세요.",
 		ErrEnableUnsupportedArgFmt: "인수 오류: enable 은 %q 을(를) 지원하지 않습니다. lid-awake enable --help 를 확인하세요.\n",
 		ErrEnableInvalidOnFmt:      "인수 오류: --on 은 ac 또는 battery 만 허용됩니다 (입력: %q).\n",
 		ErrEnableInvalidForFmt:     "인수 오류: --for 는 0보다 큰 올바른 기간(예: 30m, 2h, 1h30m)이어야 합니다 (입력: %q).\n",
@@ -1437,6 +1483,8 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgEnableLowBatteryFmt:     "! 정책을 활성화했지만 (--on battery) 현재 배터리 %d%% 가 하한 %d%% 미만이라 일시 중지되었습니다. %d%% 까지 충전되면 자동 재개됩니다.\n",
 		MsgEnableWithExpiryFmt:     "✓ 덮개 잠자기 방지를 활성화했습니다 (--on %s, 만료: %s).\n",
 		MsgEnableIndefiniteFmt:     "✓ 덮개 잠자기 방지를 활성화했습니다 (--on %s, disable 까지 계속 유지).\n",
+		MsgEnableThermalHintOn:     "안내: 기본값은 발열 압력이 trapping 이상일 때만 잠자기 방지를 자동 해제합니다(heavy 정상 쓰로틀링은 개입 안 함). 끄려면 lid-awake config set thermal-guardrail off 를 실행하세요.",
+		MsgEnableThermalHintOff:    "안내: 현재 온도 가드레일이 꺼져 있어(thermal-guardrail=off) 발열 압력으로 중단되지 않습니다. 물리적 방열을 직접 확보하세요.",
 
 		ErrDisableUnsupportedArgFmt: "인수 오류: disable 은 %q 을(를) 지원하지 않습니다.\n",
 		ErrDisableFailedPrefix:      "잠자기 방지 정책 비활성화 실패",
@@ -1446,7 +1494,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 
 		ErrConfigGetExtraArgFmt:       "인수 오류: config get 은 추가 인수 %q 을(를) 받지 않습니다.\n",
 		ErrConfigGetFailedPrefix:      "설정 읽기 실패",
-		ErrConfigSetUsage:             "인수 오류: 사용법: lid-awake config set <min-battery|display-sleep|lock-on-lid-close> <value>",
+		ErrConfigSetUsage:             "인수 오류: 사용법: lid-awake config set <min-battery|display-sleep|lock-on-lid-close|thermal-guardrail> <value>",
 		ErrConfigMinBatteryRangeFmt:   "인수 오류: min-battery 는 %d..%d 범위의 정수여야 합니다 (입력: %q). 예: lid-awake config set min-battery 20\n",
 		ErrConfigSetFailedPrefix:      "설정 업데이트 실패",
 		MsgConfigMinBatteryUpdatedFmt: "min-battery = %d%% 로 업데이트했습니다 (재개 임계값 자동 설정: %d%%).\n",
@@ -1456,7 +1504,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrConfigLockOnLidCloseVal:    "인수 오류: lock-on-lid-close 는 on 또는 off 만 허용됩니다. 예: lid-awake config set lock-on-lid-close on",
 		MsgConfigLockOnLidCloseOn:     "lock-on-lid-close = on 으로 업데이트했습니다 (덮개 유지 시 자동 화면 잠금).",
 		MsgConfigLockOnLidCloseOff:    "lock-on-lid-close = off 로 업데이트했습니다 (덮개 유지 시 자동 잠금 안 함).",
-		ErrConfigUnsupportedKeyFmt:    "인수 오류: 지원하지 않는 설정 키 %q (지원: min-battery, display-sleep, lock-on-lid-close).\n",
+		ErrConfigThermalGuardrailVal:  "인수 오류: thermal-guardrail 은 on 또는 off 만 허용됩니다. 예: lid-awake config set thermal-guardrail off",
+		MsgConfigThermalGuardrailOn:   "thermal-guardrail = on 으로 업데이트했습니다 (발열 압력이 trapping 이상이면 잠자기 방지를 자동 해제 및 잠금, heavy 이하는 개입 안 함).",
+		MsgConfigThermalGuardrailOff:  "thermal-guardrail = off 로 업데이트했습니다 (온도 가드레일 꺼짐; 모든 발열 수준에서 경고·강제 잠자기 없음, 물리적 방열을 직접 확보하세요).",
+		ErrConfigUnsupportedKeyFmt:    "인수 오류: 지원하지 않는 설정 키 %q (지원: min-battery, display-sleep, lock-on-lid-close, thermal-guardrail).\n",
 		ErrConfigUnknownSubcmdFmt:     "인수 오류: 알 수 없는 config 하위 명령 %q (get / set 만 지원).\n",
 
 		CfgMinBatteryLineFmt:    "min_battery:        %d%% (재개 임계값: %d%%)\n",
@@ -1569,8 +1620,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalDaemonStoppedFmt:  "온도 보호: 활성화됨 (백그라운드 서비스 미실행; 현재 발열 압력: %s)",
 		ThermalLockedHighFmt:     "온도 보호: 작동 및 잠금됨 (현재 발열 압력: %s; 잠자기 방지 해제 및 자동 복구 안 함, 냉각 후 lid-awake enable 실행 필요)",
 		ThermalLockedCooledFmt:   "온도 보호: 작동 및 잠금됨 (현재 발열 압력: %s; 비활성 상태 유지 및 자동 복구 안 함, 해제하려면 lid-awake enable 실행)",
-		ThermalEnabledUnknown:    "온도 보호: 활성화됨 (현재 발열 압력: unknown, 읽기 실패로 안전 폴백됨; heavy 이상에서 자동 해제 및 잠금)",
-		ThermalEnabledFmt:        "온도 보호: 활성화됨 (현재 발열 압력: %s; heavy 이상에서 자동 해제 및 잠금)",
+		ThermalEnabledUnknown:    "온도 보호: 활성화됨 (현재 발열 압력: unknown, 읽기 실패로 안전 폴백됨; trapping 이상에서 자동 해제 및 잠금)",
+		ThermalEnabledFmt:        "온도 보호: 활성화됨 (현재 발열 압력: %s; trapping 이상에서 자동 해제 및 잠금)",
+		ThermalOffUnknown:        "온도 보호: 꺼짐 (현재 발열 압력: unknown, 읽기 실패로 안전 폴백됨; 가드레일 꺼짐)",
+		ThermalOffFmt:            "온도 보호: 꺼짐 (현재 발열 압력: %s; 가드레일 꺼짐, 경고·차단 없음)",
 
 		ErrLeaseUnknownSubcmdFmt:   "인수 오류: 알 수 없는 lease 하위 명령 %q (list / stop 만 지원). lid-awake lease --help 를 확인하세요.\n",
 		ErrLeaseListUnsupportedArg: "인수 오류: lease list 는 %q 을(를) 지원하지 않습니다.\n",
@@ -1599,6 +1652,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrRunInvalidLock:         "인수 오류: lock-on-lid-close 는 on 또는 off 만 허용됩니다. 예: lid-awake run --lock-on-lid-close off -- <cmd>",
 		ErrRunNoFor:               "인수 오류: run 은 --for 를 지원하지 않습니다. 시간 제한 유지는 다음을 사용하세요: lid-awake enable --for <duration>",
 		ErrRunNoMinBattery:        "인수 오류: run 은 --min-battery 를 지원하지 않습니다 (저배터리 보호는 전역 적용). 다음을 사용하세요: lid-awake config set min-battery <pct>",
+		ErrRunNoThermalGuardrail:  "인수 오류: run 은 --thermal-guardrail 을 지원하지 않습니다 (온도 가드레일은 전역 적용). 다음을 사용하세요: lid-awake config set thermal-guardrail <on|off>",
 		ErrRunNoDuration:          "인수 오류: --duration 은 지원하지 않습니다. 시간 제한 유지는 다음을 사용하세요: lid-awake enable --for <duration>",
 		ErrRunNoOnBatteryAlias:    "인수 오류: 지원하지 않는 플래그입니다. --on battery 를 사용하세요.",
 		ErrRunUnsupportedArgFmt:   "인수 오류: run 은 %q 을(를) 지원하지 않습니다. lid-awake run --help 를 확인하세요.",
