@@ -49,8 +49,17 @@ func StatusWarnings(report core.StatusReport) []string {
 	return warnings
 }
 
-// FormatStatusText renders human-readable status output matching spec section 3.3.5.
+// FormatStatusText renders human-readable status output in the selected locale.
 func FormatStatusText(report core.StatusReport, now time.Time) string {
+	lang := CurrentLanguage()
+	if lang == LanguageSimplifiedChinese {
+		return formatStatusTextChinese(report, now)
+	}
+	return formatStatusTextLocalized(report, now, lang)
+}
+
+// formatStatusTextChinese preserves the established Chinese CLI contract.
+func formatStatusTextChinese(report core.StatusReport, now time.Time) string {
 	var b strings.Builder
 
 	// Line 1: Must directly answer whether lid close will sleep.
@@ -158,6 +167,42 @@ func FormatStatusText(report core.StatusReport, now time.Time) string {
 
 	// Fixed thermal disclaimer line.
 	b.WriteString("温度保护：不含（MVP 不提供）\n")
+	return b.String()
+}
+
+func formatStatusTextLocalized(report core.StatusReport, now time.Time, lang Language) string {
+	labels := map[Language][8]string{
+		LanguageEnglish:            {"Lid close", "will not sleep", "will sleep", "Power", "Battery", "Lid", "External display", "Temperature protection"},
+		LanguageTraditionalChinese: {"合蓋", "不會睡眠", "會睡眠", "電源", "電量", "盒蓋", "外接顯示器", "溫度保護"},
+		LanguageJapanese:           {"蓋を閉じた場合", "スリープしません", "スリープします", "電源", "バッテリー", "蓋", "外部ディスプレイ", "温度保護"},
+		LanguageKorean:             {"덮개를 닫으면", "잠들지 않음", "잠듦", "전원", "배터리", "덮개", "외부 디스플레이", "온도 보호"},
+	}
+	l, ok := labels[lang]
+	if !ok {
+		l = labels[LanguageEnglish]
+	}
+	var b strings.Builder
+	if report.WillSleepOnLidClose {
+		b.WriteString(fmt.Sprintf("%s: %s\\n", l[0], l[2]))
+	} else {
+		b.WriteString(fmt.Sprintf("%s: %s\\n", l[0], l[1]))
+	}
+	power := string(report.Actual.PowerSource)
+	lid := string(report.Actual.LidState)
+	external := "unknown"
+	if report.Actual.ExternalDisplay != nil {
+		if *report.Actual.ExternalDisplay {
+			external = "connected"
+		} else {
+			external = "none"
+		}
+	}
+	b.WriteString(fmt.Sprintf("%s: %s · %s: %d%% · %s: %s · %s: %s\\n", l[3], power, l[4], report.Actual.BatteryPercent, l[5], lid, l[6], external))
+	if report.Actual.DaemonRunning {
+		b.WriteString(fmt.Sprintf("Policy enabled: %t\\n", report.Desired.Enabled))
+		b.WriteString(fmt.Sprintf("Active leases: %d\\n", len(report.Desired.ActiveLeases)))
+	}
+	b.WriteString(fmt.Sprintf("%s: not included (MVP)\\n", l[7]))
 	return b.String()
 }
 

@@ -55,6 +55,9 @@ func CurrentLanguage() Language {
 	}
 	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
 		if value := os.Getenv(key); value != "" {
+			if strings.EqualFold(value, "C") || strings.EqualFold(value, "C.UTF-8") || strings.EqualFold(value, "POSIX") {
+				return LanguageSimplifiedChinese
+			}
 			return ResolveLanguage(strings.TrimSuffix(value, ".UTF-8"))
 		}
 	}
