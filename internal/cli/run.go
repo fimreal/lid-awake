@@ -40,7 +40,7 @@ type detachHandshake struct {
 	Reason     *core.Reason `json:"reason,omitempty"`
 }
 
-func parseRunArgs(args []string) (detached bool, policy core.LeasePolicy, showHelp bool, cmdArgs []string, errMsg string) {
+func parseRunArgs(args []string, m *cliCatalog) (detached bool, policy core.LeasePolicy, showHelp bool, cmdArgs []string, errMsg string) {
 	dashDashIdx := -1
 	for i, a := range args {
 		if a == "--" {
@@ -66,7 +66,7 @@ func parseRunArgs(args []string) (detached bool, policy core.LeasePolicy, showHe
 			var raw string
 			if arg == "--on" {
 				if i+1 >= len(pre) {
-					return false, core.LeasePolicy{}, false, nil, "参数错误：--on 缺少参数值（可选值：ac | battery）。"
+					return false, core.LeasePolicy{}, false, nil, m.ErrRunMissingOn
 				}
 				i++
 				raw = pre[i]
@@ -75,14 +75,14 @@ func parseRunArgs(args []string) (detached bool, policy core.LeasePolicy, showHe
 			}
 			val := core.OnPolicy(raw)
 			if !val.Valid() {
-				return false, core.LeasePolicy{}, false, nil, fmt.Sprintf("参数错误：--on 仅支持 ac 或 battery，收到 %q。", raw)
+				return false, core.LeasePolicy{}, false, nil, fmt.Sprintf(m.ErrRunInvalidOnFmt, raw)
 			}
 			policy.On = &val
 		case arg == "--display-sleep" || strings.HasPrefix(arg, "--display-sleep="):
 			var raw string
 			if arg == "--display-sleep" {
 				if i+1 >= len(pre) {
-					return false, core.LeasePolicy{}, false, nil, fmt.Sprintf("参数错误：display-sleep 必须为 %d..%d 之间的整数（单位分钟，0 表示不主动熄灭）。例：lid-awake run --display-sleep 0 -- <cmd>", core.DisplaySleepMin, core.DisplaySleepMax)
+					return false, core.LeasePolicy{}, false, nil, fmt.Sprintf(m.ErrRunInvalidDisplaySleep, core.DisplaySleepMin, core.DisplaySleepMax)
 				}
 				i++
 				raw = pre[i]
@@ -91,14 +91,14 @@ func parseRunArgs(args []string) (detached bool, policy core.LeasePolicy, showHe
 			}
 			mins, err := strconv.Atoi(raw)
 			if err != nil || !core.ValidateDisplaySleep(mins) {
-				return false, core.LeasePolicy{}, false, nil, fmt.Sprintf("参数错误：display-sleep 必须为 %d..%d 之间的整数（单位分钟，0 表示不主动熄灭）。例：lid-awake run --display-sleep 0 -- <cmd>", core.DisplaySleepMin, core.DisplaySleepMax)
+				return false, core.LeasePolicy{}, false, nil, fmt.Sprintf(m.ErrRunInvalidDisplaySleep, core.DisplaySleepMin, core.DisplaySleepMax)
 			}
 			policy.DisplaySleep = &mins
 		case arg == "--lock-on-lid-close" || strings.HasPrefix(arg, "--lock-on-lid-close="):
 			var raw string
 			if arg == "--lock-on-lid-close" {
 				if i+1 >= len(pre) {
-					return false, core.LeasePolicy{}, false, nil, "参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake run --lock-on-lid-close off -- <cmd>"
+					return false, core.LeasePolicy{}, false, nil, m.ErrRunInvalidLock
 				}
 				i++
 				raw = pre[i]
@@ -113,25 +113,25 @@ func parseRunArgs(args []string) (detached bool, policy core.LeasePolicy, showHe
 				v := false
 				policy.LockOnLidClose = &v
 			default:
-				return false, core.LeasePolicy{}, false, nil, "参数错误：lock-on-lid-close 仅支持 on 或 off。例：lid-awake run --lock-on-lid-close off -- <cmd>"
+				return false, core.LeasePolicy{}, false, nil, m.ErrRunInvalidLock
 			}
 		case arg == "--for" || strings.HasPrefix(arg, "--for="):
-			return false, core.LeasePolicy{}, false, nil, "参数错误：run 不支持 --for 参数。定时保活请使用：lid-awake enable --for <duration>"
+			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoFor
 		case arg == "--min-battery" || strings.HasPrefix(arg, "--min-battery="):
-			return false, core.LeasePolicy{}, false, nil, "参数错误：run 不支持 --min-battery（低电量护栏全局生效）。请使用：lid-awake config set min-battery <pct>"
+			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoMinBattery
 		case arg == "--duration" || strings.HasPrefix(arg, "--duration="):
-			return false, core.LeasePolicy{}, false, nil, "参数错误：不支持 --duration；定时保活请使用：lid-awake enable --for <duration>"
+			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoDuration
 		case arg == "--on-battery" || strings.HasPrefix(arg, "--on-battery=") || arg == "--allow-battery" || strings.HasPrefix(arg, "--allow-battery="):
-			return false, core.LeasePolicy{}, false, nil, "参数错误：不支持该参数，请使用 --on battery。"
+			return false, core.LeasePolicy{}, false, nil, m.ErrRunNoOnBatteryAlias
 		case strings.HasPrefix(arg, "-"):
-			return false, core.LeasePolicy{}, false, nil, fmt.Sprintf("参数错误：run 不支持参数 %q。运行 lid-awake run --help 查看用法。", arg)
+			return false, core.LeasePolicy{}, false, nil, fmt.Sprintf(m.ErrRunUnsupportedArgFmt, arg)
 		default:
-			return false, core.LeasePolicy{}, false, nil, "参数错误：run 必须使用 -- 分隔待执行命令，例如：lid-awake run -- <cmd> [args...]"
+			return false, core.LeasePolicy{}, false, nil, m.ErrRunMissingDashDash
 		}
 	}
 
 	if dashDashIdx < 0 || len(cmdArgs) == 0 {
-		return false, core.LeasePolicy{}, false, nil, "参数错误：缺少待执行命令。用法：lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]"
+		return false, core.LeasePolicy{}, false, nil, m.ErrRunMissingCmd
 	}
 	return detached, policy, false, cmdArgs, ""
 }
@@ -149,9 +149,12 @@ func formatCommandSummary(cmdArgs []string) string {
 }
 
 func (a *App) cmdRun(ctx context.Context, args []string) int {
-	detached, policy, showHelp, cmdArgs, errMsg := parseRunArgs(args)
+	lang := CurrentLanguage()
+	m := catalogFor(lang)
+	detached, policy, showHelp, cmdArgs, errMsg := parseRunArgs(args, m)
 	if showHelp {
-		_, _ = io.WriteString(a.Stdout, runHelp)
+		txt, _ := CommandHelpFor(lang, "run")
+		_, _ = io.WriteString(a.Stdout, txt)
 		return ExitOK
 	}
 	if errMsg != "" {
@@ -166,6 +169,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 }
 
 func (a *App) runForeground(ctx context.Context, policy core.LeasePolicy, cmdArgs []string) int {
+	m := currentCatalog()
 	client := ipc.NewClient(a.socketPath())
 	cmdSummary := formatCommandSummary(cmdArgs)
 
@@ -182,7 +186,7 @@ func (a *App) runForeground(ctx context.Context, policy core.LeasePolicy, cmdArg
 		Policy:   policyPtr,
 	})
 	if err != nil {
-		return a.handleClientError("申请保活租约失败", err)
+		return a.handleClientError(m.ErrRunAcquireLeasePrefix, err)
 	}
 	defer lease.Close()
 
@@ -196,7 +200,7 @@ func (a *App) runForeground(ctx context.Context, policy core.LeasePolicy, cmdArg
 	if err := cmd.Start(); err != nil {
 		// Release lease before exiting with code 1 (spec section 3.3.4).
 		_ = lease.Close()
-		_, _ = fmt.Fprintf(a.Stderr, "启动命令失败（%s）：%v\n", cmdArgs[0], err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunStartCmdFmt, cmdArgs[0], err)
 		return ExitRuntime
 	}
 
@@ -231,26 +235,27 @@ func (a *App) runForeground(ctx context.Context, policy core.LeasePolicy, cmdArg
 }
 
 func (a *App) runDetached(ctx context.Context, policy core.LeasePolicy, cmdArgs []string) int {
+	m := currentCatalog()
 	client := ipc.NewClient(a.socketPath())
 	if _, err := client.Ping(ctx); err != nil {
-		return a.handleClientError("连接后台服务失败", err)
+		return a.handleClientError(m.ErrRunConnectDaemonPrefix, err)
 	}
 
 	exe, err := a.executablePath()
 	if err != nil {
-		_, _ = fmt.Fprintf(a.Stderr, "无法定位 lid-awake 可执行文件：%v\n", err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunLocateExeFmt, err)
 		return ExitRuntime
 	}
 
 	logDir, err := a.resolveLogDir()
 	if err != nil {
-		_, _ = fmt.Fprintf(a.Stderr, "无法解析日志目录：%v\n", err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunResolveLogDirFmt, err)
 		return ExitRuntime
 	}
 
 	pipeR, pipeW, err := os.Pipe()
 	if err != nil {
-		_, _ = fmt.Fprintf(a.Stderr, "创建启动通信管道失败：%v\n", err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunCreatePipeFmt, err)
 		return ExitRuntime
 	}
 	defer pipeR.Close()
@@ -258,7 +263,7 @@ func (a *App) runDetached(ctx context.Context, policy core.LeasePolicy, cmdArgs 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		_ = pipeW.Close()
-		_, _ = fmt.Fprintf(a.Stderr, "打开 %s 失败：%v\n", os.DevNull, err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunOpenDevNullFmt, os.DevNull, err)
 		return ExitRuntime
 	}
 	defer devNull.Close()
@@ -296,7 +301,7 @@ func (a *App) runDetached(ctx context.Context, policy core.LeasePolicy, cmdArgs 
 
 	if err := stage1.Start(); err != nil {
 		_ = pipeW.Close()
-		_, _ = fmt.Fprintf(a.Stderr, "启动后台脱离进程失败：%v\n", err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunStartStage1Fmt, err)
 		return ExitRuntime
 	}
 	// Close parent's write end so pipeR observes EOF if stage1/stage2 die early.
@@ -308,13 +313,13 @@ func (a *App) runDetached(ctx context.Context, policy core.LeasePolicy, cmdArgs 
 	// Read startup handshake JSON from stage 2.
 	data, err := io.ReadAll(pipeR)
 	if err != nil || len(data) == 0 {
-		_, _ = fmt.Fprintf(a.Stderr, "后台任务启动失败：未收到启动确认（%v）\n", err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunNoHandshakeFmt, err)
 		return ExitRuntime
 	}
 
 	var hs detachHandshake
 	if err := json.Unmarshal(data, &hs); err != nil {
-		_, _ = fmt.Fprintf(a.Stderr, "后台任务启动确认解析失败：%v\n", err)
+		_, _ = fmt.Fprintf(a.Stderr, m.ErrRunParseHandshakeFmt, err)
 		return ExitRuntime
 	}
 
@@ -322,7 +327,7 @@ func (a *App) runDetached(ctx context.Context, policy core.LeasePolicy, cmdArgs 
 		if hs.Error != "" {
 			_, _ = fmt.Fprintln(a.Stderr, hs.Error)
 		} else {
-			_, _ = fmt.Fprintln(a.Stderr, "后台任务启动失败")
+			_, _ = fmt.Fprintln(a.Stderr, m.ErrRunDetachFailedGeneric)
 		}
 		if hs.ExitCode != 0 {
 			return hs.ExitCode
@@ -336,24 +341,25 @@ func (a *App) runDetached(ctx context.Context, policy core.LeasePolicy, cmdArgs 
 		Reason:  hs.Reason,
 	})
 
-	_, _ = fmt.Fprintf(a.Stdout, "已在后台启动保活任务\n")
-	_, _ = fmt.Fprintf(a.Stdout, "  lease_id:    %s\n", hs.LeaseID)
-	_, _ = fmt.Fprintf(a.Stdout, "  wrapper PID: %d\n", hs.WrapperPID)
-	_, _ = fmt.Fprintf(a.Stdout, "  子进程 PID:  %d\n", hs.ChildPID)
+	_, _ = io.WriteString(a.Stdout, m.MsgDetachStartedHeader)
+	_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachLeaseIDFmt, hs.LeaseID)
+	_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachWrapperPIDFmt, hs.WrapperPID)
+	_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachChildPIDFmt, hs.ChildPID)
 	if overrides := FormatLeasePolicyOverrides(policy); overrides != "" {
-		_, _ = fmt.Fprintf(a.Stdout, "  策略覆盖:    %s\n", overrides)
+		_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachOverridesFmt, overrides)
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "  日志路径:    %s\n", hs.LogPath)
-	_, _ = fmt.Fprintf(a.Stdout, "  查看租约:    lid-awake lease list\n")
-	_, _ = fmt.Fprintf(a.Stdout, "  查看状态:    lid-awake status\n")
-	_, _ = fmt.Fprintf(a.Stdout, "  查看日志:    tail -f %s\n", hs.LogPath)
-	_, _ = fmt.Fprintf(a.Stdout, "  停止任务:    lid-awake lease stop %s\n", hs.LeaseID)
+	_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachLogPathFmt, hs.LogPath)
+	_, _ = io.WriteString(a.Stdout, m.MsgDetachViewLeases)
+	_, _ = io.WriteString(a.Stdout, m.MsgDetachViewStatus)
+	_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachViewLogFmt, hs.LogPath)
+	_, _ = fmt.Fprintf(a.Stdout, m.MsgDetachStopTaskFmt, hs.LeaseID)
 	return ExitOK
 }
 
 // cmdDetachStage1 is the intermediate session leader of the double-fork + setsid sequence.
 // It spawns the non-session-leader wrapper and exits immediately.
 func (a *App) cmdDetachStage1(args []string) int {
+	m := currentCatalog()
 	signal.Ignore(syscall.SIGHUP)
 	pipeW := os.NewFile(3, "handshake")
 	if pipeW == nil {
@@ -363,13 +369,13 @@ func (a *App) cmdDetachStage1(args []string) int {
 
 	exe, err := a.executablePath()
 	if err != nil {
-		writeHandshake(pipeW, detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("定位可执行文件失败：%v", err)})
+		writeHandshake(pipeW, detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachLocateExeFmt, err)})
 		return ExitRuntime
 	}
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
-		writeHandshake(pipeW, detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("打开 /dev/null 失败：%v", err)})
+		writeHandshake(pipeW, detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachOpenDevNullFmt, err)})
 		return ExitRuntime
 	}
 	defer devNull.Close()
@@ -382,7 +388,7 @@ func (a *App) cmdDetachStage1(args []string) int {
 	wrapper.ExtraFiles = []*os.File{pipeW} // inherited as fd 3
 
 	if err := wrapper.Start(); err != nil {
-		writeHandshake(pipeW, detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("启动后台 wrapper 失败：%v", err)})
+		writeHandshake(pipeW, detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachStartWrapperFmt, err)})
 		return ExitRuntime
 	}
 	// Release without waiting: stage 1 exits immediately so wrapper is reparented to PID 1.
@@ -393,6 +399,7 @@ func (a *App) cmdDetachStage1(args []string) int {
 // cmdDetachWrapper runs detached from any controlling terminal, ignores SIGHUP,
 // holds the UDS lease, manages the unprivileged child process, and streams output to the log file.
 func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
+	m := currentCatalog()
 	signal.Ignore(syscall.SIGHUP)
 	// Ensure the handshake pipe fd (3) is never inherited by the spawned child command.
 	syscall.CloseOnExec(3)
@@ -433,19 +440,19 @@ func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
 	})
 	if err != nil {
 		code := ExitRuntime
-		msg := fmt.Sprintf("申请保活租约失败：%v", err)
+		msg := fmt.Sprintf(m.ErrDetachAcquireLeaseFmt, err)
 		var remErr *ipc.RemoteError
 		if ipc.IsDaemonUnavailable(err) {
 			code = ExitEnvOrPerm
-			msg = fmt.Sprintf("后台服务未运行（无法连接 %s）。请先运行：sudo lid-awake install", socketPath)
+			msg = fmt.Sprintf(m.ErrDetachDaemonUnavailFmt, socketPath)
 		} else if errors.As(err, &remErr) {
 			switch remErr.Code {
 			case ipc.ErrCodeInvalidArg:
 				code = ExitInvalidArg
-				msg = fmt.Sprintf("参数错误：%s", remErr.Message)
+				msg = fmt.Sprintf(m.ErrDetachInvalidArgFmt, remErr.Message)
 			case ipc.ErrCodeUnauthorized:
 				code = ExitEnvOrPerm
-				msg = "权限不足：无法验证当前本地用户身份（LOCAL_PEERCRED 校验失败）。"
+				msg = m.ErrUnauthorized
 			}
 		}
 		finishHandshake(detachHandshake{OK: false, ExitCode: code, Error: msg})
@@ -456,7 +463,7 @@ func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
 	// Prepare log directory (0700) and log file (0600).
 	if err := os.MkdirAll(logDir, logsDirPerm); err != nil {
 		_ = lease.Close()
-		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("创建日志目录 %s 失败：%v", logDir, err)})
+		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachCreateLogDirFmt, logDir, err)})
 		return ExitRuntime
 	}
 	_ = os.Chmod(logDir, logsDirPerm)
@@ -465,7 +472,7 @@ func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, logFilePerm)
 	if err != nil {
 		_ = lease.Close()
-		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("创建日志文件 %s 失败：%v", logPath, err)})
+		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachCreateLogFileFmt, logPath, err)})
 		return ExitRuntime
 	}
 	_ = logFile.Chmod(logFilePerm)
@@ -475,7 +482,7 @@ func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		_ = lease.Close()
-		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("创建日志管道失败：%v", err)})
+		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachCreateLogPipeFmt, err)})
 		return ExitRuntime
 	}
 
@@ -484,7 +491,7 @@ func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
 		_ = outR.Close()
 		_ = outW.Close()
 		_ = lease.Close()
-		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("打开 /dev/null 失败：%v", err)})
+		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf(m.ErrDetachOpenDevNullFmt, err)})
 		return ExitRuntime
 	}
 
@@ -501,7 +508,7 @@ func (a *App) cmdDetachWrapper(ctx context.Context, args []string) int {
 		_ = logFile.Close()
 		_ = os.Remove(logPath)
 		_ = lease.Close()
-		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: fmt.Sprintf("启动命令失败（%s）：%v", cmdArgs[0], err)})
+		finishHandshake(detachHandshake{OK: false, ExitCode: ExitRuntime, Error: strings.TrimSpace(fmt.Sprintf(m.ErrRunStartCmdFmt, cmdArgs[0], err))})
 		return ExitRuntime
 	}
 	_ = devNull.Close()
@@ -662,11 +669,12 @@ func (a *App) warnIfGuardrailPaused(res core.LeaseAcquireResult) {
 	if res.Awake || res.Reason == nil {
 		return
 	}
+	m := currentCatalog()
 	switch *res.Reason {
 	case core.ReasonOnBattery:
-		_, _ = fmt.Fprintln(a.Stderr, "警告：已登记保活租约，但当前电池供电且策略为「仅接电源」（on-battery），暂未阻止睡眠；接通电源后自动生效。")
+		_, _ = fmt.Fprintln(a.Stderr, m.WarnLeaseOnBattery)
 	case core.ReasonLowBattery:
-		_, _ = fmt.Fprintln(a.Stderr, "警告：已登记保活租约，但当前电量低于阈值（low-battery），暂未阻止睡眠；充回恢复阈值后自动生效。")
+		_, _ = fmt.Fprintln(a.Stderr, m.WarnLeaseLowBattery)
 	}
 }
 

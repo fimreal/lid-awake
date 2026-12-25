@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
-- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292
+- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新 + CLI 多语言自动切换）
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292 / QEST-297
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -1507,3 +1507,58 @@ type DaemonChecker interface {
 | **v2** | 菜单栏 GUI | 远期规划 | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
 | **v2** | Apple Developer ID 签名与 Notarization | 远期规划 | 为 GitHub Release 产物补齐 Apple Developer ID 正式签名与 Notarization 公证，消除首次运行 Gatekeeper 拦截 |
 | **远期探索** | Agent 活动感知（hook-only 试点） | 仅作方向记录（不入 MVP / v1.1） | 未来如需支持，仅按单工具、hook-only、用户态 helper 试点，复用现有 `run` 租约与状态机，失败回退显式 `run` |
+
+
+---
+
+## 11. CLI 国际化与系统语言自动切换（QEST-297）
+
+### 11.1 支持语言与显示变体
+
+CLI 支持中、英、日、韩四种语言，共五个显示变体：
+
+| 语言标识 | 说明 | 典型输入值 |
+|---|---|---|
+| `zh-Hans` | 简体中文 | `zh`、`zh_CN`、`zh-CN`、`zh-Hans`、`zh-Hans-CN`、`zh_SG` |
+| `zh-Hant` | 繁體中文 | `zh-Hant`、`zh_TW`、`zh-TW`、`zh_HK`、`zh-HK`、`zh_MO`、`zh-Hant-TW` |
+| `en` | English（默认回退语言） | `en`、`en_US`、`en-GB`、`C`、`C.UTF-8`、`POSIX`、空值或未知语言 |
+| `ja` | 日本語 | `ja`、`ja_JP`、`ja-JP` |
+| `ko` | 한국어 | `ko`、`ko_KR`、`ko-KR` |
+
+### 11.2 检测顺序与覆盖机制
+
+每次 CLI 调用按以下优先级检测语言（环境变量为空或仅空白字符时跳过并继续检查下一项；首个非空值生效并结束回退链）：
+
+1. `LID_AWAKE_LANG`（用户显式覆盖变量，仅作用于当前进程）
+2. `LC_ALL`
+3. `LC_MESSAGES`
+4. `LANG`
+5. 均未设置或为空时，回退至 `en`（English）
+
+### 11.3 地区与脚本变体归一化规则
+
+1. 去除首尾空白；剥离 POSIX 字符集后缀（首个 `.` 及其后内容，如 `.UTF-8`、`.utf8`）与修饰符后缀（首个 `@` 及其后内容，如 `@euro`）。
+2. 将 `_` 统一替换为 `-`，按 `-` 切分并转小写匹配：
+   - `C`、`POSIX` 或空字符串 → `en`。
+   - 主语言为 `zh`：扫描子标签，命中 `hant` / `tw` / `hk` / `mo` → `zh-Hant`；命中 `hans` / `cn` / `sg` 或无脚本/地区子标签 → `zh-Hans`。
+   - 主语言为 `ja` → `ja`；`ko` → `ko`；`en` → `en`。
+   - 其他任意未知语言（如 `fr_FR`、`de_DE`）→ 安全回退至 `en`，不得输出空白或乱码。
+
+### 11.4 国际化输出范围与不变契约
+
+**纳入多语言切换的范围（五变体完整覆盖）**：
+- 根命令与全部子命令 help 文案（`help` / `--help` / `-h` / `enable` / `disable` / `run` / `lease` / `status` / `config` / `install` / `uninstall` / `version` / `upgrade` / `update` / `reset` / `daemon`），各语言均保留三条强制语义提示（`--for` 不传一直生效直到 `disable`、`run` 不能带 `--for`、当前版本不含温度保护）以及 `--on battery`（插电与电池供电都生效）的明确说明。
+- 面向人类的文本输出：`status` 完整文本输出（合盖结论、到期与剩余时长、原因与下一步、FileVault 提示、电源/电量/盒盖/外接屏、生效条件与租约电池覆盖提示、合盖熄屏/锁屏状态与漂移/回退细节、活跃租约明细、温度保护声明及 `stderr` 运行告警）、`enable` / `disable` / `run`（含 `--detach` 摘要与护栏警告）/ `lease list` / `lease stop` / `config get` / `config set` / `install` / `uninstall` / `upgrade`（含 `update` 别名）/ `reset`。
+- 全部 CLI 参数校验错误、daemon 不可达提示、IPC 鉴权/归属/不存在错误与运行时错误提示。
+
+**保持不变的机器契约与安全边界**：
+- `lid-awake status --json` 保持 `schema_version: 1`、严格 6 个顶层键与既有字段名/枚举值不变，`stderr` 保持为空。
+- `lid-awake lease list --json` 保持既有 JSON schema 与纯 JSON 输出不变。
+- CLI 命令名、flag 名、配置键名、退出码（`0/1/2/3` 及 `run` 子进程退出码透传）、`--detach` 日志首行机器元数据头（`lease_id=...`）、`version` 输出以及 daemon 日志与核心状态机行为保持不变。
+- 安全护栏（默认 `--on ac`、低电量滞回保护、`LOCAL_PEERCRED` 租约归属校验、禁止提权执行任意命令）不受语言切换影响。
+
+### 11.5 安全与隐私边界
+
+- `LID_AWAKE_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG` 仅在当前 CLI 进程内按次读取。
+- **绝不**将语言偏好或环境变量写入 `~/.lid-awake/state.json`、`/var/db/lid-awake/daemon.json`、`/var/log/lid-awake.log`、`~/.lid-awake/logs/run-*.log`、IPC 协议载荷或任何共享存储。
+- 不新增跨用户共享状态，不改变 daemon/UDS 权限边界。
