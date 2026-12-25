@@ -244,6 +244,7 @@ type cliCatalog struct {
 	ErrInstallUnsupportedArgFmt   string
 	MsgInstallSuccessLine1Fmt     string
 	MsgInstallSuccessLine2        string
+	MsgInstallSuccessEnabledLine2 string
 	ErrUninstallUnsupportedArgFmt string
 	MsgUninstallRestored          string
 	MsgUninstallSkipped           string
@@ -524,6 +525,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrInstallUnsupportedArgFmt:   "参数错误：install 不支持参数 %q。\n",
 		MsgInstallSuccessLine1Fmt:     "✓ 后台服务安装并启动成功（用户：%s，状态文件：%s/.lid-awake/state.json）。\n",
 		MsgInstallSuccessLine2:        "当前默认处于关闭状态（enabled=false；合盖默认熄屏 display-sleep=1 分钟、锁屏 lock-on-lid-close=on）。运行 lid-awake enable 开启合盖防睡。",
+		MsgInstallSuccessEnabledLine2: "既有持久防睡策略已保留，当前处于开启状态（enabled=true），无需重复运行 lid-awake enable。",
 		ErrUninstallUnsupportedArgFmt: "参数错误：uninstall 不支持参数 %q。\n",
 		MsgUninstallRestored:          "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）已还原，并清理后台服务与状态文件。",
 		MsgUninstallSkipped:           "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）无快照，已跳过，并清理后台服务与状态文件。",
@@ -802,6 +804,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrInstallUnsupportedArgFmt:   "參數錯誤：install 不支援參數 %q。\n",
 		MsgInstallSuccessLine1Fmt:     "✓ 背景服務安裝並啟動成功（使用者：%s，狀態檔：%s/.lid-awake/state.json）。\n",
 		MsgInstallSuccessLine2:        "目前預設處於關閉狀態（enabled=false；合蓋預設熄屏 display-sleep=1 分鐘、鎖屏 lock-on-lid-close=on）。執行 lid-awake enable 開啟合蓋防睡。",
+		MsgInstallSuccessEnabledLine2: "既有持久防睡策略已保留，目前處於開啟狀態（enabled=true），無需重複執行 lid-awake enable。",
 		ErrUninstallUnsupportedArgFmt: "參數錯誤：uninstall 不支援參數 %q。\n",
 		MsgUninstallRestored:          "解除安裝完成：已恢復預設合蓋睡眠，顯示器睡眠（displaysleep）已還原，並清理背景服務與狀態檔。",
 		MsgUninstallSkipped:           "解除安裝完成：已恢復預設合蓋睡眠，顯示器睡眠（displaysleep）無快照，已略過，並清理背景服務與狀態檔。",
@@ -1080,6 +1083,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrInstallUnsupportedArgFmt:   "Invalid argument: install does not support %q.\n",
 		MsgInstallSuccessLine1Fmt:     "✓ Background daemon installed and started (user: %s, state file: %s/.lid-awake/state.json).\n",
 		MsgInstallSuccessLine2:        "Disabled by default (enabled=false; display-sleep=1 min, lock-on-lid-close=on). Run \"lid-awake enable\" to enable lid-closed keep-awake.",
+		MsgInstallSuccessEnabledLine2: "Existing persistent keep-awake policy preserved; currently enabled (enabled=true). No need to run \"lid-awake enable\" again.",
 		ErrUninstallUnsupportedArgFmt: "Invalid argument: uninstall does not support %q.\n",
 		MsgUninstallRestored:          "Uninstall complete: default lid-close sleep and original displaysleep restored, and daemon/state files removed.",
 		MsgUninstallSkipped:           "Uninstall complete: default lid-close sleep restored, displaysleep had no snapshot (skipped), and daemon/state files removed.",
@@ -1358,6 +1362,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrInstallUnsupportedArgFmt:   "引数エラー: install は %q に対応していません。\n",
 		MsgInstallSuccessLine1Fmt:     "✓ バックグラウンドサービスをインストールして起動しました（ユーザー: %s、状態ファイル: %s/.lid-awake/state.json）。\n",
 		MsgInstallSuccessLine2:        "初期状態は無効です（enabled=false、display-sleep=1 分、lock-on-lid-close=on）。lid-awake enable を実行して有効にしてください。",
+		MsgInstallSuccessEnabledLine2: "既存の永続スリープ防止ポリシーを保持しました。現在有効です（enabled=true）。再度 lid-awake enable を実行する必要はありません。",
 		ErrUninstallUnsupportedArgFmt: "引数エラー: uninstall は %q に対応していません。\n",
 		MsgUninstallRestored:          "アンインストール完了: 既定の蓋閉じスリープと元の displaysleep を復元し、バックグラウンドサービスと状態ファイルを削除しました。",
 		MsgUninstallSkipped:           "アンインストール完了: 既定の蓋閉じスリープを復元しました（displaysleep のスナップショットがないため復元をスキップ）。バックグラウンドサービスと状態ファイルを削除しました。",
@@ -1636,6 +1641,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrInstallUnsupportedArgFmt:   "인수 오류: install 은 %q 을(를) 지원하지 않습니다.\n",
 		MsgInstallSuccessLine1Fmt:     "✓ 백그라운드 서비스를 설치하고 시작했습니다 (사용자: %s, 상태 파일: %s/.lid-awake/state.json).\n",
 		MsgInstallSuccessLine2:        "기본 상태는 비활성화입니다 (enabled=false, display-sleep=1분, lock-on-lid-close=on). lid-awake enable 을 실행해 활성화하세요.",
+		MsgInstallSuccessEnabledLine2: "기존 영구 잠자기 방지 정책을 유지했습니다. 현재 활성화 상태입니다 (enabled=true). lid-awake enable 을 다시 실행할 필요가 없습니다.",
 		ErrUninstallUnsupportedArgFmt: "인수 오류: uninstall 은 %q 을(를) 지원하지 않습니다.\n",
 		MsgUninstallRestored:          "제거 완료: 기본 덮개 잠자기 및 원래 displaysleep 을 복원하고 백그라운드 서비스와 상태 파일을 삭제했습니다.",
 		MsgUninstallSkipped:           "제거 완료: 기본 덮개 잠자기를 복원했으며 displaysleep 스냅샷이 없어 건너뛰었습니다. 백그라운드 서비스와 상태 파일을 삭제했습니다.",

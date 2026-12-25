@@ -699,9 +699,11 @@ lid-awake config <get|set> [key] [value]
      - **重装保护**：若 `/var/db/lid-awake/daemon.json` 已存在且包含有效的 `original_display_sleep`，重复执行 `sudo lid-awake install` 时**保留既有 `original_display_sleep`**（以及未完成的 `display_sleep_override_active` 状态），避免在 `displaysleep` 处于覆写态时重装把 `1` 误存为安装前原值。
   4. 确保 `~/.lid-awake` 目录存在，归该管理员用户所有（`uid:gid`），权限 `0700`。
   5. 确定当前可执行文件绝对路径，写入 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`（权限 `0644`，属主 `root:wheel`）。
-  6. 若服务已加载，先 `launchctl bootout system/com.lid-awake.daemon`（忽略未加载错误），再执行 `launchctl bootstrap system /Library/LaunchDaemons/com.lid-awake.daemon.plist`。
+  6. 若服务已加载，先 `launchctl bootout system/com.lid-awake.daemon`（忽略未加载错误），随后**短暂等待卸载完成**（实现层使用可注入等待函数以便单测）再执行 `launchctl bootstrap system /Library/LaunchDaemons/com.lid-awake.daemon.plist`。若 `bootstrap` 因旧服务尚未卸载干净返回 `EIO` / `exit status 5`（如 `Bootstrap failed: 5: Input/output error`），**重试一次**（先再执行 `bootout` 忽略未加载错误、短暂等待后再执行 `bootstrap`）；非 `EIO` / `exit status 5` 错误不重试直接失败；重试仍失败则返回明确错误（保留原 `launchctl` 输出与日志路径 `/var/log/lid-awake.log`），返回退出码 `1`。
   7. 轮询等待 `/var/run/lid-awake.sock` 就绪并通过 `ping` 健康检查（超时如 5s 失败则返回退出码 `1` 并提示查看日志）。
-  8. 安装默认处于 `enabled=false`（不自动开启防睡），默认配置为 `display_sleep=1`、`lock_on_lid_close=on`、`min_battery=20`。
+  8. **仅首次安装**默认处于 `enabled=false`（不自动开启防睡，默认配置为 `display_sleep=1`、`lock_on_lid_close=on`、`min_battery=20`）；重复执行 `install` 会保留既有 `~/.lid-awake/state.json` 的持久策略与 `enabled` 状态。安装成功提示必须根据实际 `state.json` 的 `enabled` 状态输出（覆盖五种语言变体；文件不存在、不可读或损坏时降级为默认关闭文案），不得无条件提示「当前处于关闭状态」：
+     - `enabled=false`（含首次安装或降级）：提示当前默认处于关闭状态（`display-sleep=1`、`lock-on-lid-close=on`），运行 `lid-awake enable` 开启合盖防睡。
+     - `enabled=true`（重装且已有持久策略开启）：明确提示既有持久防睡策略已保留、当前处于开启状态，无需重复执行 `lid-awake enable`。
 - **`lid-awake uninstall` 流程（顺序强制写死，严禁颠倒）**：
   1. **强制执行 `pmset -a disablesleep 0`**，确保无论 daemon 状态如何，系统先恢复默认合盖睡眠。若失败，立即向 stderr 报错并给出手动恢复命令 `sudo pmset -a disablesleep 0`，返回退出码 `1`（中止后续卸载步骤）。
   2. **恢复安装前 `displaysleep` 值**：读取 `/var/db/lid-awake/daemon.json` 中保存的 `original_display_sleep`（先加载到内存，避免后续清理删除）：
@@ -1550,6 +1552,7 @@ type DaemonChecker interface {
      - 活跃 lease 且 displaysleep 恢复失败时，命令级验证 `disable` 告警出现在 stderr 且退出码为 `0`；验证 install/uninstall/upgrade 的 stderr 告警通道。
    - **`install` / `uninstall` 顺序与还原测试**：
      - `install` 快照 `pmset -g custom` 写入 `daemon.json.original_display_sleep`；重复 `install` 保留已有 `original_display_sleep` 不覆写。
+     - `install` 时序竞争与成功文案测试：`bootout` 后短暂等待再 `bootstrap`；覆盖首次 `bootstrap` 报 `EIO` / `exit status 5` 重试一次成功、首次即成功不重复等待、非 `EIO` 错误不重试直接失败；覆盖 CLI `install` 成功后依据 `state.json` 实际 `enabled` 输出对应五语文案（`enabled=true`、`enabled=false` 及缺失/损坏降级）。
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
    - **Homebrew 分发约束测试（新增）**：验证 `Formula/lid-awake.rb` 的发布 URL 与 `version` 严格匹配（非 `0.0.0` 占位）、`sha256` 为合法 64 位十六进制真实校验和（非占位符）、声明 `depends_on :macos` 与 `depends_on arch: :arm64`、不包含 `post_install` 或在 `install` 中执行特权操作、`caveats` 明确给出 `sudo lid-awake install`、`brew upgrade lid-awake` 与 `sudo lid-awake uninstall` 边界且包含 `test do` 校验块；验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写（`Replace` 调用次数为 `0`）、返回退出码 `3` 并提示 `brew upgrade lid-awake`。发布后应对 Formula checksum 与 Release 资产实际 SHA256 做一致性检查；首次 tap 尚未创建时记录为未完成的发布前置项，不伪称端到端验证通过。
    - **`upgrade` 自更新与 `internal/version` 版本对比测试（新增）**：

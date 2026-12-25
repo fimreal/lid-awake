@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"git.epurs.com/agentteams/lid-awake/internal/core"
@@ -25,8 +27,9 @@ const (
 	DefaultPlistPath  = "/Library/LaunchDaemons/com.lid-awake.daemon.plist"
 	DefaultLogPath    = "/var/log/lid-awake.log"
 	PlistPerm         = 0o644
-	DefaultReadyWait  = 5 * time.Second
-	DefaultPollPeriod = 100 * time.Millisecond
+	DefaultReadyWait   = 5 * time.Second
+	DefaultPollPeriod  = 100 * time.Millisecond
+	DefaultBootoutWait = 250 * time.Millisecond
 )
 
 // ExitError carries the CLI exit code specified in spec section 7.
@@ -75,6 +78,42 @@ func IsServiceNotLoaded(err error) bool {
 		if strings.Contains(msg, needle) {
 			return true
 		}
+	}
+	return false
+}
+
+// IsBootstrapEIO reports whether err indicates launchctl bootstrap failed with
+// EIO / exit status 5 (typically when launchd has not finished unloading the previous service).
+func IsBootstrapEIO(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EIO) {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 5 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "bootstrap failed: 5:") || strings.Contains(msg, "input/output error") {
+		return true
+	}
+	return containsExitStatus5(msg)
+}
+
+func containsExitStatus5(msg string) bool {
+	const prefix = "exit status 5"
+	for idx := strings.Index(msg, prefix); idx >= 0; {
+		after := idx + len(prefix)
+		if after == len(msg) || msg[after] < '0' || msg[after] > '9' {
+			return true
+		}
+		next := strings.Index(msg[after:], prefix)
+		if next < 0 {
+			break
+		}
+		idx = after + next
 	}
 	return false
 }
@@ -139,9 +178,11 @@ type Deps struct {
 	Remove        func(path string) error
 	WriteFile     func(path string, data []byte, perm os.FileMode) error
 	Now           func() time.Time
+	Sleep         func(ctx context.Context, d time.Duration) error
 	Stderr        io.Writer
 	ReadyTimeout  time.Duration
 	PollInterval  time.Duration
+	BootoutWait   time.Duration
 }
 
 func (d *Deps) fillDefaults() {
@@ -217,6 +258,9 @@ func (d *Deps) fillDefaults() {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
+	if d.Sleep == nil {
+		d.Sleep = sleepWithContext
+	}
 	if d.Stderr == nil {
 		d.Stderr = os.Stderr
 	}
@@ -225,6 +269,23 @@ func (d *Deps) fillDefaults() {
 	}
 	if d.PollInterval <= 0 {
 		d.PollInterval = DefaultPollPeriod
+	}
+	if d.BootoutWait <= 0 {
+		d.BootoutWait = DefaultBootoutWait
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -429,9 +490,28 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	_ = os.Chmod(deps.PlistPath, PlistPerm)
 	_ = deps.Chown(deps.PlistPath, 0, 0)
 
-	// 8. Bootout existing service (ignore not-loaded error) and bootstrap fresh.
-	_ = deps.Launchctl.Bootout(ctx, "system/"+DaemonLabel)
-	if err := deps.Launchctl.Bootstrap(ctx, "system", deps.PlistPath); err != nil {
+	// 8. Bootout existing service (ignore not-loaded error), wait briefly for launchd
+	// to finish unloading, and bootstrap fresh. Retry once on EIO / exit status 5.
+	serviceTarget := "system/" + DaemonLabel
+	_ = deps.Launchctl.Bootout(ctx, serviceTarget)
+	if err := deps.Sleep(ctx, deps.BootoutWait); err != nil {
+		return AdminUser{}, &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("启动后台服务失败: %w；请查看日志：%s", err, deps.LogPath),
+		}
+	}
+	err = deps.Launchctl.Bootstrap(ctx, "system", deps.PlistPath)
+	if err != nil && IsBootstrapEIO(err) {
+		_ = deps.Launchctl.Bootout(ctx, serviceTarget)
+		if sleepErr := deps.Sleep(ctx, deps.BootoutWait); sleepErr != nil {
+			return AdminUser{}, &ExitError{
+				Code: 1,
+				Err:  fmt.Errorf("启动后台服务失败: %w；请查看日志：%s", sleepErr, deps.LogPath),
+			}
+		}
+		err = deps.Launchctl.Bootstrap(ctx, "system", deps.PlistPath)
+	}
+	if err != nil {
 		return AdminUser{}, &ExitError{
 			Code: 1,
 			Err:  fmt.Errorf("启动后台服务失败: %w；请查看日志：%s", err, deps.LogPath),

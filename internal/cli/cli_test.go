@@ -1372,3 +1372,127 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 		t.Fatalf("unexpected offline status text: code=%d\n%s", code, offText)
 	}
 }
+
+func TestCLIInstallSuccessMessageMatchesPersistedEnabledState(t *testing.T) {
+	newInstallApp := func(t *testing.T, adminHome string) *App {
+		t.Helper()
+		tmp := t.TempDir()
+		var stderrBuf bytes.Buffer
+		return &App{
+			InstallDeps: &install.Deps{
+				GOOS:          "darwin",
+				GOARCH:        "arm64",
+				EUID:          func() int { return 0 },
+				Power:         &stubPower{},
+				Display:       &stubDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
+				Launchctl:     noopLaunchctl{},
+				PlistPath:     filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist"),
+				SocketPath:    filepath.Join(tmp, "lid-awake.sock"),
+				BootstrapPath: filepath.Join(tmp, "db", "daemon.json"),
+				LogPath:       "/var/log/lid-awake.log",
+				BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+				ResolveAdmin: func() (install.AdminUser, error) {
+					return install.AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
+				},
+				PingDaemon:   func(_ context.Context) error { return nil },
+				Chown:        func(_ string, _, _ int) error { return nil },
+				Sleep:        func(_ context.Context, _ time.Duration) error { return nil },
+				Stderr:       &stderrBuf,
+				ReadyTimeout: time.Second,
+				PollInterval: 10 * time.Millisecond,
+			},
+		}
+	}
+
+	for _, lang := range SupportedLanguages {
+		t.Run(string(lang), func(t *testing.T) {
+			t.Setenv("LID_AWAKE_LANG", string(lang))
+			m := catalogFor(lang)
+
+			t.Run("enabled_true_preserves_policy_message", func(t *testing.T) {
+				adminHome := filepath.Join(t.TempDir(), "Users", "alice")
+				if err := os.MkdirAll(adminHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				statePath := filepath.Join(adminHome, store.StateDirName, store.StateFileName)
+				st := core.DefaultState(time.Now().UTC())
+				st.Enabled = true
+				if err := store.NewFileStateStore(statePath, -1, -1).Save(st); err != nil {
+					t.Fatalf("save state: %v", err)
+				}
+
+				code, stdout, stderr := runCLI(newInstallApp(t, adminHome), "install")
+				if code != ExitOK || stderr != "" {
+					t.Fatalf("[%s] install exit=%d stderr=%q", lang, code, stderr)
+				}
+				if !strings.Contains(stdout, m.MsgInstallSuccessEnabledLine2) {
+					t.Fatalf("[%s] expected enabled success line %q in stdout:\n%s", lang, m.MsgInstallSuccessEnabledLine2, stdout)
+				}
+				if strings.Contains(stdout, m.MsgInstallSuccessLine2) || strings.Contains(stdout, "enabled=false") {
+					t.Fatalf("[%s] must not print disabled-by-default line when enabled=true:\n%s", lang, stdout)
+				}
+			})
+
+			t.Run("enabled_false_prints_default_disabled_message", func(t *testing.T) {
+				adminHome := filepath.Join(t.TempDir(), "Users", "alice")
+				if err := os.MkdirAll(adminHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				statePath := filepath.Join(adminHome, store.StateDirName, store.StateFileName)
+				st := core.DefaultState(time.Now().UTC())
+				st.Enabled = false
+				if err := store.NewFileStateStore(statePath, -1, -1).Save(st); err != nil {
+					t.Fatalf("save state: %v", err)
+				}
+
+				code, stdout, stderr := runCLI(newInstallApp(t, adminHome), "install")
+				if code != ExitOK || stderr != "" {
+					t.Fatalf("[%s] install exit=%d stderr=%q", lang, code, stderr)
+				}
+				if !strings.Contains(stdout, m.MsgInstallSuccessLine2) {
+					t.Fatalf("[%s] expected disabled success line %q in stdout:\n%s", lang, m.MsgInstallSuccessLine2, stdout)
+				}
+				if strings.Contains(stdout, m.MsgInstallSuccessEnabledLine2) || strings.Contains(stdout, "enabled=true") {
+					t.Fatalf("[%s] must not print enabled line when enabled=false:\n%s", lang, stdout)
+				}
+			})
+
+			t.Run("missing_state_falls_back_to_disabled_message", func(t *testing.T) {
+				adminHome := filepath.Join(t.TempDir(), "Users", "alice")
+				if err := os.MkdirAll(adminHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				code, stdout, stderr := runCLI(newInstallApp(t, adminHome), "install")
+				if code != ExitOK || stderr != "" {
+					t.Fatalf("[%s] install exit=%d stderr=%q", lang, code, stderr)
+				}
+				if !strings.Contains(stdout, m.MsgInstallSuccessLine2) {
+					t.Fatalf("[%s] expected fallback disabled line %q in stdout:\n%s", lang, m.MsgInstallSuccessLine2, stdout)
+				}
+			})
+
+			t.Run("corrupt_state_falls_back_without_quarantine", func(t *testing.T) {
+				adminHome := filepath.Join(t.TempDir(), "Users", "alice")
+				statePath := filepath.Join(adminHome, store.StateDirName, store.StateFileName)
+				if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(statePath, []byte("{corrupt json"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				code, stdout, stderr := runCLI(newInstallApp(t, adminHome), "install")
+				if code != ExitOK || stderr != "" {
+					t.Fatalf("[%s] install exit=%d stderr=%q", lang, code, stderr)
+				}
+				if !strings.Contains(stdout, m.MsgInstallSuccessLine2) {
+					t.Fatalf("[%s] expected fallback disabled line %q in stdout:\n%s", lang, m.MsgInstallSuccessLine2, stdout)
+				}
+				if _, err := os.Stat(statePath); err != nil {
+					t.Fatalf("[%s] corrupt state.json must not be renamed/removed by cmdInstall: %v", lang, err)
+				}
+			})
+		})
+	}
+}
