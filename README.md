@@ -21,7 +21,7 @@
 > [!WARNING]
 > **当前版本不含温度保护**：合盖运行时请确保机身放在通风良好的硬质表面，**切勿在合盖防睡状态下将笔记本放入背包、被褥等密闭保温环境运行高负载任务**。
 >
-> **锁屏提示**：GitHub Release 预编译包以 `CGO_ENABLED=0` 交叉编译，合盖锁屏会走 `pmset displaysleepnow` 回退路径。建议在「系统设置 → 锁定屏幕」中把「屏幕保护程序启动或显示器关闭后需要密码」设为**立即**；若设为延迟或关闭，`lid-awake status` 会给出警告。
+> **锁屏提示**：GitHub Release 优先采用 macOS arm64 原生构建（`CGO_ENABLED=1`），包含 `SACLockScreenImmediate` 主锁屏路径与 IOKit 实时事件监听；若当次发布因 macOS runner 不可用自动回退为 Ubuntu `CGO_ENABLED=0` 交叉编译（详见对应版本的 Release Notes），合盖锁屏会走 `pmset displaysleepnow` 回退路径、事件监听走定时轮询兜底（`disablesleep 1` 保活不受影响）。无论哪种构建，仍建议在「系统设置 → 锁定屏幕」中把「屏幕保护程序启动或显示器关闭后需要密码」设为**立即**作为兜底；若回退生效且系统锁屏设为延迟或关闭，`lid-awake status` 会给出警告。
 
 **安装前记录原始配置：**
 
