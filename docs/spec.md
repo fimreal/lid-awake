@@ -1,7 +1,7 @@
 # lid-awake 功能与架构规格说明书（SDD 基线）
 
-- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新 + 温度护栏 v1.1）
-- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292 / QEST-302
+- **状态**：基线演进（MVP + 合盖自动熄屏/锁屏 + `run` 租约管理与租约级策略覆盖 + `upgrade` 自更新 + 温度护栏 v1.1 + CLI 多语言自动切换）
+- **关联议题**：QEST-205 / QEST-209 / QEST-210 / QEST-213 / QEST-214 / QEST-235 / QEST-236 / QEST-249 / QEST-250 / QEST-292 / QEST-297 / QEST-302 / QEST-303
 - **目标平台**：Apple Silicon MacBook（macOS）
 - **实现语言**：Go（单二进制，先 CLI 后 GUI）
 
@@ -28,10 +28,11 @@
 3. **合盖自动锁屏（零辅助功能权限 + 失败回退）**：
    - 锁屏通过 macOS 系统私有框架 `/System/Library/PrivateFrameworks/login.framework/Versions/Current/login` 中的 `SACLockScreenImmediate` 符号执行（运行时经 `dlopen` + `dlsym` 动态解析并直接调用），**无需辅助功能（Accessibility）或屏幕录制权限**。
    - 因 daemon 以 `root` 运行在系统域，无法直接访问用户 Aqua/WindowServer 图形会话，锁屏必须通过 `launchctl asuser <console_uid>` 在当前活跃控制台登录用户的图形会话中执行固定内部子命令 `lid-awake __lock-screen`。
-   - 若 `SACLockScreenImmediate` 调用失败，自动回退执行 `pmset displaysleepnow` 立即熄屏，并结合 `sysadminctl -screenLock status` 读取系统当前锁屏策略（立即 / 延迟 N 秒 / 关闭）判定回退安全性与告警文案。
+   - `SACLockScreenImmediate` 锁屏主路径与 IOKit 合盖/电源实时事件监听均依赖 `darwin && cgo`（`CGO_ENABLED=1`）编译条件。官方 GitHub Release 优先采用 macOS arm64 runner 原生 `CGO_ENABLED=1` 构建以启用主路径；当 macOS runner 不可用、超时或构建失败时，自动 fallback 到 Ubuntu `CGO_ENABLED=0` 交叉编译（详见 §8）。
+   - 若 `SACLockScreenImmediate` 调用失败（含无 cgo 的 fallback 构建），自动回退执行 `pmset displaysleepnow` 立即熄屏，并结合 `sysadminctl -screenLock status` 读取系统当前锁屏策略（立即 / 延迟 N 秒 / 关闭）判定回退安全性与告警文案，且保持 `disablesleep 1` 防睡保活不受影响（详见 §4.5.4）。
 4. **热保护机制（温度护栏，纯命令 `CGO_ENABLED=0` 原生热压力探测）**：
    - **不采用摄氏度阈值或 `pmset -g therm`**；通过 macOS 系统内置命令 `/usr/bin/notifyutil`（`notifyutil -g com.apple.system.thermalpressurelevel`）读取 `notifyd(8)` 维护的 Darwin 原生热压力通知状态键 `com.apple.system.thermalpressurelevel`（即 `<libkern/OSThermalNotification.h>` 中的 `kOSThermalNotificationPressureLevelName`），映射 `OSThermalPressureLevel` 原生等级（`0=nominal`、`1=moderate`、`2=heavy`、`3=trapping`、`4=sleeping`；命令失败/超时/非预期值安全降级为 `unknown`）。
-   - 该方案**无需 `cgo`、无需 `root`、无需辅助功能权限**，在当前 `ubuntu-24.04` 交叉编译 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0` 的官方 Release 构建（见 `.github/workflows/release.yml`）中完整可用，并配合纯 Go `notifyutil -w com.apple.system.thermalpressurelevel` 实时监听与 30 秒周期巡检兜底。
+   - 该方案**无需 `cgo`、无需 `root`、无需辅助功能权限**，在 macOS 原生构建（`CGO_ENABLED=1`）与 Ubuntu 交叉编译 fallback（`CGO_ENABLED=0`，见 §8 与 `.github/workflows/release.yml`）中均完整可用，并配合纯 Go `notifyutil -w com.apple.system.thermalpressurelevel` 实时监听与 30 秒周期巡检兜底。
    - 等级达到 `heavy` 及以上（`heavy` / `trapping` / `sleeping`）时，立即还原 `displaysleep` 并置 `pmset -a disablesleep 0`，将持久策略关闭落盘并**锁定且不自动恢复**（即使温度下降也保持关闭，不可被 `run` 租约覆盖，需用户待设备降温后再次显式执行 `lid-awake enable`）。
 
 ### 1.3 范围与不做项
@@ -945,7 +946,7 @@ trigger_lock_on_lid_close   = want_awake
 #### 5. 温度护栏（v1.1，全局生效，纯命令 `CGO_ENABLED=0` 探测）
 
 - **探测来源与构建约束**：
-  - 当前官方 Release 在 `ubuntu-24.04` 上通过 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0` 交叉编译（见 `.github/workflows/release.yml`）。温度探测与事件监听**不得依赖 `darwin && cgo`**，确保官方 Release 包、Homebrew 包与本地纯 Go 构建走同一条真实主路径。
+  - 官方 Release 支持 macOS 原生构建（`CGO_ENABLED=1`）与 Ubuntu 交叉编译 fallback（`CGO_ENABLED=0`，见 §8 与 `.github/workflows/release.yml`）。温度探测与事件监听**不得依赖 `darwin && cgo`**，确保 macOS 原生构建、Ubuntu fallback 交叉编译、Homebrew 包与本地纯 Go 构建走同一条真实主路径。
   - **主探测命令**：`MacSystemProbe.Snapshot` 以独立短超时（默认 `2s`）执行 macOS 原生系统工具 `notifyutil -g com.apple.system.thermalpressurelevel`，读取 `notifyd(8)` 维护的 `kOSThermalNotificationPressureLevelName` 状态值（**不采用摄氏度阈值或 `pmset -g therm`**）。
   - **实时事件监听**：Daemon 通过纯 Go `ThermalEventWatcher`（`//go:build darwin`，无 `cgo` 依赖）运行 `notifyutil -w com.apple.system.thermalpressurelevel`，在热压力等级切换时立即触发 `Reconcile`；若子进程异常退出则按退避重试，并由 30 秒周期巡检与 1.5 秒盒盖轻轮询兜底。
   - **macOS 原生 `OSThermalPressureLevel` 数值映射**（对齐 `<libkern/OSThermalNotification.h>`）：
@@ -1022,7 +1023,7 @@ trigger_lock_on_lid_close   = want_awake
 - **低延迟事件监听**：
   - 仅靠 30 秒周期巡检会导致合盖后最长 30 秒才触发锁屏，安全与体验均不可接受。
   - Daemon 通过 `LidEventWatcher` 监听合盖事件：
-    1. **主机制（macOS）**：使用 IOKit `IOServiceAddInterestNotification` 监听 `IOPMrootDomain` 状态变化（类似现有 `IOKitPowerWatcher` 的 cgo `CFRunLoop` 架构），合盖/开盖时实时发出信号触发 `Reconcile`。
+    1. **主机制（macOS，`darwin && cgo`）**：使用 IOKit `IOServiceAddInterestNotification` 监听 `IOPMrootDomain` 状态变化（类似现有 `IOKitPowerWatcher` 的 cgo `CFRunLoop` 架构），合盖/开盖时实时发出信号触发 `Reconcile`。该机制仅在 `CGO_ENABLED=1` 的 macOS 原生构建中编入；若使用 `CGO_ENABLED=0` 交叉编译 fallback 产物，合盖与电源 IOKit 监听退化为 Noop，由下方兜底轻轮询及周期状态巡检接管（见 §8）。
     2. **兜底轻轮询**：仅在 `want_awake == true && (effective_display_sleep > 0 || effective_lock_on_lid_close)`（或处于合盖防抖窗口内）时，启用 `1.5s` 短周期轻轮询检测 `AppleClamshellState` 变化（不激活保活或两项均关闭时不增加额外轮询开销；当全局关闭但某个活跃租约开启了熄屏或锁屏覆盖时，自动启用该轻轮询），防止某些 macOS 版本上 IOKit 属性通知遗漏。
 
 #### 4.5.2 合盖/开盖状态机与防抖规则
@@ -1092,10 +1093,11 @@ trigger_lock_on_lid_close   = want_awake
 1. **解析当前活跃控制台用户（Console User）**：
    - 通过 `ConsoleUserResolver` 获取当前图形控制台登录用户 UID（macOS 实现通过 `stat -f %u /dev/console` 或 `SCDynamicStoreCopyConsoleUser`）。
    - 若控制台无活跃登录用户（如返回 UID `0` / `root` / `loginwindow`，表示当前已处于登录界面或无图形登录会话）：**跳过锁屏**，记录 `last_outcome = "skipped-no-console-user"`，不报错、不触发回退。
-2. **主路径：`SACLockScreenImmediate`（经 `launchctl asuser`）**：
+2. **主路径：`SACLockScreenImmediate`（经 `launchctl asuser`，需 `darwin && cgo`）**：
    - root daemon 执行：`launchctl asuser <console_uid> <installed-binary-path> __lock-screen`（超时 `3s`）。
    - `__lock-screen` 在目标用户 Aqua 会话中运行，使用 `dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY)` 与 `dlsym(handle, "SACLockScreenImmediate")` 解析函数指针并调用 `void (*fn)(void)`。
    - 调用成功（进程退出码 `0`）：记录 `last_method = "sac"`、`last_outcome = "locked"`、`last_error = null`、`fallback_warning = null`。
+   - **构建路径差异**：该主路径由 `internal/sys/lock_darwin.go`（`//go:build darwin && cgo`）提供，仅在 macOS 原生 `CGO_ENABLED=1` 构建中生效；若产物来自 Ubuntu `CGO_ENABLED=0` 交叉编译 fallback，则链接 `lock_other.go` 占位实现，调用必定失败并自动进入下方第 3 步 `pmset displaysleepnow` 回退路径，同时保证 `disablesleep 1` 保活不受影响（见 §8）。
 3. **失败回退路径：`pmset displaysleepnow` + `sysadminctl -screenLock status` 策略校验**：
    - 若主路径失败（`dlopen`/`dlsym` 找不到符号、`launchctl asuser` 返回非零、超时或无 cgo 支持）：
      1. 记录主路径失败原因到 daemon 日志。
@@ -1327,6 +1329,17 @@ trigger_lock_on_lid_close   = want_awake
    - 本仓库维护 `Formula/lid-awake.rb` 作为与 `fimreal/homebrew-tap` 同步的 Formula 定义：每次 GitHub Release 发布后，维护者将 `version` 更新为对应已发布 release tag 去掉 `v` 的版本，将 `url` 指向该 release 的 `lid-awake_<tag>_darwin_arm64.tar.gz` 资产，并将 `sha256` 更新为该 release `SHA256SUMS` 中对应的 64 位十六进制校验和（不得保留 `0.0.0` 或占位 checksum 作为可安装状态，也不得凭本地构建计算或猜测 checksum）。当前 tap 仓库未纳入本仓库，首次发布需先创建/配置 `fimreal/homebrew-tap` 并同步提交 `Formula/lid-awake.rb`。
 2. **GitHub Release 与 `upgrade` 自更新**：
    - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。
+   - **双路径构建策略（macOS 优先 + Ubuntu 自动 fallback，QEST-303）**：
+     - **优先路径（`build-macos`）**：在 `macos-14`（Apple Silicon `arm64` 原生 runner，预装 Xcode CLT）上以 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=1` 原生构建，完整编入 `//go:build darwin && cgo` 实现（`internal/sys/lock_darwin.go`、`lid_watch_darwin.go`、`power_watch_darwin.go`）。该 job 设置超时上限（如 `timeout-minutes: 15`），避免因 GitHub hosted macOS runner 资源紧张、排队过久或无法分配导致 Release 卡死。
+     - **降级路径（`build-ubuntu`）**：当且仅当 `build-macos` 未成功（包含 runner 不可用、构建失败 `failure` 或超时取消 `cancelled`）时自动触发，在 `ubuntu-24.04` 上以 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0` 交叉编译；当 `build-macos` 成功时跳过 `build-ubuntu`。
+     - **统一发布（`release`）**：依赖 `[build-macos, build-ubuntu]`，仅在至少一条构建路径成功时下载对应产物并创建 GitHub Release；两条构建路径均失败时跳过发布，不得发布空 Release。两条路径产出相同的资产命名（`lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`），并通过工作流 artifact 传递构建路径标记。
+   - **双路径功能差异与降级契约**：
+     - **macOS 原生构建（`CGO_ENABLED=1`）**：启用 `SACLockScreenImmediate` 锁屏主路径（失败时仍按 §4.5.4 自动回退 `pmset displaysleepnow`）以及 IOKit 合盖/电源实时事件监听（保留 §4.5.1 轻轮询兜底）。
+     - **Ubuntu 交叉编译（`CGO_ENABLED=0`，fallback）**：仅链接 `lock_other.go` / `lid_watch_other.go` / `power_watch_other.go` 占位实现；`SACLockScreenImmediate` 不可用，合盖锁屏按 §4.5.4 自动回退至 `pmset displaysleepnow` 并依赖系统锁屏密码策略；合盖与电源 IOKit 事件监听退化为 Noop，由 §4.5.1 的定时轻轮询与周期状态巡检兜底。**降级契约底线：无论采用哪条构建路径，核心 `pmset -a disablesleep 1/0` 防睡保活、租约管理、低电量护栏、温度护栏（纯命令 `notifyutil` 探测与监听）与 `displaysleep` 控屏能力均必须保持完整可用、不受影响**。
+     - **Release Notes 构建来源标明**：每次发布自动生成的 Release Notes 必须明确标明本次产物由哪条路径构建（`macOS 原生` 或 `Ubuntu 交叉编译（fallback）`），并在 fallback 构建时提示用户在「系统设置 → 锁定屏幕」核对密码锁定策略。
+   - **macOS Deployment Target 与签名约定**：
+     - macOS 原生构建显式指定 `MACOSX_DEPLOYMENT_TARGET=12.0`：结合 `go.mod` 中 `go 1.24`（最低支持 macOS 11）与 `internal/sys/lid_watch_darwin.go` 使用的 macOS 12.0 常量 `kIOMainPortDefault`，将最低系统兼容目标锁定在 macOS 12（Monterey），避免 runner 上高版本 Xcode SDK 导致旧版 macOS 无法加载二进制。
+     - **ad-hoc 签名说明不变**：无论是 macOS 原生构建还是 Ubuntu 交叉编译，当前均不做 Apple Developer ID 正式签名与 Notarization 公证（`darwin/arm64` 二进制仅含 ad-hoc 签名），首次运行触发 Gatekeeper 拦截时仍沿用既有 `shasum -a 256 -c SHA256SUMS` 校验与 `xattr -d com.apple.quarantine` / 右键打开说明。
    - 非 Homebrew 安装的二进制可通过 `lid-awake upgrade [tag]` 查询 Release、校验 SHA256 并原子替换升级/回退，保留 `.bak` 副本，替换后提示 Gatekeeper 解除方式与按需重启 daemon（不自动执行 `install`）。Homebrew 托管路径仍由 CLI 检测并以退出码 `3` 拒绝自更新，提示 `brew upgrade lid-awake`；`update` 别名保持相同语义，不得覆写 Formula 管理的文件。
 
 3. **开发者构建**：支持 `go install` 与 `make build`，供开发与本地源码验证。
@@ -1583,3 +1596,58 @@ type DaemonChecker interface {
 | **v2** | 菜单栏 GUI | 远期规划 | 作为同一 root LaunchDaemon 的非特权客户端，复用 JSON-over-UDS 协议 |
 | **v2** | Apple Developer ID 签名与 Notarization | 远期规划 | 为 GitHub Release 产物补齐 Apple Developer ID 正式签名与 Notarization 公证，消除首次运行 Gatekeeper 拦截 |
 | **远期探索** | Agent 活动感知（hook-only 试点） | 仅作方向记录（不入 MVP / v1.1） | 未来如需支持，仅按单工具、hook-only、用户态 helper 试点，复用现有 `run` 租约与状态机，失败回退显式 `run` |
+
+
+---
+
+## 11. CLI 国际化与系统语言自动切换（QEST-297）
+
+### 11.1 支持语言与显示变体
+
+CLI 支持中、英、日、韩四种语言，共五个显示变体：
+
+| 语言标识 | 说明 | 典型输入值 |
+|---|---|---|
+| `zh-Hans` | 简体中文 | `zh`、`zh_CN`、`zh-CN`、`zh-Hans`、`zh-Hans-CN`、`zh_SG` |
+| `zh-Hant` | 繁體中文 | `zh-Hant`、`zh_TW`、`zh-TW`、`zh_HK`、`zh-HK`、`zh_MO`、`zh-Hant-TW` |
+| `en` | English（默认回退语言） | `en`、`en_US`、`en-GB`、`C`、`C.UTF-8`、`POSIX`、空值或未知语言 |
+| `ja` | 日本語 | `ja`、`ja_JP`、`ja-JP` |
+| `ko` | 한국어 | `ko`、`ko_KR`、`ko-KR` |
+
+### 11.2 检测顺序与覆盖机制
+
+每次 CLI 调用按以下优先级检测语言（环境变量为空或仅空白字符时跳过并继续检查下一项；首个非空值生效并结束回退链）：
+
+1. `LID_AWAKE_LANG`（用户显式覆盖变量，仅作用于当前进程）
+2. `LC_ALL`
+3. `LC_MESSAGES`
+4. `LANG`
+5. 均未设置或为空时，回退至 `en`（English）
+
+### 11.3 地区与脚本变体归一化规则
+
+1. 去除首尾空白；剥离 POSIX 字符集后缀（首个 `.` 及其后内容，如 `.UTF-8`、`.utf8`）与修饰符后缀（首个 `@` 及其后内容，如 `@euro`）。
+2. 将 `_` 统一替换为 `-`，按 `-` 切分并转小写匹配：
+   - `C`、`POSIX` 或空字符串 → `en`。
+   - 主语言为 `zh`：扫描子标签，命中 `hant` / `tw` / `hk` / `mo` → `zh-Hant`；命中 `hans` / `cn` / `sg` 或无脚本/地区子标签 → `zh-Hans`。
+   - 主语言为 `ja` → `ja`；`ko` → `ko`；`en` → `en`。
+   - 其他任意未知语言（如 `fr_FR`、`de_DE`）→ 安全回退至 `en`，不得输出空白或乱码。
+
+### 11.4 国际化输出范围与不变契约
+
+**纳入多语言切换的范围（五变体完整覆盖）**：
+- 根命令与全部子命令 help 文案（`help` / `--help` / `-h` / `enable` / `disable` / `run` / `lease` / `status` / `config` / `install` / `uninstall` / `version` / `upgrade` / `update` / `reset` / `daemon`），各语言均保留三条强制语义提示（`--for` 不传一直生效直到 `disable`、`run` 不能带 `--for`、温度护栏在 `heavy` 及以上自动关闭并锁定且不自动恢复）以及 `--on battery`（插电与电池供电都生效）的明确说明。
+- 面向人类的文本输出：`status` 完整文本输出（合盖结论、到期与剩余时长、原因与下一步、FileVault 提示、电源/电量/盒盖/外接屏、生效条件与租约电池覆盖提示、合盖熄屏/锁屏状态与漂移/回退细节、活跃租约明细、温度护栏实时热压力与锁定状态及 `stderr` 运行告警）、`enable` / `disable` / `run`（含 `--detach` 摘要与护栏警告）/ `lease list` / `lease stop` / `config get` / `config set` / `install` / `uninstall` / `upgrade`（含 `update` 别名）/ `reset`。
+- 全部 CLI 参数校验错误、daemon 不可达提示、IPC 鉴权/归属/不存在错误与运行时错误提示。
+
+**保持不变的机器契约与安全边界**：
+- `lid-awake status --json` 保持 `schema_version: 1`、严格 6 个顶层键与既有字段名/枚举值不变，`stderr` 保持为空。
+- `lid-awake lease list --json` 保持既有 JSON schema 与纯 JSON 输出不变。
+- CLI 命令名、flag 名、配置键名、退出码（`0/1/2/3` 及 `run` 子进程退出码透传）、`--detach` 日志首行机器元数据头（`lease_id=...`）、`version` 输出以及 daemon 日志与核心状态机行为保持不变。
+- 安全护栏（默认 `--on ac`、低电量滞回保护、温度护栏、`LOCAL_PEERCRED` 租约归属校验、禁止提权执行任意命令）不受语言切换影响。
+
+### 11.5 安全与隐私边界
+
+- `LID_AWAKE_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG` 仅在当前 CLI 进程内按次读取。
+- **绝不**将语言偏好或环境变量写入 `~/.lid-awake/state.json`、`/var/db/lid-awake/daemon.json`、`/var/log/lid-awake.log`、`~/.lid-awake/logs/run-*.log`、IPC 协议载荷或任何共享存储。
+- 不新增跨用户共享状态，不改变 daemon/UDS 权限边界。

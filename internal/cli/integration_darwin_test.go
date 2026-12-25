@@ -136,6 +136,7 @@ func TestDarwinRunForegroundSIGHUPAndDetachLifecycle(t *testing.T) {
 	env := append(os.Environ(),
 		"HOME="+homeDir,
 		"LID_AWAKE_SOCKET="+sock,
+		"LID_AWAKE_LANG=zh-Hans",
 	)
 
 	// Ensure child processes inherit SIG_DFL for SIGHUP (matching an interactive terminal/SSH session),
@@ -322,6 +323,7 @@ func TestDarwinRunDetachPolicyLeaseListAndStopE2E(t *testing.T) {
 	env := append(os.Environ(),
 		"HOME="+homeDir,
 		"LID_AWAKE_SOCKET="+sock,
+		"LID_AWAKE_LANG=zh-Hans",
 	)
 
 	// 1. Launch detached run with per-lease policy overrides on battery.

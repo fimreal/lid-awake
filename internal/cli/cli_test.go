@@ -125,6 +125,7 @@ func runCLI(app *App, args ...string) (code int, stdout, stderr string) {
 }
 
 func TestStatusWarningsCoverOperationalRiskStates(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	fallback := "系统锁屏策略为关闭"
 	displayErr := "pmset failed"
 	reason := core.ReasonConfigDrift
@@ -170,6 +171,7 @@ func TestStatusWarningsCoverOperationalRiskStates(t *testing.T) {
 	}
 }
 func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	app := &App{}
 
 	// No args, help, --help, -h must be identical and exit 0.
@@ -260,6 +262,7 @@ func TestHelpEquivalenceAndMandatoryPhrases(t *testing.T) {
 }
 
 func TestCLIValidationAndExitCodes(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sock, _, _, _ := startTestDaemon(t, core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  85,
@@ -385,6 +388,7 @@ func TestCLIValidationAndExitCodes(t *testing.T) {
 }
 
 func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
 		PowerSource:     core.PowerBattery,
 		BatteryPercent:  68,
@@ -488,6 +492,7 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 }
 
 func TestCLIDisableActiveLeaseSurfacesDisplayRestoreWarning(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sockDir, err := os.MkdirTemp("", "la-")
 	if err != nil {
 		t.Fatal(err)
@@ -559,6 +564,7 @@ func (s *testDisplayOverrideStore) SaveDisplayOverride(active bool, pre *core.Di
 }
 
 func TestCLIStatusWhenDaemonStopped(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	missingSock := filepath.Join(t.TempDir(), "nonexistent.sock")
 	pwr := &stubPower{disabled: false}
 	prb := &stubProbe{snap: core.SystemSnapshot{
@@ -605,6 +611,7 @@ func TestCLIStatusWhenDaemonStopped(t *testing.T) {
 }
 
 func TestCLIRunForegroundExitCodesAndLeaseRelease(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  95,
@@ -694,6 +701,7 @@ func (s *stubDisplay) RestoreDisplaySleepProfile(_ context.Context, p core.Displ
 func (s *stubDisplay) DisplaySleepNow(_ context.Context) error { return nil }
 
 func TestCLIUninstallOutputMatchesActualRestoreResult(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	t.Run("with_snapshot_outputs_restored", func(t *testing.T) {
 		tmp := t.TempDir()
 		bootPath := filepath.Join(tmp, "db", "daemon.json")
@@ -780,6 +788,7 @@ func TestCLIUninstallOutputMatchesActualRestoreResult(t *testing.T) {
 }
 
 func TestCLILeaseCommandsAndRunPolicyOverrides(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sock, pwr, prb, statePath := startTestDaemon(t, core.SystemSnapshot{
 		PowerSource:     core.PowerBattery,
 		BatteryPercent:  80,
@@ -938,6 +947,7 @@ func TestCLILeaseCommandsAndRunPolicyOverrides(t *testing.T) {
 }
 
 func TestCLILeaseStopForbiddenAndUnauthorizedExitCodes(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sockDir, err := os.MkdirTemp("", "la-")
 	if err != nil {
 		t.Fatal(err)
@@ -1058,6 +1068,7 @@ func makeCLITestArchive(t *testing.T, binContent []byte) ([]byte, string) {
 }
 
 func TestCLIUpgradeCommand(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	archiveV3, hashV3 := makeCLITestArchive(t, []byte("binary-v0.3.0"))
 	archiveV2, hashV2 := makeCLITestArchive(t, []byte("binary-v0.2.0"))
 
@@ -1231,6 +1242,7 @@ func TestCLIUpgradeCommand(t *testing.T) {
 }
 
 func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
+	t.Setenv("LID_AWAKE_LANG", "zh-Hans")
 	sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  92,

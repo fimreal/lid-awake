@@ -21,7 +21,7 @@
 > [!WARNING]
 > **温度护栏与物理散热提示**：`lid-awake` 已内置基于 macOS 原生 Thermal Pressure 的温度护栏（`CGO_ENABLED=0` 完整可用），当热压力达到 `heavy` 及以上时会自动还原 `displaysleep`、置 `disablesleep 0` 并锁定关闭（不自动恢复，需待降温后重新 `lid-awake enable`）。但软件护栏不能替代物理散热，合盖运行时仍请将机身放在通风良好的硬质表面，**切勿放入背包、被褥等密闭保温环境运行高负载任务**。
 >
-> **锁屏提示**：GitHub Release 预编译包以 `CGO_ENABLED=0` 交叉编译，合盖锁屏会走 `pmset displaysleepnow` 回退路径。建议在「系统设置 → 锁定屏幕」中把「屏幕保护程序启动或显示器关闭后需要密码」设为**立即**；若设为延迟或关闭，`lid-awake status` 会给出警告。
+> **锁屏提示**：GitHub Release 优先采用 macOS arm64 原生构建（`CGO_ENABLED=1`），包含 `SACLockScreenImmediate` 主锁屏路径与 IOKit 实时事件监听；若当次发布因 macOS runner 不可用自动回退为 Ubuntu `CGO_ENABLED=0` 交叉编译（详见对应版本的 Release Notes），合盖锁屏会走 `pmset displaysleepnow` 回退路径、事件监听走定时轮询兜底（`disablesleep 1` 保活不受影响）。无论哪种构建，仍建议在「系统设置 → 锁定屏幕」中把「屏幕保护程序启动或显示器关闭后需要密码」设为**立即**作为兜底；若回退生效且系统锁屏设为延迟或关闭，`lid-awake status` 会给出警告。
 
 **安装前记录原始配置：**
 
@@ -114,3 +114,14 @@ go test -v -tags=integration ./...   # macOS 集成测试
 ```
 
 更多细节（状态机、安全护栏、退出码、IPC、配置项与完整恢复流程）见 [docs/spec.md](docs/spec.md)。许可证见 [LICENSE](LICENSE)。
+
+
+## 多语言支持（自动检测系统语言）
+
+CLI 会根据进程 locale 自动切换帮助、状态输出、命令回显与错误提示语言，支持**简体中文**、**繁體中文**、**English**、**日本語**、**한국어**：
+
+- **检测顺序**：`LID_AWAKE_LANG`（显式覆盖）→ `LC_ALL` → `LC_MESSAGES` → `LANG`
+- **常见写法归一化**：支持 `zh_CN`、`zh-Hans`、`zh_TW`、`zh-Hant`、`zh_HK`、`en_US`、`ja_JP`、`ko_KR`（自动忽略 `.UTF-8` / `@modifier` 后缀；纯 `zh` 默认简体中文）
+- **回退策略**：未设置、`C` / `POSIX` 或不支持的语言安全回退至 **English**
+- **临时覆盖示例**：`LID_AWAKE_LANG=ja_JP lid-awake status` 或 `LID_AWAKE_LANG=en lid-awake --help`
+- **契约与隐私**：`--json` 输出、退出码与后台服务行为不受语言影响；locale 仅在当前进程读取，不写入日志、状态文件或 IPC。
