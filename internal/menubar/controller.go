@@ -3,7 +3,6 @@ package menubar
 import (
 	"context"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -27,7 +26,8 @@ type ControllerConfig struct {
 }
 
 // Controller manages menu bar polling, immediate refreshes, monotonic sequence anti-out-of-order
-// protection, Fast User Switching session isolation, disconnect backoff, and menu actions (spec §14.4 & §14.5).
+// protection, independent action-feedback tracking, Fast User Switching session isolation,
+// disconnect backoff, and menu actions (spec §14.3–§14.5).
 type Controller struct {
 	client           MenuStatusClient
 	clock            core.Clock
@@ -38,14 +38,26 @@ type Controller struct {
 	onUpdate         func(ViewModel)
 	diagLog          func(string)
 
-	mu              sync.Mutex
-	state           ControllerState
-	sessionGen      uint64
-	nextSeq         uint64
-	lastAppliedSeq      uint64
-	lastVisualState     VisualState
-	consecutiveFailures int
-	inFlightCancels     map[uint64]context.CancelFunc
+	// emitMu serializes OnUpdate callbacks without holding mu, ensuring every delivered
+	// ViewModel is strictly monotonic in (session_gen, view_version) and always reflects
+	// the latest state even if a goroutine was paused between unlocking mu and emitting.
+	emitMu sync.Mutex
+
+	mu                   sync.Mutex
+	state                ControllerState
+	sessionGen           uint64
+	viewVersion          uint64
+	lastEmittedGen       uint64
+	lastEmittedVersion   uint64
+	hasEmitted           bool
+	nextReqID            uint64
+	nextStatusSeq        uint64
+	lastAppliedStatusSeq uint64
+	nextActionSeq        uint64
+	lastAppliedActionSeq uint64
+	lastVisualState      VisualState
+	consecutiveFailures  int
+	inFlightCancels      map[uint64]context.CancelFunc
 
 	refreshCh chan string
 	wakeLoop  chan struct{}
@@ -80,7 +92,7 @@ func NewController(cfg ControllerConfig) *Controller {
 		langFn = cli.CurrentLanguage
 	}
 
-	c := &Controller{
+	return &Controller{
 		client:           cfg.Client,
 		clock:            clk,
 		pollInterval:     poll,
@@ -92,28 +104,34 @@ func NewController(cfg ControllerConfig) *Controller {
 		state: ControllerState{
 			SessionActive: cfg.InitialActive,
 		},
+		viewVersion:     1,
 		inFlightCancels: make(map[uint64]context.CancelFunc),
 		refreshCh:       make(chan string, 16),
 		wakeLoop:        make(chan struct{}, 4),
 		stopCh:          make(chan struct{}),
 	}
-	return c
 }
 
-// Start begins background polling and emits the initial ViewModel.
-// If InitialActive is true, it immediately initiates a status refresh.
-func (c *Controller) Start(ctx context.Context) {
+// StartWithSessionActive updates the initial session active flag (typically re-checked AFTER
+// OS session-switch observers are registered, per §14.5) and starts background polling.
+func (c *Controller) StartWithSessionActive(ctx context.Context, active bool) {
 	c.mu.Lock()
 	if c.started {
 		c.mu.Unlock()
 		return
 	}
+	if c.state.SessionActive != active {
+		c.state.SessionActive = active
+		c.sessionGen++
+		c.viewVersion++
+		if !active {
+			c.clearCacheLocked()
+		}
+	}
 	c.started = true
-	active := c.state.SessionActive
-	initialVM := c.buildViewModelLocked()
 	c.mu.Unlock()
 
-	c.emitUpdate(initialVM)
+	c.emitLatest()
 
 	c.wg.Add(1)
 	go c.runLoop(ctx)
@@ -121,6 +139,15 @@ func (c *Controller) Start(ctx context.Context) {
 	if active {
 		c.RequestImmediateRefresh("startup")
 	}
+}
+
+// Start begins background polling and emits the initial ViewModel.
+// If InitialActive is true, it immediately initiates a status refresh.
+func (c *Controller) Start(ctx context.Context) {
+	c.mu.Lock()
+	active := c.state.SessionActive
+	c.mu.Unlock()
+	c.StartWithSessionActive(ctx, active)
 }
 
 // Stop terminates background polling, cancels in-flight IPC calls, and waits for goroutines to exit.
@@ -189,26 +216,33 @@ func (c *Controller) OnSystemWake() {
 }
 
 // OnSessionResignActive immediately stops polling, invalidates and cancels all in-flight requests,
-// and clears all cached status, lease, and notice state (spec §14.5 Fast User Switching isolation).
+// clears all cached status, lease, and notice state, and delivers the cleared ViewModel with an
+// incremented session generation so no concurrent goroutine can ever deliver a stale pre-resign view.
 func (c *Controller) OnSessionResignActive() {
 	c.mu.Lock()
 	c.state.SessionActive = false
 	c.sessionGen++
-	c.nextSeq++
-	c.lastAppliedSeq = c.nextSeq
+	c.viewVersion++
+	c.nextStatusSeq++
+	c.lastAppliedStatusSeq = c.nextStatusSeq
+	c.nextActionSeq++
+	c.lastAppliedActionSeq = c.nextActionSeq
 	c.consecutiveFailures = 0
 	c.cancelAllInFlightLocked()
-	// Immediately clear all cached status, leases, and action feedback.
+	c.clearCacheLocked()
+	c.mu.Unlock()
+
+	c.signalLoop()
+	c.emitLatest()
+}
+
+func (c *Controller) clearCacheLocked() {
 	c.state.Online = false
 	c.state.Unauthorized = false
 	c.state.LastErrorCode = ""
 	c.state.Status = nil
 	c.state.Notice = nil
-	vm := c.buildViewModelLocked()
-	c.mu.Unlock()
-
-	c.signalLoop()
-	c.emitUpdate(vm)
+	c.lastVisualState = VisualStateDegraded
 }
 
 // OnSessionBecomeActive marks the GUI session active, resets backoff, restarts polling, and
@@ -223,18 +257,17 @@ func (c *Controller) OnSessionBecomeActive() {
 	c.state.SessionActive = true
 	if !wasActive {
 		c.sessionGen++
+		c.viewVersion++
 		c.consecutiveFailures = 0
 	}
-	vm := c.buildViewModelLocked()
 	c.mu.Unlock()
 
 	c.signalLoop()
-	c.emitUpdate(vm)
+	c.emitLatest()
 	c.RequestImmediateRefresh("session-active")
 }
 
-// Enable dispatches the whitelisted `enable` IPC call asynchronously (or synchronously via EnableSync),
-// updates the view, and initiates an immediate follow-up refresh.
+// Enable dispatches the whitelisted `enable` IPC call asynchronously.
 func (c *Controller) Enable(ctx context.Context, on core.OnPolicy, forDuration string) {
 	c.wg.Add(1)
 	go func() {
@@ -243,17 +276,17 @@ func (c *Controller) Enable(ctx context.Context, on core.OnPolicy, forDuration s
 	}()
 }
 
-// EnableSync executes the whitelisted `enable` IPC call, applies the response if not superseded,
-// and requests an immediate status refresh.
+// EnableSync executes the whitelisted `enable` IPC call, applies status & action feedback
+// independently, and requests an immediate status refresh.
 func (c *Controller) EnableSync(ctx context.Context, on core.OnPolicy, forDuration string) {
-	reqCtx, seq, gen, ok := c.beginRequest(ctx, c.callTimeout)
+	reqCtx, reqID, statusSeq, actionSeq, gen, ok := c.beginStatusAndActionRequest(ctx, c.callTimeout)
 	if !ok {
 		return
 	}
-	defer c.endRequest(seq)
+	defer c.endRequest(reqID)
 
 	report, err := c.client.Enable(reqCtx, on, forDuration)
-	c.applyActionStatusResult(seq, gen, report, err)
+	c.applyActionStatusResult(statusSeq, actionSeq, gen, report, err)
 	c.RequestImmediateRefresh("enable-complete")
 }
 
@@ -266,17 +299,17 @@ func (c *Controller) Disable(ctx context.Context) {
 	}()
 }
 
-// DisableSync executes the whitelisted `disable` IPC call, applies the response if not superseded,
-// and requests an immediate status refresh.
+// DisableSync executes the whitelisted `disable` IPC call, applies status & action feedback
+// independently, and requests an immediate status refresh.
 func (c *Controller) DisableSync(ctx context.Context) {
-	reqCtx, seq, gen, ok := c.beginRequest(ctx, c.callTimeout)
+	reqCtx, reqID, statusSeq, actionSeq, gen, ok := c.beginStatusAndActionRequest(ctx, c.callTimeout)
 	if !ok {
 		return
 	}
-	defer c.endRequest(seq)
+	defer c.endRequest(reqID)
 
 	report, err := c.client.Disable(reqCtx)
-	c.applyActionStatusResult(seq, gen, report, err)
+	c.applyActionStatusResult(statusSeq, actionSeq, gen, report, err)
 	c.RequestImmediateRefresh("disable-complete")
 }
 
@@ -289,36 +322,36 @@ func (c *Controller) StopLease(ctx context.Context, leaseID string) {
 	}()
 }
 
-// StopLeaseSync executes the whitelisted `lease_stop` IPC call, records any privacy-safe feedback
-// (such as `forbidden` when attempting to stop another user's lease), and triggers an immediate refresh.
+// StopLeaseSync executes the whitelisted `lease_stop` IPC call, tracks its feedback under the
+// independent action sequence (so concurrent status polls never drop a `forbidden` notice and
+// `lease_stop` never rolls back newer status), and triggers an immediate refresh.
 func (c *Controller) StopLeaseSync(ctx context.Context, leaseID string) {
 	safeID := sanitizeSafeToken(leaseID)
 	timeout := DefaultStopLeaseTimeout
 	if c.callTimeout > timeout {
 		timeout = c.callTimeout
 	}
-	reqCtx, seq, gen, ok := c.beginRequest(ctx, timeout)
+	reqCtx, reqID, actionSeq, gen, ok := c.beginActionRequest(ctx, timeout)
 	if !ok {
 		return
 	}
-	defer c.endRequest(seq)
+	defer c.endRequest(reqID)
 
 	_, err := c.client.StopLease(reqCtx, safeID)
-	c.applyStopLeaseResult(seq, gen, safeID, err)
+	c.applyStopLeaseResult(actionSeq, gen, safeID, err)
 	c.RequestImmediateRefresh("stop-lease-complete")
 }
 
-// RefreshNow executes a single status refresh synchronously (respecting monotonic seq & session isolation).
-// Useful for deterministic tests and manual refresh.
+// RefreshNow executes a single status refresh synchronously (respecting monotonic status seq & session isolation).
 func (c *Controller) RefreshNow(ctx context.Context) {
-	reqCtx, seq, gen, ok := c.beginRequest(ctx, c.callTimeout)
+	reqCtx, reqID, statusSeq, gen, ok := c.beginStatusRequest(ctx, c.callTimeout)
 	if !ok {
 		return
 	}
-	defer c.endRequest(seq)
+	defer c.endRequest(reqID)
 
 	report, err := c.client.Status(reqCtx)
-	c.applyStatusResult(seq, gen, report, err)
+	c.applyStatusResult(statusSeq, gen, report, err)
 }
 
 func (c *Controller) runLoop(ctx context.Context) {
@@ -341,11 +374,8 @@ func (c *Controller) runLoop(ctx context.Context) {
 		case <-c.stopCh:
 			return
 		case <-c.wakeLoop:
-			// Session activity or backoff state changed; re-evaluate timer immediately.
 			continue
 		case <-c.refreshCh:
-			// Drain coalesced immediate refresh triggers and launch an async refresh
-			// so a slow response never blocks subsequent immediate refreshes.
 			c.drainRefreshCh()
 			c.launchAsyncRefresh(ctx)
 		case <-timerCh:
@@ -365,49 +395,91 @@ func (c *Controller) drainRefreshCh() {
 }
 
 func (c *Controller) launchAsyncRefresh(ctx context.Context) {
-	reqCtx, seq, gen, ok := c.beginRequest(ctx, c.callTimeout)
+	reqCtx, reqID, statusSeq, gen, ok := c.beginStatusRequest(ctx, c.callTimeout)
 	if !ok {
 		return
 	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.endRequest(seq)
+		defer c.endRequest(reqID)
 		report, err := c.client.Status(reqCtx)
-		c.applyStatusResult(seq, gen, report, err)
+		c.applyStatusResult(statusSeq, gen, report, err)
 	}()
 }
 
-func (c *Controller) beginRequest(parent context.Context, timeout time.Duration) (context.Context, uint64, uint64, bool) {
+func (c *Controller) beginStatusRequest(parent context.Context, timeout time.Duration) (context.Context, uint64, uint64, uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped || !c.state.SessionActive || c.client == nil {
-		return nil, 0, 0, false
+		return nil, 0, 0, 0, false
 	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	c.nextSeq++
-	seq := c.nextSeq
+	c.nextReqID++
+	reqID := c.nextReqID
+	c.nextStatusSeq++
+	statusSeq := c.nextStatusSeq
 	gen := c.sessionGen
 	reqCtx, cancel := context.WithTimeout(parent, timeout)
-	c.inFlightCancels[seq] = cancel
-	return reqCtx, seq, gen, true
+	c.inFlightCancels[reqID] = cancel
+	return reqCtx, reqID, statusSeq, gen, true
 }
 
-func (c *Controller) endRequest(seq uint64) {
+func (c *Controller) beginActionRequest(parent context.Context, timeout time.Duration) (context.Context, uint64, uint64, uint64, bool) {
 	c.mu.Lock()
-	if cancel, ok := c.inFlightCancels[seq]; ok {
-		delete(c.inFlightCancels, seq)
+	defer c.mu.Unlock()
+	if c.stopped || !c.state.SessionActive || c.client == nil {
+		return nil, 0, 0, 0, false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	c.nextReqID++
+	reqID := c.nextReqID
+	c.nextActionSeq++
+	actionSeq := c.nextActionSeq
+	gen := c.sessionGen
+	reqCtx, cancel := context.WithTimeout(parent, timeout)
+	c.inFlightCancels[reqID] = cancel
+	return reqCtx, reqID, actionSeq, gen, true
+}
+
+func (c *Controller) beginStatusAndActionRequest(parent context.Context, timeout time.Duration) (context.Context, uint64, uint64, uint64, uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || !c.state.SessionActive || c.client == nil {
+		return nil, 0, 0, 0, 0, false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	c.nextReqID++
+	reqID := c.nextReqID
+	c.nextStatusSeq++
+	statusSeq := c.nextStatusSeq
+	c.nextActionSeq++
+	actionSeq := c.nextActionSeq
+	gen := c.sessionGen
+	reqCtx, cancel := context.WithTimeout(parent, timeout)
+	c.inFlightCancels[reqID] = cancel
+	return reqCtx, reqID, statusSeq, actionSeq, gen, true
+}
+
+func (c *Controller) endRequest(reqID uint64) {
+	c.mu.Lock()
+	if cancel, ok := c.inFlightCancels[reqID]; ok {
+		delete(c.inFlightCancels, reqID)
 		cancel()
 	}
 	c.mu.Unlock()
 }
 
 func (c *Controller) cancelAllInFlightLocked() {
-	for seq, cancel := range c.inFlightCancels {
+	for id, cancel := range c.inFlightCancels {
 		cancel()
-		delete(c.inFlightCancels, seq)
+		delete(c.inFlightCancels, id)
 	}
 }
 
@@ -435,14 +507,14 @@ func (c *Controller) CurrentPollInterval() time.Duration {
 	return c.currentIntervalLocked()
 }
 
-func (c *Controller) applyStatusResult(seq, gen uint64, report core.StatusReport, err error) {
+func (c *Controller) applyStatusResult(statusSeq, gen uint64, report core.StatusReport, err error) {
 	c.mu.Lock()
-	// Drop any stale/out-of-order response or response arriving after session resign (spec §14.4 & §14.5).
-	if c.stopped || !c.state.SessionActive || gen != c.sessionGen || seq <= c.lastAppliedSeq {
+	// Drop any stale/out-of-order status response or response arriving after session resign (spec §14.4 & §14.5).
+	if c.stopped || !c.state.SessionActive || gen != c.sessionGen || statusSeq <= c.lastAppliedStatusSeq {
 		c.mu.Unlock()
 		return
 	}
-	c.lastAppliedSeq = seq
+	c.lastAppliedStatusSeq = statusSeq
 
 	var diagMsg string
 	prevInterval := c.currentIntervalLocked()
@@ -472,13 +544,14 @@ func (c *Controller) applyStatusResult(seq, gen uint64, report core.StatusReport
 		}
 	}
 
-	vm := c.buildViewModelLocked()
-	if vm.VisualState != c.lastVisualState {
+	c.viewVersion++
+	vis, _ := DeriveVisualState(c.state)
+	if vis != c.lastVisualState {
 		if diagMsg != "" {
 			diagMsg += " "
 		}
-		diagMsg += fmt.Sprintf("visual_state=%s", vm.VisualState)
-		c.lastVisualState = vm.VisualState
+		diagMsg += fmt.Sprintf("visual_state=%s", vis)
+		c.lastVisualState = vis
 	}
 	intervalChanged := prevInterval != c.currentIntervalLocked()
 	c.mu.Unlock()
@@ -489,62 +562,96 @@ func (c *Controller) applyStatusResult(seq, gen uint64, report core.StatusReport
 	if intervalChanged {
 		c.signalLoop()
 	}
-	c.emitUpdate(vm)
+	c.emitLatest()
 }
 
-func (c *Controller) applyActionStatusResult(seq, gen uint64, report core.StatusReport, err error) {
+func (c *Controller) applyActionStatusResult(statusSeq, actionSeq, gen uint64, report core.StatusReport, err error) {
 	c.mu.Lock()
-	if c.stopped || !c.state.SessionActive || gen != c.sessionGen || seq <= c.lastAppliedSeq {
+	if c.stopped || !c.state.SessionActive || gen != c.sessionGen {
 		c.mu.Unlock()
 		return
 	}
-	c.lastAppliedSeq = seq
+	applyStatus := statusSeq > c.lastAppliedStatusSeq
+	applyAction := actionSeq > c.lastAppliedActionSeq
+	if !applyStatus && !applyAction {
+		c.mu.Unlock()
+		return
+	}
 
 	var diagMsg string
 	prevInterval := c.currentIntervalLocked()
+	changed := false
+
 	if err != nil {
 		cls := ClassifyIPCError(err)
 		if cls.Code == "canceled" {
 			c.mu.Unlock()
 			return
 		}
-		if cls.Unauthorized {
-			c.state.Online = false
-			c.state.Unauthorized = true
-			c.state.Status = nil
-			c.state.Notice = &ActionNotice{Kind: NoticeUnauthorized, ErrorCode: cls.Code}
-			c.consecutiveFailures++
-		} else if cls.Unavailable {
-			c.state.Online = false
-			c.state.Status = nil
-			c.state.Notice = nil
-			c.consecutiveFailures++
-		} else {
-			c.state.Notice = &ActionNotice{Kind: NoticeActionFailed, ErrorCode: cls.Code}
+		if applyAction {
+			c.lastAppliedActionSeq = actionSeq
+			switch {
+			case cls.Unauthorized:
+				c.state.Notice = &ActionNotice{Kind: NoticeUnauthorized, ErrorCode: cls.Code}
+			case cls.Unavailable:
+				c.state.Notice = nil
+			default:
+				c.state.Notice = &ActionNotice{Kind: NoticeActionFailed, ErrorCode: cls.Code}
+			}
+			c.state.LastErrorCode = cls.Code
+			changed = true
 		}
-		c.state.LastErrorCode = cls.Code
+		if applyStatus {
+			c.lastAppliedStatusSeq = statusSeq
+			if cls.Unauthorized {
+				c.state.Online = false
+				c.state.Unauthorized = true
+				c.state.Status = nil
+				c.consecutiveFailures++
+				changed = true
+			} else if cls.Unavailable {
+				c.state.Online = false
+				c.state.Status = nil
+				c.consecutiveFailures++
+				changed = true
+			}
+		}
 		diagMsg = fmt.Sprintf("action_error=%s", cls.Code)
 	} else {
-		sanitized := SanitizeStatusReport(report)
-		c.state.Online = sanitized.Actual.DaemonRunning
-		c.state.Unauthorized = false
-		c.state.LastErrorCode = ""
-		c.state.Status = &sanitized
-		c.state.Notice = nil
-		if sanitized.Actual.DaemonRunning {
-			c.consecutiveFailures = 0
-		} else {
-			c.consecutiveFailures++
+		if applyAction {
+			c.lastAppliedActionSeq = actionSeq
+			c.state.Notice = nil
+			changed = true
+		}
+		if applyStatus {
+			c.lastAppliedStatusSeq = statusSeq
+			sanitized := SanitizeStatusReport(report)
+			c.state.Online = sanitized.Actual.DaemonRunning
+			c.state.Unauthorized = false
+			c.state.LastErrorCode = ""
+			c.state.Status = &sanitized
+			if sanitized.Actual.DaemonRunning {
+				c.consecutiveFailures = 0
+			} else {
+				c.consecutiveFailures++
+			}
+			changed = true
 		}
 	}
 
-	vm := c.buildViewModelLocked()
-	if vm.VisualState != c.lastVisualState {
+	if !changed {
+		c.mu.Unlock()
+		return
+	}
+
+	c.viewVersion++
+	vis, _ := DeriveVisualState(c.state)
+	if vis != c.lastVisualState {
 		if diagMsg != "" {
 			diagMsg += " "
 		}
-		diagMsg += fmt.Sprintf("visual_state=%s", vm.VisualState)
-		c.lastVisualState = vm.VisualState
+		diagMsg += fmt.Sprintf("visual_state=%s", vis)
+		c.lastVisualState = vis
 	}
 	intervalChanged := prevInterval != c.currentIntervalLocked()
 	c.mu.Unlock()
@@ -555,16 +662,19 @@ func (c *Controller) applyActionStatusResult(seq, gen uint64, report core.Status
 	if intervalChanged {
 		c.signalLoop()
 	}
-	c.emitUpdate(vm)
+	c.emitLatest()
 }
 
-func (c *Controller) applyStopLeaseResult(seq, gen uint64, safeLeaseID string, err error) {
+func (c *Controller) applyStopLeaseResult(actionSeq, gen uint64, safeLeaseID string, err error) {
 	c.mu.Lock()
-	if c.stopped || !c.state.SessionActive || gen != c.sessionGen || seq <= c.lastAppliedSeq {
+	// Track action feedback independently of status polling sequence so a concurrent
+	// status poll cannot suppress a `forbidden` notice, while resigning the session
+	// (gen mismatch) or a newer action supersedes stale feedback.
+	if c.stopped || !c.state.SessionActive || gen != c.sessionGen || actionSeq <= c.lastAppliedActionSeq {
 		c.mu.Unlock()
 		return
 	}
-	c.lastAppliedSeq = seq
+	c.lastAppliedActionSeq = actionSeq
 
 	var diagMsg string
 	if err != nil {
@@ -578,13 +688,8 @@ func (c *Controller) applyStopLeaseResult(seq, gen uint64, safeLeaseID string, e
 		case cls.NotFound:
 			c.state.Notice = &ActionNotice{Kind: NoticeLeaseNotFound, LeaseID: safeLeaseID, ErrorCode: cls.Code}
 		case cls.Unauthorized:
-			c.state.Online = false
-			c.state.Unauthorized = true
-			c.state.Status = nil
 			c.state.Notice = &ActionNotice{Kind: NoticeUnauthorized, ErrorCode: cls.Code}
 		case cls.Unavailable:
-			c.state.Online = false
-			c.state.Status = nil
 			c.state.Notice = nil
 		default:
 			c.state.Notice = &ActionNotice{Kind: NoticeActionFailed, ErrorCode: cls.Code}
@@ -595,17 +700,20 @@ func (c *Controller) applyStopLeaseResult(seq, gen uint64, safeLeaseID string, e
 		c.state.Notice = nil
 	}
 
-	vm := c.buildViewModelLocked()
+	c.viewVersion++
 	c.mu.Unlock()
 
 	if diagMsg != "" {
 		c.logDiag(diagMsg)
 	}
-	c.emitUpdate(vm)
+	c.emitLatest()
 }
 
 func (c *Controller) buildViewModelLocked() ViewModel {
-	return BuildViewModel(c.state, c.clock.Now(), c.langFn())
+	vm := BuildViewModel(c.state, c.clock.Now(), c.langFn())
+	vm.SessionGen = c.sessionGen
+	vm.ViewVersion = c.viewVersion
+	return vm
 }
 
 func (c *Controller) signalLoop() {
@@ -615,34 +723,31 @@ func (c *Controller) signalLoop() {
 	}
 }
 
-func (c *Controller) emitUpdate(vm ViewModel) {
-	if c.onUpdate != nil {
-		c.onUpdate(vm)
+// emitLatest builds and delivers the latest ViewModel serialized under emitMu, guaranteeing
+// OnUpdate never receives a view older than one already delivered (even across session resign).
+func (c *Controller) emitLatest() {
+	if c.onUpdate == nil {
+		return
 	}
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
+
+	c.mu.Lock()
+	if c.hasEmitted && (c.sessionGen < c.lastEmittedGen || (c.sessionGen == c.lastEmittedGen && c.viewVersion <= c.lastEmittedVersion)) {
+		c.mu.Unlock()
+		return
+	}
+	vm := c.buildViewModelLocked()
+	c.hasEmitted = true
+	c.lastEmittedGen = vm.SessionGen
+	c.lastEmittedVersion = vm.ViewVersion
+	c.mu.Unlock()
+
+	c.onUpdate(vm)
 }
 
 func (c *Controller) logDiag(msg string) {
 	if c.diagLog != nil {
 		c.diagLog(msg)
 	}
-}
-
-// PreflightGUIEnvironment checks whether a graphical desktop session is available before starting
-// the menu bar app. On failure (e.g. headless/SSH/no WindowServer), it writes a clear localized
-// CLI guidance message to stderr and returns exit code 3 (spec §14.6 & §7.1) without touching daemon state.
-func PreflightGUIEnvironment(ctx context.Context, checker GUIEnvironmentChecker, stderr io.Writer, lang cli.Language) (sessionActive bool, exitCode int) {
-	if checker == nil {
-		if stderr != nil {
-			_, _ = io.WriteString(stderr, HeadlessErrorMessage(lang)+"\n")
-		}
-		return false, ExitEnvUnsupported
-	}
-	active, err := checker.CheckGUIEnvironment(ctx)
-	if err != nil {
-		if stderr != nil {
-			_, _ = io.WriteString(stderr, HeadlessErrorMessage(lang)+"\n")
-		}
-		return false, ExitEnvUnsupported
-	}
-	return active, 0
 }

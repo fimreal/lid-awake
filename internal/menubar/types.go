@@ -240,6 +240,8 @@ type LeaseMenuItem struct {
 
 // ViewModel is the complete, localized, privacy-safe rendering model passed to the macOS AppKit shell.
 type ViewModel struct {
+	SessionGen               uint64          `json:"session_gen"`
+	ViewVersion              uint64          `json:"view_version"`
 	SessionActive            bool            `json:"session_active"`
 	VisualState              VisualState     `json:"visual_state"`
 	IconStyle                IconStyle       `json:"icon_style"`

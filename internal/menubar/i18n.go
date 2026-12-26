@@ -3,7 +3,9 @@ package menubar
 import "git.epurs.com/agentteams/lid-awake/internal/cli"
 
 type menuCatalog struct {
-	HeadlessUnsupported string
+	HeadlessUnsupported        string
+	StartupRootNotAllowed      string
+	StartupSessionUserMismatch string
 
 	HeaderWillNotSleep             string
 	HeaderWillSleep                string
@@ -13,7 +15,8 @@ type menuCatalog struct {
 	HeaderSuffixIndefinite         string
 	HeaderSuffixRemainingFmt       string
 	HeaderSuffixLeasesOnlyFmt      string
-	HeaderSuffixPolicyAndLeasesFmt string
+	HeaderSuffixPolicyAndLeasesFmt    string
+	HeaderSuffixRemainingAndLeasesFmt string
 
 	EnvSummaryFmt     string
 	PowerAC           string
@@ -116,17 +119,20 @@ func menuCatalogFor(lang cli.Language) *menuCatalog {
 
 var menuCatalogs = map[cli.Language]*menuCatalog{
 	cli.LanguageSimplifiedChinese: {
-		HeadlessUnsupported: "环境不支持：当前会话无可用 macOS 图形桌面（WindowServer 不可达），请改用 CLI 命令（如 lid-awake status）。",
+		HeadlessUnsupported:        "环境不支持：当前会话无可用 macOS 图形桌面（WindowServer 不可达），请改用 CLI 命令（如 lid-awake status）。",
+		StartupRootNotAllowed:      "权限拒绝：菜单栏 GUI 仅允许以普通控制台用户运行，禁止以 root 身份启动；后台服务安装请使用 sudo lid-awake install。",
+		StartupSessionUserMismatch: "权限拒绝：当前进程用户与图形桌面会话用户不一致，已拒绝启动菜单栏 GUI。",
 
-		HeaderWillNotSleep:             "合盖后：不会睡眠",
-		HeaderWillSleep:                "合盖后：会睡眠",
-		HeaderUnknownDaemonStopped:     "合盖后：未知（后台服务未运行）",
-		HeaderUnknownUnauthorized:      "合盖后：未知（本地身份校验失败）",
-		HeaderSessionInactive:          "当前桌面会话非活动",
-		HeaderSuffixIndefinite:         "（持久开启）",
-		HeaderSuffixRemainingFmt:       "（剩余 %s）",
-		HeaderSuffixLeasesOnlyFmt:      "（%d 个活跃任务）",
-		HeaderSuffixPolicyAndLeasesFmt: "（持久 + %d 个任务）",
+		HeaderWillNotSleep:                "合盖后：不会睡眠",
+		HeaderWillSleep:                   "合盖后：会睡眠",
+		HeaderUnknownDaemonStopped:        "合盖后：未知（后台服务未运行）",
+		HeaderUnknownUnauthorized:         "合盖后：未知（本地身份校验失败）",
+		HeaderSessionInactive:             "当前桌面会话非活动",
+		HeaderSuffixIndefinite:            "（持久开启）",
+		HeaderSuffixRemainingFmt:          "（剩余 %s）",
+		HeaderSuffixLeasesOnlyFmt:         "（%d 个活跃任务）",
+		HeaderSuffixPolicyAndLeasesFmt:    "（持久 + %d 个任务）",
+		HeaderSuffixRemainingAndLeasesFmt: "（剩余 %s + %d 个任务）",
 
 		EnvSummaryFmt:     "电源：%s %d%% · 盒盖：%s · 外接屏：%s · 热压力：%s",
 		PowerAC:           "AC",
@@ -221,17 +227,20 @@ var menuCatalogs = map[cli.Language]*menuCatalog{
 	},
 
 	cli.LanguageTraditionalChinese: {
-		HeadlessUnsupported: "環境不支援：目前工作階段無可用 macOS 圖形桌面（無法連線 WindowServer），請改用 CLI 指令（例如 lid-awake status）。",
+		HeadlessUnsupported:        "環境不支援：目前工作階段無可用 macOS 圖形桌面（無法連線 WindowServer），請改用 CLI 指令（例如 lid-awake status）。",
+		StartupRootNotAllowed:      "權限拒絕：選單列 GUI 僅允許以一般控制台使用者執行，禁止以 root 身分啟動；背景服務安裝請使用 sudo lid-awake install。",
+		StartupSessionUserMismatch: "權限拒絕：目前程序使用者與圖形桌面工作階段使用者不一致，已拒絕啟動選單列 GUI。",
 
-		HeaderWillNotSleep:             "闔蓋後：不會睡眠",
-		HeaderWillSleep:                "闔蓋後：會睡眠",
-		HeaderUnknownDaemonStopped:     "闔蓋後：未知（背景服務未執行）",
-		HeaderUnknownUnauthorized:      "闔蓋後：未知（本機身分驗證失敗）",
-		HeaderSessionInactive:          "目前桌面工作階段非作用中",
-		HeaderSuffixIndefinite:         "（持久開啟）",
-		HeaderSuffixRemainingFmt:       "（剩餘 %s）",
-		HeaderSuffixLeasesOnlyFmt:      "（%d 個作用中任務）",
-		HeaderSuffixPolicyAndLeasesFmt: "（持久 + %d 個任務）",
+		HeaderWillNotSleep:                "闔蓋後：不會睡眠",
+		HeaderWillSleep:                   "闔蓋後：會睡眠",
+		HeaderUnknownDaemonStopped:        "闔蓋後：未知（背景服務未執行）",
+		HeaderUnknownUnauthorized:         "闔蓋後：未知（本機身分驗證失敗）",
+		HeaderSessionInactive:             "目前桌面工作階段非作用中",
+		HeaderSuffixIndefinite:            "（持久開啟）",
+		HeaderSuffixRemainingFmt:          "（剩餘 %s）",
+		HeaderSuffixLeasesOnlyFmt:         "（%d 個作用中任務）",
+		HeaderSuffixPolicyAndLeasesFmt:    "（持久 + %d 個任務）",
+		HeaderSuffixRemainingAndLeasesFmt: "（剩餘 %s + %d 個任務）",
 
 		EnvSummaryFmt:     "電源：%s %d%% · 螢幕上蓋：%s · 外接螢幕：%s · 熱壓力：%s",
 		PowerAC:           "AC",
@@ -326,17 +335,20 @@ var menuCatalogs = map[cli.Language]*menuCatalog{
 	},
 
 	cli.LanguageEnglish: {
-		HeadlessUnsupported: "Environment unsupported: no macOS graphical desktop session (WindowServer unavailable). Use CLI commands instead (e.g., lid-awake status).",
+		HeadlessUnsupported:        "Environment unsupported: no macOS graphical desktop session (WindowServer unavailable). Use CLI commands instead (e.g., lid-awake status).",
+		StartupRootNotAllowed:      "Permission denied: the menu bar GUI must run as a non-privileged console user, never as root. Use sudo lid-awake install to manage the daemon.",
+		StartupSessionUserMismatch: "Permission denied: process user does not match the graphical desktop session user; refusing to start menu bar GUI.",
 
-		HeaderWillNotSleep:             "On lid close: stays awake",
-		HeaderWillSleep:                "On lid close: sleeps normally",
-		HeaderUnknownDaemonStopped:     "On lid close: unknown (background service not running)",
-		HeaderUnknownUnauthorized:      "On lid close: unknown (local peer auth failed)",
-		HeaderSessionInactive:          "Desktop session inactive",
-		HeaderSuffixIndefinite:         " (until disabled)",
-		HeaderSuffixRemainingFmt:       " (%s left)",
-		HeaderSuffixLeasesOnlyFmt:      " (%d active task(s))",
-		HeaderSuffixPolicyAndLeasesFmt: " (policy + %d task(s))",
+		HeaderWillNotSleep:                "On lid close: stays awake",
+		HeaderWillSleep:                   "On lid close: sleeps normally",
+		HeaderUnknownDaemonStopped:        "On lid close: unknown (background service not running)",
+		HeaderUnknownUnauthorized:         "On lid close: unknown (local peer auth failed)",
+		HeaderSessionInactive:             "Desktop session inactive",
+		HeaderSuffixIndefinite:            " (until disabled)",
+		HeaderSuffixRemainingFmt:          " (%s left)",
+		HeaderSuffixLeasesOnlyFmt:         " (%d active task(s))",
+		HeaderSuffixPolicyAndLeasesFmt:    " (policy + %d task(s))",
+		HeaderSuffixRemainingAndLeasesFmt: " (%s left + %d task(s))",
 
 		EnvSummaryFmt:     "Power: %s %d%% · Lid: %s · External display: %s · Thermal: %s",
 		PowerAC:           "AC",
@@ -431,17 +443,20 @@ var menuCatalogs = map[cli.Language]*menuCatalog{
 	},
 
 	cli.LanguageJapanese: {
-		HeadlessUnsupported: "環境非対応：現在のセッションでは macOS グラフィカルデスクトップ（WindowServer）を利用できません。CLI コマンド（例: lid-awake status）を使用してください。",
+		HeadlessUnsupported:        "環境非対応：現在のセッションでは macOS グラフィカルデスクトップ（WindowServer）を利用できません。CLI コマンド（例: lid-awake status）を使用してください。",
+		StartupRootNotAllowed:      "権限エラー：メニューバー GUI は一般のコンソールユーザーでのみ実行でき、root での起動は禁止されています。サービスのインストールは sudo lid-awake install を使用してください。",
+		StartupSessionUserMismatch: "権限エラー：プロセス実行ユーザーとグラフィカルセッションのユーザーが一致しないため、メニューバー GUI の起動を拒否しました。",
 
-		HeaderWillNotSleep:             "フタを閉じた時：スリープしません",
-		HeaderWillSleep:                "フタを閉じた時：スリープします",
-		HeaderUnknownDaemonStopped:     "フタを閉じた時：不明（バックグラウンドサービス未起動）",
-		HeaderUnknownUnauthorized:      "フタを閉じた時：不明（ローカル認証に失敗）",
-		HeaderSessionInactive:          "デスクトップセッション非アクティブ",
-		HeaderSuffixIndefinite:         "（無効化まで継続）",
-		HeaderSuffixRemainingFmt:       "（残り %s）",
-		HeaderSuffixLeasesOnlyFmt:      "（実行中タスク %d 件）",
-		HeaderSuffixPolicyAndLeasesFmt: "（常時 + タスク %d 件）",
+		HeaderWillNotSleep:                "フタを閉じた時：スリープしません",
+		HeaderWillSleep:                   "フタを閉じた時：スリープします",
+		HeaderUnknownDaemonStopped:        "フタを閉じた時：不明（バックグラウンドサービス未起動）",
+		HeaderUnknownUnauthorized:         "フタを閉じた時：不明（ローカル認証に失敗）",
+		HeaderSessionInactive:             "デスクトップセッション非アクティブ",
+		HeaderSuffixIndefinite:            "（無効化まで継続）",
+		HeaderSuffixRemainingFmt:          "（残り %s）",
+		HeaderSuffixLeasesOnlyFmt:         "（実行中タスク %d 件）",
+		HeaderSuffixPolicyAndLeasesFmt:    "（常時 + タスク %d 件）",
+		HeaderSuffixRemainingAndLeasesFmt: "（残り %s + タスク %d 件）",
 
 		EnvSummaryFmt:     "電源：%s %d%% · フタ：%s · 外部ディスプレイ：%s · 熱圧力：%s",
 		PowerAC:           "AC",
@@ -536,17 +551,20 @@ var menuCatalogs = map[cli.Language]*menuCatalog{
 	},
 
 	cli.LanguageKorean: {
-		HeadlessUnsupported: "환경 미지원: 현재 세션에서 macOS 그래픽 데스크톱(WindowServer)을 사용할 수 없습니다. CLI 명령(예: lid-awake status)을 사용하세요.",
+		HeadlessUnsupported:        "환경 미지원: 현재 세션에서 macOS 그래픽 데스크톱(WindowServer)을 사용할 수 없습니다. CLI 명령(예: lid-awake status)을 사용하세요.",
+		StartupRootNotAllowed:      "권한 거부: 메뉴 막대 GUI는 일반 콘솔 사용자로만 실행할 수 있으며 root 권한 실행은 금지됩니다. 서비스 설치는 sudo lid-awake install을 사용하세요.",
+		StartupSessionUserMismatch: "권한 거부: 프로세스 사용자와 그래픽 데스크톱 세션 사용자가 일치하지 않아 메뉴 막대 GUI 실행을 거부했습니다.",
 
-		HeaderWillNotSleep:             "덮개 닫힘 시: 잠자기 안 함",
-		HeaderWillSleep:                "덮개 닫힘 시: 정상 잠자기",
-		HeaderUnknownDaemonStopped:     "덮개 닫힘 시: 알 수 없음 (백그라운드 서비스 미실행)",
-		HeaderUnknownUnauthorized:      "덮개 닫힘 시: 알 수 없음 (로컬 사용자 인증 실패)",
-		HeaderSessionInactive:          "데스크톱 세션 비활성",
-		HeaderSuffixIndefinite:         " (해제 전까지 유지)",
-		HeaderSuffixRemainingFmt:       " (%s 남음)",
-		HeaderSuffixLeasesOnlyFmt:      " (활성 작업 %d개)",
-		HeaderSuffixPolicyAndLeasesFmt: " (정책 + 작업 %d개)",
+		HeaderWillNotSleep:                "덮개 닫힘 시: 잠자기 안 함",
+		HeaderWillSleep:                   "덮개 닫힘 시: 정상 잠자기",
+		HeaderUnknownDaemonStopped:        "덮개 닫힘 시: 알 수 없음 (백그라운드 서비스 미실행)",
+		HeaderUnknownUnauthorized:         "덮개 닫힘 시: 알 수 없음 (로컬 사용자 인증 실패)",
+		HeaderSessionInactive:             "데스크톱 세션 비활성",
+		HeaderSuffixIndefinite:            " (해제 전까지 유지)",
+		HeaderSuffixRemainingFmt:          " (%s 남음)",
+		HeaderSuffixLeasesOnlyFmt:         " (활성 작업 %d개)",
+		HeaderSuffixPolicyAndLeasesFmt:    " (정책 + 작업 %d개)",
+		HeaderSuffixRemainingAndLeasesFmt: " (%s 남음 + 작업 %d개)",
 
 		EnvSummaryFmt:     "전원: %s %d%% · 덮개: %s · 외장 모니터: %s · 열 압력: %s",
 		PowerAC:           "AC",

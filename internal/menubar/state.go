@@ -225,6 +225,9 @@ func buildHeaderTitle(s *SanitizedStatus, now time.Time, m *menuCatalog) string 
 		}
 		leaseCount := len(s.Leases)
 		switch {
+		case s.DesiredEnabled && s.DesiredExpiresAt != nil && leaseCount > 0:
+			rem := s.DesiredExpiresAt.Sub(now)
+			return base + fmt.Sprintf(m.HeaderSuffixRemainingAndLeasesFmt, formatDurationCompact(rem, m), leaseCount)
 		case s.DesiredEnabled && leaseCount > 0:
 			return base + fmt.Sprintf(m.HeaderSuffixPolicyAndLeasesFmt, leaseCount)
 		case s.DesiredEnabled && s.DesiredExpiresAt != nil:

@@ -3,48 +3,59 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include "appkit_darwin.h"
 
 // Exported Go callbacks declared in main_darwin.go.
+extern int goMenuBarDidRegisterObservers(void);
+extern char *goMenuBarLatestViewModelJSON(void);
 extern void goMenuBarOnMenuOpen(void);
 extern void goMenuBarOnAction(const char *actionType, const char *arg);
 extern void goMenuBarOnSystemWake(void);
 extern void goMenuBarOnSessionResignActive(void);
 extern void goMenuBarOnSessionBecomeActive(void);
 
-int menubar_check_gui_session(int *session_active_out) {
-    @autoreleasepool {
-        CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
-        if (dict == NULL) {
-            if (session_active_out != NULL) {
-                *session_active_out = 0;
-            }
-            return 0;
-        }
-        BOOL onConsole = NO;
-        CFBooleanRef val = (CFBooleanRef)CFDictionaryGetValue(dict, kCGSessionOnConsoleKey);
-        if (val != NULL && CFGetTypeID(val) == CFBooleanGetTypeID()) {
-            onConsole = CFBooleanGetValue(val) ? YES : NO;
-        }
-        CFRelease(dict);
+void menubar_inspect_gui_session(
+    int *has_ws,
+    int *has_uid,
+    uint32_t *session_uid,
+    int *on_console,
+    int *in_ssh
+) {
+    if (has_ws != NULL) *has_ws = 0;
+    if (has_uid != NULL) *has_uid = 0;
+    if (session_uid != NULL) *session_uid = 0;
+    if (on_console != NULL) *on_console = 0;
+    if (in_ssh != NULL) *in_ssh = 0;
 
-        // If launched inside a pure SSH session not attached to the active local graphical console,
-        // treat as headless and gracefully degrade to CLI guidance (spec §14.6).
+    @autoreleasepool {
         const char *sshConn = getenv("SSH_CONNECTION");
         const char *sshTTY = getenv("SSH_TTY");
         if ((sshConn != NULL && sshConn[0] != '\0') || (sshTTY != NULL && sshTTY[0] != '\0')) {
-            if (!onConsole) {
-                if (session_active_out != NULL) {
-                    *session_active_out = 0;
-                }
-                return 0;
+            if (in_ssh != NULL) *in_ssh = 1;
+        }
+
+        CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+        if (dict == NULL) {
+            return;
+        }
+        if (has_ws != NULL) *has_ws = 1;
+
+        CFBooleanRef consoleVal = (CFBooleanRef)CFDictionaryGetValue(dict, kCGSessionOnConsoleKey);
+        if (consoleVal != NULL && CFGetTypeID(consoleVal) == CFBooleanGetTypeID()) {
+            if (on_console != NULL) *on_console = CFBooleanGetValue(consoleVal) ? 1 : 0;
+        }
+
+        CFNumberRef uidNum = (CFNumberRef)CFDictionaryGetValue(dict, kCGSessionUserIDKey);
+        if (uidNum != NULL && CFGetTypeID(uidNum) == CFNumberGetTypeID()) {
+            long long uid64 = -1;
+            if (CFNumberGetValue(uidNum, kCFNumberLongLongType, &uid64) && uid64 >= 0 && uid64 <= UINT32_MAX) {
+                if (has_uid != NULL) *has_uid = 1;
+                if (session_uid != NULL) *session_uid = (uint32_t)uid64;
             }
         }
 
-        if (session_active_out != NULL) {
-            *session_active_out = onConsole ? 1 : 0;
-        }
-        return 1;
+        CFRelease(dict);
     }
 }
 
@@ -62,6 +73,14 @@ static BOOL boolVal(NSDictionary *dict, NSString *key) {
         return [v boolValue];
     }
     return NO;
+}
+
+static uint64_t uint64Val(NSDictionary *dict, NSString *key) {
+    id v = dict[key];
+    if ([v respondsToSelector:@selector(unsignedLongLongValue)]) {
+        return [v unsignedLongLongValue];
+    }
+    return 0;
 }
 
 // Draws crisp 18x18pt monochrome macOS template icons (isTemplate=YES) with distinct silhouettes
@@ -189,6 +208,9 @@ static NSImage *createMenuBarIcon(NSString *visualState, NSString *iconStyle) {
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, copy) NSString *installCommandToCopy;
+@property (nonatomic, assign) BOOL hasAppliedVersion;
+@property (nonatomic, assign) uint64_t lastAppliedSessionGen;
+@property (nonatomic, assign) uint64_t lastAppliedViewVersion;
 @end
 
 @implementation LidAwakeMenuController
@@ -202,6 +224,9 @@ static NSImage *createMenuBarIcon(NSString *visualState, NSString *iconStyle) {
         self.menu.delegate = self;
         self.statusItem.menu = self.menu;
         self.installCommandToCopy = @"sudo lid-awake install";
+        self.hasAppliedVersion = NO;
+        self.lastAppliedSessionGen = 0;
+        self.lastAppliedViewVersion = 0;
 
         NSNotificationCenter *wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
         [wsnc addObserver:self
@@ -232,18 +257,45 @@ static NSImage *createMenuBarIcon(NSString *visualState, NSString *iconStyle) {
     goMenuBarOnSystemWake();
 }
 
+- (void)clearPresentedUIImmediately {
+    // Immediately wipe menu, tooltip, and VoiceOver text on the main thread when resigning session (spec §14.5).
+    [self.menu removeAllItems];
+    NSStatusBarButton *button = self.statusItem.button;
+    if (button != nil) {
+        button.image = createMenuBarIcon(@"degraded", @"degraded");
+        button.toolTip = @"";
+        [button setAccessibilityLabel:@""];
+        [button setAccessibilityHelp:@""];
+    }
+}
+
 - (void)handleSessionResignActive:(NSNotification *)note {
+    [self clearPresentedUIImmediately];
     goMenuBarOnSessionResignActive();
+    [self pullAndApplyLatestViewModel];
 }
 
 - (void)handleSessionBecomeActive:(NSNotification *)note {
     goMenuBarOnSessionBecomeActive();
+    [self pullAndApplyLatestViewModel];
 }
 
 - (NSMenuItem *)readOnlyItemWithTitle:(NSString *)title {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
     item.enabled = NO;
     return item;
+}
+
+- (void)pullAndApplyLatestViewModel {
+    char *raw = goMenuBarLatestViewModelJSON();
+    if (raw == NULL) {
+        return;
+    }
+    NSString *jsonStr = [NSString stringWithUTF8String:raw];
+    free(raw);
+    if (jsonStr != nil && jsonStr.length > 0) {
+        [self applyViewModelJSON:jsonStr];
+    }
 }
 
 - (void)applyViewModelJSON:(NSString *)jsonStr {
@@ -260,6 +312,32 @@ static NSImage *createMenuBarIcon(NSString *visualState, NSString *iconStyle) {
         return;
     }
     NSDictionary *vm = (NSDictionary *)obj;
+
+    // Monotonic final-render gate: reject any stale (session_gen, view_version) payload.
+    uint64_t sessionGen = uint64Val(vm, @"session_gen");
+    uint64_t viewVersion = uint64Val(vm, @"view_version");
+    if (self.hasAppliedVersion) {
+        if (sessionGen < self.lastAppliedSessionGen) {
+            return;
+        }
+        if (sessionGen == self.lastAppliedSessionGen && viewVersion < self.lastAppliedViewVersion) {
+            return;
+        }
+    }
+    self.hasAppliedVersion = YES;
+    self.lastAppliedSessionGen = sessionGen;
+    self.lastAppliedViewVersion = viewVersion;
+
+    BOOL sessionActive = boolVal(vm, @"session_active");
+    if (!sessionActive) {
+        // Session resigned: keep menu, tooltip, and VoiceOver cleared of any previous user state.
+        [self clearPresentedUIImmediately];
+        NSString *inactiveHeader = strVal(vm, @"header_title");
+        if (inactiveHeader.length > 0) {
+            [self.menu addItem:[self readOnlyItemWithTitle:inactiveHeader]];
+        }
+        return;
+    }
 
     NSString *visualState = strVal(vm, @"visual_state");
     NSString *iconStyle = strVal(vm, @"icon_style");
@@ -460,44 +538,33 @@ static NSImage *createMenuBarIcon(NSString *visualState, NSString *iconStyle) {
 @end
 
 static LidAwakeMenuController *gMenuController = nil;
-static NSString *gPendingJSON = nil;
 
 void menubar_run_app(const char *initial_json) {
+    (void)initial_json;
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         gMenuController = [[LidAwakeMenuController alloc] init];
-        if (gPendingJSON != nil) {
-            [gMenuController applyViewModelJSON:gPendingJSON];
-            gPendingJSON = nil;
-        } else if (initial_json != NULL) {
-            NSString *str = [NSString stringWithUTF8String:initial_json];
-            [gMenuController applyViewModelJSON:str];
+        // Only start Go polling / first IPC AFTER NSWorkspace session observers are registered
+        // and session identity + active status have been re-verified (spec §14.5).
+        if (goMenuBarDidRegisterObservers() == 0) {
+            gMenuController = nil;
+            return;
         }
+        [gMenuController pullAndApplyLatestViewModel];
         [app run];
         gMenuController = nil;
     }
 }
 
-void menubar_apply_viewmodel_json(const char *json_str) {
-    if (json_str == NULL) {
-        return;
-    }
-    @autoreleasepool {
-        NSString *copied = [NSString stringWithUTF8String:json_str];
-        if (copied == nil) {
-            return;
+void menubar_schedule_render(void) {
+    CFRunLoopRef mainRL = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(mainRL, kCFRunLoopCommonModes, ^{
+        if (gMenuController != nil) {
+            [gMenuController pullAndApplyLatestViewModel];
         }
-        CFRunLoopRef mainRL = CFRunLoopGetMain();
-        CFRunLoopPerformBlock(mainRL, kCFRunLoopCommonModes, ^{
-            if (gMenuController != nil) {
-                [gMenuController applyViewModelJSON:copied];
-            } else {
-                gPendingJSON = copied;
-            }
-        });
-        CFRunLoopWakeUp(mainRL);
-    }
+    });
+    CFRunLoopWakeUp(mainRL);
 }
 
 void menubar_terminate_app(void) {

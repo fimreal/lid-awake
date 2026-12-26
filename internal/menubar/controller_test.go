@@ -577,6 +577,203 @@ func TestClassifyIPCErrorCoversAllBoundaryCases(t *testing.T) {
 	}
 }
 
+func TestResignActivePreventsOutOfOrderOnUpdateDelivery(t *testing.T) {
+	// Regression test for PR #29 review finding #1:
+	// Pause an active refresh AFTER applyStatusResult unlocks mu (inside DiagLog),
+	// perform OnSessionResignActive(), then unpause DiagLog.
+	// The FINAL ViewModel delivered to OnUpdate MUST be the cleared inactive view,
+	// never the stale pre-resign active view, and delivered versions must be monotonic.
+	clk := newFakeClock(time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+
+	diagEntered := make(chan struct{})
+	diagRelease := make(chan struct{})
+	var diagOnce sync.Once
+
+	rActive := baseOnlineReport()
+	rActive.Desired.Enabled = true
+	rActive.Effective.Awake = true
+	rActive.WillSleepOnLidClose = false
+	rActive.Actual.SleepDisabled = true
+	rActive.Desired.ActiveLeases = []core.Lease{{ID: "lease-1", Detached: true, Command: "secret"}}
+
+	client := &mockMenuClient{
+		statusFn: func(ctx context.Context, call int) (core.StatusReport, error) {
+			return rActive, nil
+		},
+	}
+
+	var deliveredMu sync.Mutex
+	var delivered []ViewModel
+
+	ctrl := NewController(ControllerConfig{
+		Client:        client,
+		Clock:         clk,
+		InitialActive: true,
+		LangFn:        func() cli.Language { return cli.LanguageSimplifiedChinese },
+		DiagLog: func(msg string) {
+			if strings.Contains(msg, "visual_state=enabled") {
+				diagOnce.Do(func() {
+					close(diagEntered)
+					<-diagRelease
+				})
+			}
+		},
+		OnUpdate: func(vm ViewModel) {
+			deliveredMu.Lock()
+			delivered = append(delivered, vm)
+			deliveredMu.Unlock()
+		},
+	})
+
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		ctrl.RefreshNow(context.Background())
+	}()
+
+	select {
+	case <-diagEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for refresh to reach DiagLog")
+	}
+
+	// Session resigns while old refresh is paused right before emitLatest()!
+	ctrl.OnSessionResignActive()
+
+	// Release the old refresh so it proceeds to emitLatest().
+	close(diagRelease)
+	select {
+	case <-refreshDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for paused refresh to finish")
+	}
+
+	deliveredMu.Lock()
+	defer deliveredMu.Unlock()
+	if len(delivered) == 0 {
+		t.Fatal("expected at least one OnUpdate delivery")
+	}
+	for i := 1; i < len(delivered); i++ {
+		prev, cur := delivered[i-1], delivered[i]
+		if cur.SessionGen < prev.SessionGen || (cur.SessionGen == prev.SessionGen && cur.ViewVersion < prev.ViewVersion) {
+			t.Fatalf("non-monotonic OnUpdate delivery at index %d: prev=(%d,%d) cur=(%d,%d)",
+				i, prev.SessionGen, prev.ViewVersion, cur.SessionGen, cur.ViewVersion)
+		}
+	}
+	last := delivered[len(delivered)-1]
+	if last.SessionActive || len(last.Leases) != 0 || last.ActionsEnabled || last.VisualState != VisualStateDegraded {
+		t.Fatalf("FINAL delivered ViewModel after resign must be cleared inactive view, got: active=%v leases=%d actions=%v vis=%s (all=%+v)",
+			last.SessionActive, len(last.Leases), last.ActionsEnabled, last.VisualState, delivered)
+	}
+}
+
+func TestConcurrentStatusPollDoesNotDropLeaseStopForbiddenNotice(t *testing.T) {
+	// Regression test for PR #29 review finding #3:
+	// Start lease_stop, pause it while a newer status poll completes first, then return forbidden.
+	// The forbidden notice MUST be preserved across subsequent status refreshes without rolling back
+	// the newer status, and cleared on session resign or subsequent successful control action.
+	clk := newFakeClock(time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+
+	stopStarted := make(chan struct{})
+	stopRelease := make(chan struct{})
+
+	var battery atomic.Int32
+	battery.Store(90)
+
+	client := &mockMenuClient{
+		statusFn: func(ctx context.Context, call int) (core.StatusReport, error) {
+			r := baseOnlineReport()
+			r.Actual.BatteryPercent = int(battery.Load())
+			r.Desired.ActiveLeases = []core.Lease{{ID: "lease-other", Detached: true}}
+			r.Effective.Awake = true
+			r.WillSleepOnLidClose = false
+			r.Actual.SleepDisabled = true
+			return r, nil
+		},
+		stopLeaseFn: func(ctx context.Context, leaseID string) (core.LeaseStopResult, error) {
+			close(stopStarted)
+			<-stopRelease
+			return core.LeaseStopResult{}, &ipc.RemoteError{
+				Code:    ipc.ErrCodeForbidden,
+				Message: "forbidden",
+			}
+		},
+	}
+
+	var lastVM ViewModel
+	var vmMu sync.Mutex
+
+	ctrl := NewController(ControllerConfig{
+		Client:        client,
+		Clock:         clk,
+		InitialActive: true,
+		LangFn:        func() cli.Language { return cli.LanguageSimplifiedChinese },
+		OnUpdate: func(vm ViewModel) {
+			vmMu.Lock()
+			lastVM = vm
+			vmMu.Unlock()
+		},
+	})
+
+	// Initial refresh (battery 90%).
+	ctrl.RefreshNow(context.Background())
+
+	// Start StopLeaseSync in background and wait until it is blocked in IPC.
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		ctrl.StopLeaseSync(context.Background(), "lease-other")
+	}()
+	select {
+	case <-stopStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopLease to start")
+	}
+
+	// While StopLease is still waiting, run a newer status poll returning battery 75%!
+	battery.Store(75)
+	ctrl.RefreshNow(context.Background())
+	if got := ctrl.State().Status.Actual.BatteryPercent; got != 75 {
+		t.Fatalf("expected updated battery 75%%, got %d%%", got)
+	}
+
+	// Now let StopLease return forbidden.
+	close(stopRelease)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StopLease to finish")
+	}
+
+	// Run another status poll (battery 74%) and verify forbidden notice is STILL visible!
+	battery.Store(74)
+	ctrl.RefreshNow(context.Background())
+
+	st := ctrl.State()
+	if st.Notice == nil || st.Notice.Kind != NoticeLeaseForbidden || st.Notice.LeaseID != "lease-other" {
+		t.Fatalf("forbidden notice was dropped after concurrent status poll! state.Notice=%+v", st.Notice)
+	}
+	if st.Status == nil || st.Status.Actual.BatteryPercent != 74 {
+		t.Fatalf("status must stay at latest 74%%, got %+v", st.Status)
+	}
+
+	vmMu.Lock()
+	vm := lastVM
+	vmMu.Unlock()
+	if !containsAny(vm.NoticeLines, "权限不足") || !containsAny(vm.NoticeLines, "lease-other") {
+		t.Fatalf("delivered ViewModel missing forbidden notice: %v", vm.NoticeLines)
+	}
+	if !strings.Contains(vm.EnvSummary, "74%") {
+		t.Fatalf("delivered ViewModel rolled back status: %q", vm.EnvSummary)
+	}
+
+	// Subsequent successful action clears the previous forbidden notice.
+	ctrl.DisableSync(context.Background())
+	if ctrl.State().Notice != nil {
+		t.Fatalf("successful DisableSync should clear prior Notice, got %+v", ctrl.State().Notice)
+	}
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

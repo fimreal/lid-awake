@@ -117,6 +117,30 @@ func TestDeriveVisualStatePriorityMatrix(t *testing.T) {
 		}
 	})
 
+	t.Run("timed policy with active leases shows both remaining time and lease count", func(t *testing.T) {
+		r := baseOnlineReport()
+		r.WillSleepOnLidClose = false
+		r.Actual.SleepDisabled = true
+		r.Effective.Awake = true
+		r.Desired.Enabled = true
+		exp := now.Add(95 * time.Minute)
+		r.Desired.ExpiresAt = &exp
+		r.Desired.ActiveLeases = []core.Lease{
+			{ID: "lease-1", Detached: false},
+			{ID: "lease-2", Detached: true},
+		}
+
+		for _, lang := range cli.SupportedLanguages {
+			vm := BuildViewModel(onlineState(r), now, lang)
+			if !strings.Contains(vm.HeaderTitle, "2") {
+				t.Fatalf("lang %s header missing lease count: %q", lang, vm.HeaderTitle)
+			}
+			if !strings.Contains(vm.HeaderTitle, "35") {
+				t.Fatalf("lang %s header missing remaining time (1h 35m): %q", lang, vm.HeaderTitle)
+			}
+		}
+	})
+
 	t.Run("thermal-locked overrides warning and enabled", func(t *testing.T) {
 		r := baseOnlineReport()
 		r.Desired.Enabled = true

@@ -6,6 +6,7 @@ package main
 #cgo darwin CFLAGS: -fobjc-arc
 #cgo darwin LDFLAGS: -framework Cocoa -framework CoreGraphics
 #include <stdlib.h>
+#include <stdint.h>
 #include "appkit_darwin.h"
 */
 import "C"
@@ -34,19 +35,69 @@ func init() {
 }
 
 var (
-	ctrlMu   sync.RWMutex
-	appCtrl  *menubar.Controller
-	appCtx   context.Context
+	ctrlMu           sync.RWMutex
+	appCtrl          *menubar.Controller
+	appCtx           context.Context
+	appEnvChecker    menubar.GUIEnvironmentChecker
+	postObserverExit int
 )
 
-type darwinGUIEnvChecker struct{}
+func inspectDarwinSession(context.Context) (menubar.SessionIdentity, error) {
+	var hasWS, hasUID, onConsole, inSSH C.int
+	var sessionUID C.uint32_t
+	C.menubar_inspect_gui_session(&hasWS, &hasUID, &sessionUID, &onConsole, &inSSH)
+	return menubar.SessionIdentity{
+		ProcessUID:       uint32(os.Getuid()),
+		ProcessEUID:      uint32(os.Geteuid()),
+		HasWindowServer:  hasWS != 0,
+		SessionUIDKnown:  hasUID != 0,
+		SessionUID:       uint32(sessionUID),
+		SessionOnConsole: onConsole != 0,
+		InSSHSession:     inSSH != 0,
+	}, nil
+}
 
-func (darwinGUIEnvChecker) CheckGUIEnvironment(context.Context) (bool, error) {
-	var active C.int
-	if C.menubar_check_gui_session(&active) == 0 {
-		return false, menubar.ErrNoGUISession
+//export goMenuBarDidRegisterObservers
+func goMenuBarDidRegisterObservers() C.int {
+	ctrlMu.RLock()
+	ctrl := appCtrl
+	ctx := appCtx
+	checker := appEnvChecker
+	ctrlMu.RUnlock()
+
+	if ctrl == nil || checker == nil {
+		return 0
 	}
-	return active != 0, nil
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Re-verify non-root identity, session user match, and current console active state
+	// AFTER NSWorkspace session observers are registered, BEFORE starting any IPC polling.
+	active, exitCode := menubar.PreflightGUIEnvironment(ctx, checker, os.Stderr, cli.CurrentLanguage())
+	if exitCode != 0 {
+		ctrlMu.Lock()
+		postObserverExit = exitCode
+		ctrlMu.Unlock()
+		return 0
+	}
+	ctrl.StartWithSessionActive(ctx, active)
+	return 1
+}
+
+//export goMenuBarLatestViewModelJSON
+func goMenuBarLatestViewModelJSON() *C.char {
+	ctrlMu.RLock()
+	ctrl := appCtrl
+	ctrlMu.RUnlock()
+	if ctrl == nil {
+		return nil
+	}
+	b, err := json.Marshal(ctrl.ViewModel())
+	if err != nil {
+		return nil
+	}
+	return C.CString(string(b))
 }
 
 //export goMenuBarOnMenuOpen
@@ -121,14 +172,8 @@ func goMenuBarOnSessionBecomeActive() {
 	}
 }
 
-func pushViewModelToAppKit(vm menubar.ViewModel) {
-	b, err := json.Marshal(vm)
-	if err != nil {
-		return
-	}
-	cs := C.CString(string(b))
-	defer C.free(unsafe.Pointer(cs))
-	C.menubar_apply_viewmodel_json(cs)
+func scheduleAppKitRender(_ menubar.ViewModel) {
+	C.menubar_schedule_render()
 }
 
 func main() {
@@ -137,10 +182,12 @@ func main() {
 		os.Exit(0)
 	}
 
+	checker := menubar.IdentityChecker{Inspect: inspectDarwinSession}
 	lang := cli.CurrentLanguage()
+	// Preflight #1: reject headless, root (UID/EUID 0), or mismatched session UID BEFORE AppKit init or any IPC.
 	sessionActive, exitCode := menubar.PreflightGUIEnvironment(
 		context.Background(),
-		darwinGUIEnvChecker{},
+		checker,
 		os.Stderr,
 		lang,
 	)
@@ -163,12 +210,14 @@ func main() {
 		CallTimeout:   menubar.DefaultCallTimeout,
 		InitialActive: sessionActive,
 		LangFn:        cli.CurrentLanguage,
-		OnUpdate:      pushViewModelToAppKit,
+		OnUpdate:      scheduleAppKitRender,
 	})
 
 	ctrlMu.Lock()
 	appCtrl = ctrl
 	appCtx = ctx
+	appEnvChecker = checker
+	postObserverExit = 0
 	ctrlMu.Unlock()
 
 	sigCh := make(chan os.Signal, 2)
@@ -180,12 +229,19 @@ func main() {
 	}()
 
 	initialJSON, _ := json.Marshal(ctrl.ViewModel())
-	ctrl.Start(ctx)
-
 	initCS := C.CString(string(initialJSON))
+	// menubar_run_app registers NSWorkspace observers first, then invokes goMenuBarDidRegisterObservers()
+	// to re-check active session & start ctrl polling before entering [NSApp run].
 	C.menubar_run_app(initCS)
 	C.free(unsafe.Pointer(initCS))
 
 	cancel()
 	ctrl.Stop()
+
+	ctrlMu.RLock()
+	code := postObserverExit
+	ctrlMu.RUnlock()
+	if code != 0 {
+		os.Exit(code)
+	}
 }

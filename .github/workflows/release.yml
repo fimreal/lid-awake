@@ -195,66 +195,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           build_mode="$(tr -d '\r\n' < dist/BUILD_MODE)"
-          prev_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
-          {
-            echo "## 构建方式"
-            case "${build_mode}" in
-              macos-native)
-                echo "- **构建方式**：macOS 原生构建（\`macos-14\` arm64，\`CGO_ENABLED=1\`，\`MACOSX_DEPLOYMENT_TARGET=12.0\`）"
-                echo "- **功能说明**：已编入 cgo 主路径，合盖锁屏优先使用 \`SACLockScreenImmediate\`（失败仍自动回退 \`pmset displaysleepnow\`），合盖与电源事件启用 IOKit 实时监听；同时附带独立可选的 macOS 菜单栏 GUI 客户端 \`LidAwake_${TAG}_darwin_arm64.zip\`（内含 \`Lid Awake.app\`，\`LSUIElement=true\`）。"
-                ;;
-              ubuntu-fallback)
-                echo "- **构建方式**：Ubuntu 交叉编译（\`ubuntu-24.04\` fallback，\`CGO_ENABLED=0\`）"
-                echo "- **降级说明**：本次为 Ubuntu fallback 构建，不含菜单栏 GUI 产物（缺少 macOS AppKit SDK）；合盖锁屏自动回退至 \`pmset displaysleepnow\`（建议在「系统设置 → 锁定屏幕」将密码锁定设为**立即**），合盖与电源事件监听由定时轮询兜底；核心 \`pmset -a disablesleep 1/0\` 防睡保活、租约管理、低电量护栏、纯命令 \`notifyutil\` 温度护栏与 \`displaysleep\` 控屏能力保持完整可用。"
-                ;;
-              *)
-                echo "Unexpected build mode: ${build_mode}" >&2
-                exit 1
-                ;;
-            esac
-            echo
-            echo "## 变更"
-            if [ -n "${prev_tag}" ]; then
-              echo "From ${prev_tag} to ${TAG}:"
-              git log --no-merges --pretty='- %h %s' "${prev_tag}..${TAG}"
-            else
-              git log --no-merges --pretty='- %h %s' -n 20 "${TAG}"
-            fi
-            echo
-            echo "## 安装与校验"
-            echo '```sh'
-            echo "ASSET=\"lid-awake_${TAG}_darwin_arm64.tar.gz\"   # 下载菜单栏 GUI 时改为 LidAwake_${TAG}_darwin_arm64.zip"
-            echo 'ENTRY="$(awk -v f="${ASSET}" '\''$2 == f || $2 == "*" f { print }'\'' SHA256SUMS)" && \'
-            echo '  test "$(printf '\''%s\n'\'' "${ENTRY}" | grep -c .)" -eq 1 && \'
-            echo '  printf '\''%s\n'\'' "${ENTRY}" | shasum -a 256 -c -'
-            echo "mkdir -p lid-awake && tar -xzf \"lid-awake_${TAG}_darwin_arm64.tar.gz\" -C lid-awake"
-            echo "cd lid-awake"
-            echo "./lid-awake version"
-            echo '```'
-            if [ "${build_mode}" = "macos-native" ]; then
-              echo
-              echo "可选菜单栏 GUI（\`Lid Awake.app\`）：完成上方 \`LidAwake_${TAG}_darwin_arm64.zip\` 单条目校验后解压并移入 \`/Applications\`："
-              echo '```sh'
-              echo "ditto -x -k \"LidAwake_${TAG}_darwin_arm64.zip\" ./gui-release"
-              echo 'xattr -dr com.apple.quarantine "./gui-release/Lid Awake.app"'
-              echo '```'
-            fi
-            echo
-            echo "## Homebrew formula synchronization"
-            echo "Update \`Formula/lid-awake.rb\` in both this repository and \`fimreal/homebrew-tap\` after the release assets are published:"
-            echo "- \`version\`: \`${TAG#v}\`"
-            echo "- \`url\`: \`https://github.com/fimreal/lid-awake/releases/download/${TAG}/lid-awake_${TAG}_darwin_arm64.tar.gz\`"
-            echo "- \`sha256\`: copy the 64-char hex digest for \`lid-awake_${TAG}_darwin_arm64.tar.gz\` from \`SHA256SUMS\`"
-            echo
-            echo "## 签名说明"
-            echo "本构建未做 Apple Developer ID 签名与公证（仅含 ad-hoc 签名），首次运行需右键打开，或在终端执行："
-            echo '```sh'
-            echo 'xattr -d com.apple.quarantine ./lid-awake'
-            if [ "${build_mode}" = "macos-native" ]; then
-              echo 'xattr -dr com.apple.quarantine "Lid Awake.app"'
-            fi
-            echo '```'
-          } > RELEASE_NOTES.md
+          bash scripts/generate-release-notes.sh \
+            --tag "${TAG}" \
+            --build-mode "${build_mode}" \
+            --out RELEASE_NOTES.md
           cat RELEASE_NOTES.md
 
       - name: Create GitHub Release
