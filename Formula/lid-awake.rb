@@ -1,9 +1,9 @@
 class LidAwake < Formula
   desc "Keep a Mac awake when the lid is closed"
   homepage "https://github.com/fimreal/lid-awake"
-  url "https://github.com/fimreal/lid-awake/releases/download/v0.1.6/lid-awake_v0.1.6_darwin_arm64.tar.gz"
-  version "0.1.6"
-  sha256 "47a75653395ef77e06fe9d192867890a95949a1826fab8c7276fa9eb1790d5f5"
+  url "https://github.com/fimreal/lid-awake/releases/download/v0.1.7/lid-awake_v0.1.7_darwin_arm64.tar.gz"
+  version "0.1.7"
+  sha256 "4738b9c6b96aa860f497f2e29b45318f1b9a3e3860cb34ed667ae6564e8751d7"
 
   depends_on :macos
   depends_on arch: :arm64
