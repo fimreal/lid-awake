@@ -180,6 +180,47 @@ type cliCatalog struct {
 	ThermalOffUnknown        string
 	ThermalOffFmt            string
 
+	// Concise default status text (zero parenthetical explanatory/diagnostic details)
+	StatusReasonConciseDaemonStopped   string
+	StatusReasonConciseThermalHigh     string
+	StatusReasonConciseThermalLocked   string
+	StatusReasonConciseOnBattery        string
+	StatusReasonConcisePowerUnknown     string
+	StatusNextConcisePowerUnknown       string
+	StatusReasonConciseLowBatteryFmt    string
+	StatusReasonConciseLowBatteryPaused string
+	StatusReasonConciseExpired         string
+	StatusReasonConciseDriftRecovered  string
+	StatusReasonConciseDriftFailed     string
+	StatusStateNotLoadedConcise        string
+	StatusSummaryConciseFmt            string
+	PolicyConciseAC                    string
+	PolicyConciseBatt                  string
+	PolicyConciseEnabledFmt            string
+	PolicyConciseDisabled              string
+	PolicyConciseTimedFmt              string
+	PersistentPolicyConciseEnabledFmt  string
+	PersistentPolicyConciseDisabled    string
+	PersistentPolicyConciseTimedFmt    string
+	LeasePowerAC                       string
+	LeasePowerBattery                  string
+	DisplaySleepConciseDisabled        string
+	DisplaySleepConciseSkippedExternal string
+	DisplaySleepConciseError           string
+	DisplaySleepConciseDriftRecovered  string
+	LockConciseDisabled                string
+	LockConciseSkippedExternal         string
+	LockConciseFallbackDelay           string
+	LockConciseFallbackDisplayOnly     string
+	LockConciseFallbackUnknownPolicy   string
+	LockConciseFailed                  string
+	StatusLeasesConciseFmt             string
+	ThermalConciseLocked               string
+	ThermalConciseUnknown              string
+	ThermalConciseOffUnknown           string
+	ThermalConciseOffHigh              string
+	ThermalConciseHigh                 string
+
 	// Lease list / stop
 	ErrLeaseUnknownSubcmdFmt    string
 	ErrLeaseListUnsupportedArg  string
@@ -491,6 +532,46 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "温度保护：已关闭（当前热压力：unknown，读取失败已安全降级；护栏已关闭）",
 		ThermalOffFmt:            "温度保护：已关闭（当前热压力：%s；护栏已关闭，不告警不阻断）",
 
+		StatusReasonConciseDaemonStopped:   "原因：后台服务未运行\n",
+		StatusReasonConciseThermalHigh:     "原因：热压力过高，已触发温度保护并锁定关闭\n",
+		StatusReasonConciseThermalLocked:   "原因：已触发温度保护并锁定关闭，不自动恢复\n",
+		StatusReasonConciseOnBattery:        "原因：当前电池供电，策略为仅接电源\n",
+		StatusReasonConcisePowerUnknown:     "原因：无法确认供电状态，暂时停止防睡\n",
+		StatusNextConcisePowerUnknown:       "下一步：检查电源状态或重新插拔电源后重试\n",
+		StatusReasonConciseLowBatteryFmt:    "原因：电量 %d%%，低于下限 %d%%\n",
+		StatusReasonConciseLowBatteryPaused: "原因：低电量保护暂停，等待充电恢复\n",
+		StatusReasonConciseExpired:         "原因：定时防睡已到期\n",
+		StatusReasonConciseDriftRecovered:  "原因：检测到系统睡眠设置发生外部漂移，已自动重新施加\n",
+		StatusReasonConciseDriftFailed:     "原因：检测到系统睡眠设置发生外部漂移且重施加失败\n",
+		StatusStateNotLoadedConcise:        "状态文件：用户目录尚未就绪，暂按安全默认运行，登录后自动加载对齐\n",
+		StatusSummaryConciseFmt:            "电源：%s · 电量 %d%% · 盒盖：%s\n",
+		PolicyConciseAC:                    "仅接电源",
+		PolicyConciseBatt:                  "插电及电池供电",
+		PolicyConciseEnabledFmt:            "生效条件：%s",
+		PolicyConciseDisabled:              "生效条件：未开启",
+		PolicyConciseTimedFmt:              "生效条件：%s · 到期：%s · 剩余 %s",
+		PersistentPolicyConciseEnabledFmt:  "持久策略：%s",
+		PersistentPolicyConciseDisabled:    "持久策略：未开启",
+		PersistentPolicyConciseTimedFmt:    "持久策略：%s · 到期：%s · 剩余 %s",
+		LeasePowerAC:                       "仅接电源",
+		LeasePowerBattery:                  "允许电池供电",
+		DisplaySleepConciseDisabled:        "合盖熄屏：不主动熄灭",
+		DisplaySleepConciseSkippedExternal: "合盖熄屏：已跳过 · 检测到外接显示器",
+		DisplaySleepConciseError:           "合盖熄屏：异常 · 显示睡眠设置失败",
+		DisplaySleepConciseDriftRecovered:  "合盖熄屏：检测到外部漂移，已自动自愈",
+		LockConciseDisabled:                "合盖锁屏：已关闭",
+		LockConciseSkippedExternal:         "合盖锁屏：已跳过 · 检测到外接显示器",
+		LockConciseFallbackDelay:           "合盖锁屏：警告 · 已回退熄屏锁屏，系统锁屏存在延迟",
+		LockConciseFallbackDisplayOnly:     "合盖锁屏：警告 · 系统锁屏已关闭，仅熄屏未锁屏",
+		LockConciseFallbackUnknownPolicy:   "合盖锁屏：警告 · 已回退熄屏，无法确认系统锁屏策略",
+		LockConciseFailed:                  "合盖锁屏：失败 · 合盖锁屏触发失败",
+		StatusLeasesConciseFmt:             "保活任务：%d 个 · %s · %s\n",
+		ThermalConciseLocked:               "温度保护：已触发并锁定",
+		ThermalConciseUnknown:              "温度保护：热压力读取失败，已安全降级",
+		ThermalConciseOffUnknown:           "温度保护：已关闭 · 热压力读取失败",
+		ThermalConciseOffHigh:              "温度保护：已关闭 · 当前热压力过高",
+		ThermalConciseHigh:                 "温度保护：当前热压力过高",
+
 		ErrLeaseUnknownSubcmdFmt:   "参数错误：未知 lease 子命令 %q（仅支持 list / stop）。运行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "参数错误：lease list 不支持参数 %q。\n",
 		ErrLeaseListFailedPrefix:   "查询活跃租约失败",
@@ -795,6 +876,46 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalEnabledFmt:        "溫度保護：已啟用（目前熱壓力：%s；trapping 及以上自動關閉並鎖定）",
 		ThermalOffUnknown:        "溫度保護：已關閉（目前熱壓力：unknown，讀取失敗已安全降級；護欄已關閉）",
 		ThermalOffFmt:            "溫度保護：已關閉（目前熱壓力：%s；護欄已關閉，不告警不阻斷）",
+
+		StatusReasonConciseDaemonStopped:   "原因：背景服務未執行\n",
+		StatusReasonConciseThermalHigh:     "原因：熱壓力過高，已觸發溫度保護並鎖定關閉\n",
+		StatusReasonConciseThermalLocked:   "原因：已觸發溫度保護並鎖定關閉，不自動恢復\n",
+		StatusReasonConciseOnBattery:        "原因：目前電池供電，策略為僅接電源\n",
+		StatusReasonConcisePowerUnknown:     "原因：無法確認供電狀態，暫時停止防睡\n",
+		StatusNextConcisePowerUnknown:       "下一步：檢查電源狀態或重新插拔電源後重試\n",
+		StatusReasonConciseLowBatteryFmt:    "原因：電量 %d%%，低於下限 %d%%\n",
+		StatusReasonConciseLowBatteryPaused: "原因：低電量保護暫停，等待充電恢復\n",
+		StatusReasonConciseExpired:         "原因：定時防睡已到期\n",
+		StatusReasonConciseDriftRecovered:  "原因：偵測到系統睡眠設定發生外部漂移，已自動重新套用\n",
+		StatusReasonConciseDriftFailed:     "原因：偵測到系統睡眠設定發生外部漂移且重新套用失敗\n",
+		StatusStateNotLoadedConcise:        "狀態檔：使用者家目錄尚未就緒，暫按安全預設執行，登入後自動載入對齊\n",
+		StatusSummaryConciseFmt:            "電源：%s · 電量 %d%% · 盒蓋：%s\n",
+		PolicyConciseAC:                    "僅接電源",
+		PolicyConciseBatt:                  "插電及電池供電",
+		PolicyConciseEnabledFmt:            "生效條件：%s",
+		PolicyConciseDisabled:              "生效條件：未開啟",
+		PolicyConciseTimedFmt:              "生效條件：%s · 到期：%s · 剩餘 %s",
+		PersistentPolicyConciseEnabledFmt:  "持久策略：%s",
+		PersistentPolicyConciseDisabled:    "持久策略：未開啟",
+		PersistentPolicyConciseTimedFmt:    "持久策略：%s · 到期：%s · 剩餘 %s",
+		LeasePowerAC:                       "僅接電源",
+		LeasePowerBattery:                  "允許電池供電",
+		DisplaySleepConciseDisabled:        "合蓋熄屏：不主動熄滅",
+		DisplaySleepConciseSkippedExternal: "合蓋熄屏：已略過 · 偵測到外接顯示器",
+		DisplaySleepConciseError:           "合蓋熄屏：異常 · 顯示器睡眠設定失敗",
+		DisplaySleepConciseDriftRecovered:  "合蓋熄屏：偵測到外部漂移，已自動自癒",
+		LockConciseDisabled:                "合蓋鎖屏：已關閉",
+		LockConciseSkippedExternal:         "合蓋鎖屏：已略過 · 偵測到外接顯示器",
+		LockConciseFallbackDelay:           "合蓋鎖屏：警告 · 已回退熄屏鎖屏，系統鎖屏存在延遲",
+		LockConciseFallbackDisplayOnly:     "合蓋鎖屏：警告 · 系統鎖屏已關閉，僅熄屏未鎖屏",
+		LockConciseFallbackUnknownPolicy:   "合蓋鎖屏：警告 · 已回退熄屏，無法確認系統鎖屏策略",
+		LockConciseFailed:                  "合蓋鎖屏：失敗 · 合蓋鎖屏觸發失敗",
+		StatusLeasesConciseFmt:             "保活任務：%d 個 · %s · %s\n",
+		ThermalConciseLocked:               "溫度保護：已觸發並鎖定",
+		ThermalConciseUnknown:              "溫度保護：熱壓力讀取失敗，已安全降級",
+		ThermalConciseOffUnknown:           "溫度保護：已關閉 · 熱壓力讀取失敗",
+		ThermalConciseOffHigh:              "溫度保護：已關閉 · 目前熱壓力過高",
+		ThermalConciseHigh:                 "溫度保護：目前熱壓力過高",
 
 		ErrLeaseUnknownSubcmdFmt:   "參數錯誤：未知 lease 子命令 %q（僅支援 list / stop）。執行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "參數錯誤：lease list 不支援參數 %q。\n",
@@ -1101,6 +1222,46 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "Thermal protection: off (current thermal pressure: unknown, read failed and safely degraded; guardrail disabled)",
 		ThermalOffFmt:            "Thermal protection: off (current thermal pressure: %s; guardrail disabled, no warnings or blocking)",
 
+		StatusReasonConciseDaemonStopped:   "Reason: background daemon is not running\n",
+		StatusReasonConciseThermalHigh:     "Reason: thermal pressure is too high; thermal protection triggered and locked off\n",
+		StatusReasonConciseThermalLocked:   "Reason: thermal protection triggered and remains locked off with no auto-recovery\n",
+		StatusReasonConciseOnBattery:        "Reason: currently on battery power with AC-only policy\n",
+		StatusReasonConcisePowerUnknown:     "Reason: unable to determine power source, keep-awake paused\n",
+		StatusNextConcisePowerUnknown:       "Next step: check power status or reconnect power and retry\n",
+		StatusReasonConciseLowBatteryFmt:    "Reason: battery at %d%%, below threshold %d%%\n",
+		StatusReasonConciseLowBatteryPaused: "Reason: paused by low battery protection, waiting to recharge\n",
+		StatusReasonConciseExpired:         "Reason: timed keep-awake policy expired\n",
+		StatusReasonConciseDriftRecovered:  "Reason: detected external sleep setting drift and reapplied automatically\n",
+		StatusReasonConciseDriftFailed:     "Reason: detected external sleep setting drift and failed to reapply\n",
+		StatusStateNotLoadedConcise:        "State file: user home directory not yet ready; running with safe defaults until login\n",
+		StatusSummaryConciseFmt:            "Power: %s · Battery: %d%% · Lid: %s\n",
+		PolicyConciseAC:                    "AC power only",
+		PolicyConciseBatt:                  "AC and battery power",
+		PolicyConciseEnabledFmt:            "Policy: %s",
+		PolicyConciseDisabled:              "Policy: disabled",
+		PolicyConciseTimedFmt:              "Policy: %s · Expires: %s · %s remaining",
+		PersistentPolicyConciseEnabledFmt:  "Persistent policy: %s",
+		PersistentPolicyConciseDisabled:    "Persistent policy: disabled",
+		PersistentPolicyConciseTimedFmt:    "Persistent policy: %s · Expires: %s · %s remaining",
+		LeasePowerAC:                       "AC power only",
+		LeasePowerBattery:                  "battery allowed",
+		DisplaySleepConciseDisabled:        "Lid display sleep: disabled",
+		DisplaySleepConciseSkippedExternal: "Lid display sleep: skipped · external display connected",
+		DisplaySleepConciseError:           "Lid display sleep: error · failed to update display sleep",
+		DisplaySleepConciseDriftRecovered:  "Lid display sleep: drift detected and self-healed",
+		LockConciseDisabled:                "Lid screen lock: off",
+		LockConciseSkippedExternal:         "Lid screen lock: skipped · external display connected",
+		LockConciseFallbackDelay:           "Lid screen lock: warning · fell back to display sleep with lock delay",
+		LockConciseFallbackDisplayOnly:     "Lid screen lock: warning · system screen lock is off, display dimmed without lock",
+		LockConciseFallbackUnknownPolicy:   "Lid screen lock: warning · fell back to display sleep, screen lock policy unconfirmed",
+		LockConciseFailed:                  "Lid screen lock: failed · unable to trigger screen lock",
+		StatusLeasesConciseFmt:             "Active leases: %d · %s · %s\n",
+		ThermalConciseLocked:               "Thermal protection: triggered and locked",
+		ThermalConciseUnknown:              "Thermal protection: thermal pressure read failed, degraded",
+		ThermalConciseOffUnknown:           "Thermal protection: off · thermal pressure read failed",
+		ThermalConciseOffHigh:              "Thermal protection: off · high thermal pressure",
+		ThermalConciseHigh:                 "Thermal protection: high thermal pressure",
+
 		ErrLeaseUnknownSubcmdFmt:   "Invalid argument: unknown lease subcommand %q (only list / stop supported). Run \"lid-awake lease --help\" for usage.\n",
 		ErrLeaseListUnsupportedArg: "Invalid argument: lease list does not support %q.\n",
 		ErrLeaseListFailedPrefix:   "Failed to list active leases",
@@ -1406,6 +1567,46 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "温度保護: 無効（現在の熱負荷: unknown、読み取り失敗により安全フォールバック中、ガードレール無効）",
 		ThermalOffFmt:            "温度保護: 無効（現在の熱負荷: %s、ガードレール無効、警告・強制停止なし）",
 
+		StatusReasonConciseDaemonStopped:   "理由: バックグラウンドサービスが停止中です\n",
+		StatusReasonConciseThermalHigh:     "理由: 熱負荷が高すぎるため温度保護が作動してロック無効化されました\n",
+		StatusReasonConciseThermalLocked:   "理由: 温度保護が作動しロック無効化が継続しています、自動再開しません\n",
+		StatusReasonConciseOnBattery:        "理由: 現在バッテリー駆動で、ポリシーは AC 電源のみです\n",
+		StatusReasonConcisePowerUnknown:     "理由: 電源状態を確認できないためスリープ防止を一時停止しています\n",
+		StatusNextConcisePowerUnknown:       "次の手順: 電源状態を確認するか電源を再接続して再試行してください\n",
+		StatusReasonConciseLowBatteryFmt:    "理由: バッテリー残量 %d%% が下限 %d%% を下回っています\n",
+		StatusReasonConciseLowBatteryPaused: "理由: 低バッテリー保護で一時停止中、充電回復を待機しています\n",
+		StatusReasonConciseExpired:         "理由: 期限付きスリープ防止の有効期限が切れました\n",
+		StatusReasonConciseDriftRecovered:  "理由: 外部からのスリープ設定変更を検知し自動再適用しました\n",
+		StatusReasonConciseDriftFailed:     "理由: 外部からのスリープ設定変更を検知しましたが再適用に失敗しました\n",
+		StatusStateNotLoadedConcise:        "状態ファイル: ユーザーホームが未準備のため安全既定値で稼働中、ログイン後に自動同期\n",
+		StatusSummaryConciseFmt:            "電源: %s · バッテリー: %d%% · 蓋: %s\n",
+		PolicyConciseAC:                    "AC 電源のみ",
+		PolicyConciseBatt:                  "AC 電源・バッテリー駆動の両方",
+		PolicyConciseEnabledFmt:            "適用条件: %s",
+		PolicyConciseDisabled:              "適用条件: 無効",
+		PolicyConciseTimedFmt:              "適用条件: %s · 期限: %s · 残り %s",
+		PersistentPolicyConciseEnabledFmt:  "永続ポリシー: %s",
+		PersistentPolicyConciseDisabled:    "永続ポリシー: 無効",
+		PersistentPolicyConciseTimedFmt:    "永続ポリシー: %s · 期限: %s · 残り %s",
+		LeasePowerAC:                       "AC 電源のみ",
+		LeasePowerBattery:                  "バッテリー駆動可",
+		DisplaySleepConciseDisabled:        "蓋閉じ画面消灯: 制御しない",
+		DisplaySleepConciseSkippedExternal: "蓋閉じ画面消灯: スキップ · 外部ディスプレイ接続中",
+		DisplaySleepConciseError:           "蓋閉じ画面消灯: 異常 · 画面スリープ設定の更新に失敗しました",
+		DisplaySleepConciseDriftRecovered:  "蓋閉じ画面消灯: ドリフト検知後に自動修復済み",
+		LockConciseDisabled:                "蓋閉じ画面ロック: オフ",
+		LockConciseSkippedExternal:         "蓋閉じ画面ロック: スキップ · 外部ディスプレイ接続中",
+		LockConciseFallbackDelay:           "蓋閉じ画面ロック: 警告 · 画面消灯へフォールバック済み、システムロックに遅延あり",
+		LockConciseFallbackDisplayOnly:     "蓋閉じ画面ロック: 警告 · システムロックがオフのため画面消灯のみで未ロック",
+		LockConciseFallbackUnknownPolicy:   "蓋閉じ画面ロック: 警告 · 画面消灯へフォールバック済み、システムロック設定を確認できません",
+		LockConciseFailed:                  "蓋閉じ画面ロック: 失敗 · 蓋閉じ時の画面ロックに失敗しました",
+		StatusLeasesConciseFmt:             "実行中リース: %d 件 · %s · %s\n",
+		ThermalConciseLocked:               "温度保護: 作動・ロック中",
+		ThermalConciseUnknown:              "温度保護: 熱負荷の読み取り失敗、安全フォールバック中",
+		ThermalConciseOffUnknown:           "温度保護: 無効 · 熱負荷の読み取り失敗",
+		ThermalConciseOffHigh:              "温度保護: 無効 · 熱負荷が高すぎます",
+		ThermalConciseHigh:                 "温度保護: 熱負荷が高すぎます",
+
 		ErrLeaseUnknownSubcmdFmt:   "引数エラー: 不明な lease サブコマンド %q（list / stop のみ対応）。lid-awake lease --help を確認してください。\n",
 		ErrLeaseListUnsupportedArg: "引数エラー: lease list は %q に対応していません。\n",
 		ErrLeaseListFailedPrefix:   "実行中リースの取得に失敗しました",
@@ -1710,6 +1911,46 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalEnabledFmt:        "온도 보호: 활성화됨 (현재 발열 압력: %s; trapping 이상에서 자동 해제 및 잠금)",
 		ThermalOffUnknown:        "온도 보호: 꺼짐 (현재 발열 압력: unknown, 읽기 실패로 안전 폴백됨; 가드레일 꺼짐)",
 		ThermalOffFmt:            "온도 보호: 꺼짐 (현재 발열 압력: %s; 가드레일 꺼짐, 경고·차단 없음)",
+
+		StatusReasonConciseDaemonStopped:   "원인: 백그라운드 서비스가 실행 중이 아닙니다\n",
+		StatusReasonConciseThermalHigh:     "원인: 발열 압력이 너무 높아 온도 보호가 작동해 잠금 비활성화되었습니다\n",
+		StatusReasonConciseThermalLocked:   "원인: 온도 보호가 작동해 잠금 비활성화 상태이며 자동 복구되지 않습니다\n",
+		StatusReasonConciseOnBattery:        "원인: 현재 배터리 구동 중이며 정책이 AC 전원 전용입니다\n",
+		StatusReasonConcisePowerUnknown:     "원인: 전원 상태를 확인할 수 없어 잠자기 방지를 일시 중지했습니다\n",
+		StatusNextConcisePowerUnknown:       "다음 단계: 전원 상태를 확인하거나 전원을 다시 연결한 뒤 재시도하세요\n",
+		StatusReasonConciseLowBatteryFmt:    "원인: 배터리 잔량 %d%% 가 하한 %d%% 미만입니다\n",
+		StatusReasonConciseLowBatteryPaused: "원인: 저배터리 보호로 일시 중지됨, 충전 복구 대기 중\n",
+		StatusReasonConciseExpired:         "원인: 시간 제한 잠자기 방지 정책이 만료되었습니다\n",
+		StatusReasonConciseDriftRecovered:  "원인: 외부 잠자기 설정 변경을 감지해 자동 재적용했습니다\n",
+		StatusReasonConciseDriftFailed:     "원인: 외부 잠자기 설정 변경을 감지했으나 재적용에 실패했습니다\n",
+		StatusStateNotLoadedConcise:        "상태 파일: 사용자 홈 디렉터리가 아직 준비되지 않아 안전 기본값으로 실행 중, 로그인 후 자동 동기화\n",
+		StatusSummaryConciseFmt:            "전원: %s · 배터리: %d%% · 덮개: %s\n",
+		PolicyConciseAC:                    "AC 전원 전용",
+		PolicyConciseBatt:                  "AC 전원 및 배터리 구동 모두",
+		PolicyConciseEnabledFmt:            "적용 조건: %s",
+		PolicyConciseDisabled:              "적용 조건: 비활성",
+		PolicyConciseTimedFmt:              "적용 조건: %s · 만료: %s · 남은 시간 %s",
+		PersistentPolicyConciseEnabledFmt:  "영구 정책: %s",
+		PersistentPolicyConciseDisabled:    "영구 정책: 비활성",
+		PersistentPolicyConciseTimedFmt:    "영구 정책: %s · 만료: %s · 남은 시간 %s",
+		LeasePowerAC:                       "AC 전원 전용",
+		LeasePowerBattery:                  "배터리 허용",
+		DisplaySleepConciseDisabled:        "덮개 화면 끄기: 제어 안 함",
+		DisplaySleepConciseSkippedExternal: "덮개 화면 끄기: 건너뜀 · 외부 디스플레이 연결됨",
+		DisplaySleepConciseError:           "덮개 화면 끄기: 오류 · 디스플레이 잠자기 설정에 실패했습니다",
+		DisplaySleepConciseDriftRecovered:  "덮개 화면 끄기: 드리프트 감지 후 자동 복구됨",
+		LockConciseDisabled:                "덮개 화면 잠금: 꺼짐",
+		LockConciseSkippedExternal:         "덮개 화면 잠금: 건너뜀 · 외부 디스플레이 연결됨",
+		LockConciseFallbackDelay:           "덮개 화면 잠금: 경고 · 화면 끄기로 폴백됨, 시스템 잠금 지연 있음",
+		LockConciseFallbackDisplayOnly:     "덮개 화면 잠금: 경고 · 시스템 잠금이 꺼져 있어 화면만 꺼지고 잠금되지 않음",
+		LockConciseFallbackUnknownPolicy:   "덮개 화면 잠금: 경고 · 화면 끄기로 폴백됨, 시스템 잠금 정책을 확인할 수 없음",
+		LockConciseFailed:                  "덮개 화면 잠금: 실패 · 덮개 닫힘 화면 잠금 실행에 실패했습니다",
+		StatusLeasesConciseFmt:             "활성 리스: %d개 · %s · %s\n",
+		ThermalConciseLocked:               "온도 보호: 작동 및 잠금됨",
+		ThermalConciseUnknown:              "온도 보호: 발열 압력 읽기 실패, 안전 폴백 중",
+		ThermalConciseOffUnknown:           "온도 보호: 꺼짐 · 발열 압력 읽기 실패",
+		ThermalConciseOffHigh:              "온도 보호: 꺼짐 · 발열 압력 과다",
+		ThermalConciseHigh:                 "온도 보호: 발열 압력 과다",
 
 		ErrLeaseUnknownSubcmdFmt:   "인수 오류: 알 수 없는 lease 하위 명령 %q (list / stop 만 지원). lid-awake lease --help 를 확인하세요.\n",
 		ErrLeaseListUnsupportedArg: "인수 오류: lease list 는 %q 을(를) 지원하지 않습니다.\n",
