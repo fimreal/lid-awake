@@ -71,6 +71,38 @@ func (a *App) cmdCompletion(args []string) int {
 
 const bashCompletionScript = `# bash completion for lid-awake (static, no runtime probes)
 
+_lid_awake_complete_flag_eq() {
+  local flag="$1"
+  local values="$2"
+  local cur="$3"
+  local val="${cur#"${flag}="}"
+  if [[ "$COMP_WORDBREAKS" == *=* ]]; then
+    COMPREPLY=( $(compgen -W "$values" -- "$val") )
+  else
+    COMPREPLY=( $(compgen -P "${flag}=" -W "$values" -- "$val") )
+  fi
+}
+
+_lid_awake_complete_files() {
+  local cur="$1"
+  if compopt -o default 2>/dev/null; then
+    COMPREPLY=()
+    return 0
+  fi
+  local item escaped
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    if [[ -d "$item" ]]; then
+      printf -v escaped '%q/' "$item"
+    else
+      printf -v escaped '%q' "$item"
+    fi
+    COMPREPLY+=("$escaped")
+  done <<EOF
+$(compgen -f -- "$cur")
+EOF
+}
+
 _lid_awake() {
   local cur prev cmd subcmd i dd_idx
   local commands="enable disable run lease status config install uninstall completion version upgrade help"
@@ -97,14 +129,26 @@ _lid_awake() {
     enable)
       case "$cur" in
         --on=*)
-          COMPREPLY=( $(compgen -P "--on=" -W "ac battery" -- "${cur#--on=}") )
+          _lid_awake_complete_flag_eq "--on" "ac battery" "$cur"
           return 0
           ;;
         --for=*)
-          COMPREPLY=( $(compgen -P "--for=" -W "30m 1h 2h 4h" -- "${cur#--for=}") )
+          _lid_awake_complete_flag_eq "--for" "30m 1h 2h 4h" "$cur"
           return 0
           ;;
       esac
+      if [[ "$cur" == "=" ]]; then
+        case "$prev" in
+          --on)
+            COMPREPLY=( $(compgen -W "ac battery" -- "") )
+            return 0
+            ;;
+          --for)
+            COMPREPLY=( $(compgen -W "30m 1h 2h 4h" -- "") )
+            return 0
+            ;;
+        esac
+      fi
       if [[ "$prev" == "=" && $COMP_CWORD -ge 3 ]]; then
         prev="${COMP_WORDS[COMP_CWORD-2]}"
       fi
@@ -138,29 +182,46 @@ _lid_awake() {
       if (( dd_idx >= 0 )); then
         if (( COMP_CWORD == dd_idx + 1 )); then
           if [[ "$cur" == */* ]]; then
-            COMPREPLY=( $(compgen -f -- "$cur") )
+            _lid_awake_complete_files "$cur"
           else
+            local IFS=$'\n'
             COMPREPLY=( $(compgen -c -- "$cur") )
           fi
         else
-          COMPREPLY=( $(compgen -f -- "$cur") )
+          _lid_awake_complete_files "$cur"
         fi
         return 0
       fi
       case "$cur" in
         --on=*)
-          COMPREPLY=( $(compgen -P "--on=" -W "ac battery" -- "${cur#--on=}") )
+          _lid_awake_complete_flag_eq "--on" "ac battery" "$cur"
           return 0
           ;;
         --display-sleep=*)
-          COMPREPLY=( $(compgen -P "--display-sleep=" -W "0 1 2 5 10" -- "${cur#--display-sleep=}") )
+          _lid_awake_complete_flag_eq "--display-sleep" "0 1 2 5 10" "$cur"
           return 0
           ;;
         --lock-on-lid-close=*)
-          COMPREPLY=( $(compgen -P "--lock-on-lid-close=" -W "on off" -- "${cur#--lock-on-lid-close=}") )
+          _lid_awake_complete_flag_eq "--lock-on-lid-close" "on off" "$cur"
           return 0
           ;;
       esac
+      if [[ "$cur" == "=" ]]; then
+        case "$prev" in
+          --on)
+            COMPREPLY=( $(compgen -W "ac battery" -- "") )
+            return 0
+            ;;
+          --display-sleep)
+            COMPREPLY=( $(compgen -W "0 1 2 5 10" -- "") )
+            return 0
+            ;;
+          --lock-on-lid-close)
+            COMPREPLY=( $(compgen -W "on off" -- "") )
+            return 0
+            ;;
+        esac
+      fi
       if [[ "$prev" == "=" && $COMP_CWORD -ge 3 ]]; then
         prev="${COMP_WORDS[COMP_CWORD-2]}"
       fi
@@ -553,6 +614,33 @@ function __lid_awake_run_after_dd
   contains -- -- $tokens[3..-1]
 end
 
+function __lid_awake_run_cmd_pos
+  set -l tokens (__lid_awake_tokens)
+  if test (count $tokens) -lt 3; or test "$tokens[2]" != "run"
+    return 1
+  end
+  set -l dd_idx (contains -i -- -- $tokens[3..-1])
+  test -n "$dd_idx"; and test (math "$dd_idx + 2") -eq (count $tokens)
+end
+
+function __lid_awake_complete_run_command
+  set -l cur (commandline -ct)
+  if string match -q '*/*' -- "$cur"; or string match -q -- '-*' "$cur"
+    return
+  end
+  for dir in $PATH
+    if test -d "$dir"
+      for f in "$dir"/*
+        if test -f "$f"; and test -x "$f"
+          string replace -r '.*/' '' -- "$f"
+        end
+      end
+    end
+  end
+  builtin -n
+  functions -n | string match -v '__lid_awake_*'
+end
+
 # Disable file completion everywhere except after lid-awake run --
 complete -c lid-awake -n 'not __lid_awake_run_after_dd' -f
 
@@ -579,12 +667,13 @@ complete -c lid-awake -n '__lid_awake_using_subcommand enable' -s h -l help -d '
 # disable
 complete -c lid-awake -n '__lid_awake_using_subcommand disable' -s h -l help -d 'Show help information'
 
-# run (only before --; after -- defer to default completion)
+# run (only before --; after -- complete command names at first word and keep file completion)
 complete -c lid-awake -n '__lid_awake_run_before_dd' -l detach -d 'Run in background detached from terminal'
 complete -c lid-awake -n '__lid_awake_run_before_dd' -l on -x -a 'ac battery' -d 'Power source condition for this lease'
 complete -c lid-awake -n '__lid_awake_run_before_dd' -l display-sleep -x -a '0 1 2 5 10' -d 'Lid-closed display sleep timeout in minutes'
 complete -c lid-awake -n '__lid_awake_run_before_dd' -l lock-on-lid-close -x -a 'on off' -d 'Automatically lock screen on lid close for this lease'
 complete -c lid-awake -n '__lid_awake_run_before_dd' -s h -l help -d 'Show help information'
+complete -c lid-awake -n '__lid_awake_run_cmd_pos' -a '(__lid_awake_complete_run_command)'
 
 # lease
 complete -c lid-awake -n '__lid_awake_using_subcommand_exact lease' -a list -d 'List active run keep-awake leases'

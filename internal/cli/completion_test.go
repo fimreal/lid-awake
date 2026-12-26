@@ -162,6 +162,8 @@ func TestCompletionScriptsCoverageAndSecurity(t *testing.T) {
 		"complete -c lid-awake",
 		"__lid_awake_run_before_dd",
 		"__lid_awake_run_after_dd",
+		"__lid_awake_run_cmd_pos",
+		"__lid_awake_complete_run_command",
 		"-l on -x -a 'ac battery'",
 		"-l for -x -a '30m 1h 2h 4h'",
 		"-l detach",
@@ -314,6 +316,13 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			t.Fatalf("write fake executable %s: %v", exe, err)
 		}
 	}
+	workDir := filepath.Join(tmpDir, "work")
+	if err := os.MkdirAll(filepath.Join(workDir, "docs"), 0o700); err != nil {
+		t.Fatalf("mkdir work/docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "docs", "My Report.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write spaced file: %v", err)
+	}
 
 	type bashCase struct {
 		name      string
@@ -358,23 +367,23 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			wantExact: true,
 		},
 		{
-			name:      "enable_on_equals_single_token",
+			name:      "enable_on_equals_single_token_default_wordbreaks",
 			words:     []string{"lid-awake", "enable", "--on="},
 			cword:     2,
-			wantAll:   []string{"--on=ac", "--on=battery"},
+			wantAll:   []string{"ac", "battery"},
 			wantExact: true,
 		},
 		{
-			name:      "enable_on_equals_prefix",
+			name:      "enable_on_equals_prefix_default_wordbreaks",
 			words:     []string{"lid-awake", "enable", "--on=ba"},
 			cword:     2,
-			wantAll:   []string{"--on=battery"},
+			wantAll:   []string{"battery"},
 			wantExact: true,
 		},
 		{
-			name:      "enable_on_equals_split_wordbreaks",
-			words:     []string{"lid-awake", "enable", "--on", "=", ""},
-			cword:     4,
+			name:      "enable_on_equals_real_bash5_cur_is_eq",
+			words:     []string{"lid-awake", "enable", "--on", "="},
+			cword:     3,
 			wantAll:   []string{"ac", "battery"},
 			wantExact: true,
 		},
@@ -386,10 +395,17 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			wantExact: true,
 		},
 		{
-			name:      "enable_for_equals",
+			name:      "enable_for_equals_real_bash5_cur_is_eq",
+			words:     []string{"lid-awake", "enable", "--for", "="},
+			cword:     3,
+			wantAll:   []string{"30m", "1h", "2h", "4h"},
+			wantExact: true,
+		},
+		{
+			name:      "enable_for_equals_single_token_default_wordbreaks",
 			words:     []string{"lid-awake", "enable", "--for="},
 			cword:     2,
-			wantAll:   []string{"--for=30m", "--for=1h", "--for=2h", "--for=4h"},
+			wantAll:   []string{"30m", "1h", "2h", "4h"},
 			wantExact: true,
 		},
 		{
@@ -464,17 +480,38 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			wantExact: true,
 		},
 		{
-			name:      "run_on_equals",
-			words:     []string{"lid-awake", "run", "--on="},
-			cword:     2,
-			wantAll:   []string{"--on=ac", "--on=battery"},
+			name:      "run_on_equals_real_bash5_cur_is_eq",
+			words:     []string{"lid-awake", "run", "--on", "="},
+			cword:     3,
+			wantAll:   []string{"ac", "battery"},
 			wantExact: true,
 		},
 		{
-			name:      "run_lock_equals",
+			name:      "run_on_equals_single_token",
+			words:     []string{"lid-awake", "run", "--on="},
+			cword:     2,
+			wantAll:   []string{"ac", "battery"},
+			wantExact: true,
+		},
+		{
+			name:      "run_display_sleep_equals_real_bash5_cur_is_eq",
+			words:     []string{"lid-awake", "run", "--display-sleep", "="},
+			cword:     3,
+			wantAll:   []string{"0", "1", "2", "5", "10"},
+			wantExact: true,
+		},
+		{
+			name:      "run_lock_equals_real_bash5_cur_is_eq",
+			words:     []string{"lid-awake", "run", "--lock-on-lid-close", "="},
+			cword:     3,
+			wantAll:   []string{"on", "off"},
+			wantExact: true,
+		},
+		{
+			name:      "run_lock_equals_single_token",
 			words:     []string{"lid-awake", "run", "--lock-on-lid-close="},
 			cword:     2,
-			wantAll:   []string{"--lock-on-lid-close=on", "--lock-on-lid-close=off"},
+			wantAll:   []string{"on", "off"},
 			wantExact: true,
 		},
 		{
@@ -489,6 +526,14 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			words:    []string{"lid-awake", "run", "--", "-"},
 			cword:    3,
 			wantNone: append(slices.Clone(runFlags), "-h", "--help"),
+		},
+		{
+			name:      "run_after_dashdash_spaced_file_single_arg",
+			words:     []string{"lid-awake", "run", "--", "echo", "docs/My"},
+			cword:     4,
+			wantAll:   []string{`docs/My\ Report.txt`},
+			wantNone:  []string{"docs/My", "Report.txt"},
+			wantExact: true,
 		},
 		{
 			name:     "run_detach_after_dashdash_args_no_lid_awake_flags",
@@ -538,7 +583,7 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 
 	for _, bashBin := range bashBins {
 		t.Run(filepath.Base(bashBin)+"_"+bashBin, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
 			// 1. Syntax check: bash -n
@@ -549,7 +594,9 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			// 2. Build a single bash invocation that sources the script, verifies registration,
 			// and runs every completion case in order.
 			var sb strings.Builder
+			fmt.Fprintf(&sb, "cd %q || exit 1\n", workDir)
 			fmt.Fprintf(&sb, "PATH=%q\n", fakeBin)
+			sb.WriteString("COMP_WORDBREAKS=\" $'\\t\\n\\\"\\'><=;|&(:\"\n")
 			fmt.Fprintf(&sb, "source %q || exit 1\n", scriptPath)
 			sb.WriteString("complete -p lid-awake >/dev/null || exit 1\n")
 			for i, tc := range cases {
@@ -563,6 +610,12 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 				fmt.Fprintf(&sb, "printf '===CASE:%d===\\n'\n", i)
 				sb.WriteString("if (( ${#COMPREPLY[@]} > 0 )); then printf '%s\\n' \"${COMPREPLY[@]}\"; fi\n")
 			}
+
+			// Also verify custom COMP_WORDBREAKS without '=' emits full --on=ac/--on=battery tokens.
+			sb.WriteString("COMP_WORDBREAKS=' '\n")
+			sb.WriteString("COMP_WORDS=( lid-awake enable '--on=' )\nCOMP_CWORD=2\nCOMPREPLY=()\n_lid_awake\n")
+			sb.WriteString("printf '===CASE:999===\\n'\n")
+			sb.WriteString("if (( ${#COMPREPLY[@]} > 0 )); then printf '%s\\n' \"${COMPREPLY[@]}\"; fi\n")
 
 			out, err := exec.CommandContext(ctx, bashBin, "--noprofile", "--norc", "-c", sb.String()).CombinedOutput()
 			if err != nil {
@@ -584,6 +637,18 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 					assertContainsAll(t, tc.name, got, tc.wantAll)
 				}
 				assertContainsNone(t, tc.name, got, tc.wantNone)
+			}
+			gotNoEq := slices.Clone(parsed[999])
+			slices.Sort(gotNoEq)
+			if !slices.Equal(gotNoEq, []string{"--on=ac", "--on=battery"}) {
+				t.Errorf("case no_eq_wordbreak: got %v, want [--on=ac --on=battery]", gotNoEq)
+			}
+
+			// 3. Interactive PTY verification (when python3 is available): verify real readline
+			// tokenization for `enable --on=<Tab><Tab>`, `enable --on=b<Tab>`, `run --on=<Tab><Tab>`,
+			// and `run -- echo docs/My<Tab>` keeping `docs/My Report.txt` as a single argv entry.
+			if pyBin, pyErr := exec.LookPath("python3"); pyErr == nil {
+				verifyBashInteractivePTY(t, ctx, pyBin, bashBin, scriptPath, workDir)
 			}
 		})
 	}
@@ -807,6 +872,13 @@ fi
 			t.Fatalf("write fake executable %s: %v", exe, err)
 		}
 	}
+	workDir := filepath.Join(tmpDir, "work")
+	if err := os.MkdirAll(filepath.Join(workDir, "docs"), 0o700); err != nil {
+		t.Fatalf("mkdir work/docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "docs", "My Report.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write spaced file: %v", err)
+	}
 	outFile := filepath.Join(tmpDir, "out.txt")
 	zcompdump := filepath.Join(tmpDir, "zcompdump")
 	metaFile := filepath.Join(tmpDir, "meta.txt")
@@ -908,6 +980,99 @@ bindkey "^I" _test_complete
 	}
 }
 
+func verifyBashInteractivePTY(t *testing.T, ctx context.Context, pyBin, bashBin, scriptPath, workDir string) {
+	t.Helper()
+	pyScript := `
+import os, pty, select, subprocess, sys, tempfile, time
+
+bash_bin, comp_script, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def run_case(send_bytes):
+    with tempfile.NamedTemporaryFile("w", suffix=".rc", delete=False) as rf:
+        rc_path = rf.name
+        rf.write('PS1="READY> "\n')
+        rf.write('bind "set enable-bracketed-paste off" 2>/dev/null || true\n')
+        rf.write(f'source "{comp_script}"\n')
+        rf.write('lid-awake() { printf "ARGC=%d\\n" "$#"; printf "ARG=[%s]\\n" "$@"; }\n')
+    try:
+        master, slave = pty.openpty()
+        env = os.environ.copy()
+        env["TERM"] = "dumb"
+        proc = subprocess.Popen(
+            [bash_bin, "--rcfile", rc_path, "-i"],
+            stdin=slave, stdout=slave, stderr=slave,
+            cwd=work_dir, env=env, close_fds=True,
+        )
+        os.close(slave)
+        buf = b""
+        def read_until(marker, timeout=3.0):
+            nonlocal buf
+            end = time.time() + timeout
+            while time.time() < end:
+                if marker in buf:
+                    return
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    except OSError:
+                        break
+        read_until(b"READY> ")
+        buf = b""
+        os.write(master, send_bytes)
+        time.sleep(0.35)
+        while True:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if not r:
+                break
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+            except OSError:
+                break
+        os.write(master, b"\x03\nexit\n")
+        try:
+            proc.wait(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        os.close(master)
+        return buf.decode(errors="replace")
+    finally:
+        os.unlink(rc_path)
+
+# 1. enable --on=<Tab><Tab> must show ac and battery without duplicating '='
+out1 = run_case(b"lid-awake enable --on=\t\t")
+assert "ac" in out1 and "battery" in out1, f"enable --on= missing ac/battery: {out1!r}"
+assert "--on==" not in out1 and "--on=--on=" not in out1, f"enable --on= duplicated '=': {out1!r}"
+
+# 2. enable --on=b<Tab><Enter> must execute with exact arg --on=battery
+out2 = run_case(b"lid-awake enable --on=b\t\n")
+assert "ARGC=2" in out2 and "ARG=[--on=battery]" in out2, f"enable --on=b wrong args: {out2!r}"
+
+# 3. run --on=<Tab><Tab> must show ac and battery without duplicating '='
+out3 = run_case(b"lid-awake run --on=\t\t")
+assert "ac" in out3 and "battery" in out3, f"run --on= missing ac/battery: {out3!r}"
+assert "--on==" not in out3 and "--on=--on=" not in out3, f"run --on= duplicated '=': {out3!r}"
+
+# 4. run -- echo docs/My<Tab><Enter> must keep docs/My Report.txt as ONE argument
+out4 = run_case(b"lid-awake run -- echo docs/My\t\n")
+assert "ARGC=4" in out4 and "ARG=[docs/My Report.txt]" in out4, f"run -- spaced path split: {out4!r}"
+`
+	if out, err := exec.CommandContext(ctx, pyBin, "-c", pyScript, bashBin, scriptPath, workDir).CombinedOutput(); err != nil {
+		t.Fatalf("interactive PTY bash test (%s) failed: %v\n%s", bashBin, err, string(out))
+	}
+}
+
 func TestFishCompletionSyntaxWhenAvailable(t *testing.T) {
 	fishBin, err := exec.LookPath("fish")
 	if err != nil {
@@ -915,14 +1080,119 @@ func TestFishCompletionSyntaxWhenAvailable(t *testing.T) {
 		return
 	}
 	script, _ := CompletionScript("fish")
-	scriptPath := filepath.Join(t.TempDir(), "lid-awake.fish")
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "lid-awake.fish")
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		t.Fatalf("write fish script: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	fakeBin := filepath.Join(tmpDir, "fakebin")
+	if err := os.MkdirAll(fakeBin, 0o700); err != nil {
+		t.Fatalf("mkdir fakebin: %v", err)
+	}
+	for _, exe := range []string{"mycmd-alpha", "mycmd-beta"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, exe), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write fake executable %s: %v", exe, err)
+		}
+	}
+	workDir := filepath.Join(tmpDir, "work")
+	if err := os.MkdirAll(filepath.Join(workDir, "docs"), 0o700); err != nil {
+		t.Fatalf("mkdir work/docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "docs", "My Report.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write spaced file: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, fishBin, "-n", scriptPath).CombinedOutput(); err != nil {
 		t.Fatalf("fish -n failed: %v\n%s", err, string(out))
+	}
+
+	// Real fish `complete -C` candidate assertions (including `run --` command & path completion).
+	type fishCase struct {
+		name     string
+		cmdLine  string
+		wantAll  []string
+		wantNone []string
+	}
+	runFlags := []string{"--detach", "--on", "--display-sleep", "--lock-on-lid-close"}
+	cases := []fishCase{
+		{
+			name:     "top_level_commands",
+			cmdLine:  "lid-awake ",
+			wantAll:  []string{"enable", "disable", "run", "lease", "status", "config", "install", "uninstall", "completion", "version", "upgrade", "help"},
+			wantNone: []string{"daemon", "__lock-screen", "reset"},
+		},
+		{
+			name:    "enable_on_values",
+			cmdLine: "lid-awake enable --on ",
+			wantAll: []string{"ac", "battery"},
+		},
+		{
+			name:    "config_set_keys",
+			cmdLine: "lid-awake config set ",
+			wantAll: []string{"min-battery", "display-sleep", "lock-on-lid-close", "thermal-guardrail"},
+		},
+		{
+			name:    "config_set_lock_values",
+			cmdLine: "lid-awake config set lock-on-lid-close ",
+			wantAll: []string{"on", "off"},
+		},
+		{
+			name:     "run_after_dashdash_completes_external_commands",
+			cmdLine:  "lid-awake run -- mycmd-",
+			wantAll:  []string{"mycmd-alpha", "mycmd-beta"},
+			wantNone: append(slices.Clone(runFlags), "-h", "--help"),
+		},
+		{
+			name:     "run_detach_after_dashdash_completes_external_commands",
+			cmdLine:  "lid-awake run --detach -- mycmd-",
+			wantAll:  []string{"mycmd-alpha", "mycmd-beta"},
+			wantNone: append(slices.Clone(runFlags), "-h", "--help"),
+		},
+		{
+			name:     "run_after_dashdash_first_word_completes_paths",
+			cmdLine:  "lid-awake run -- ./docs/My",
+			wantAll:  []string{"./docs/My Report.txt"},
+			wantNone: append(slices.Clone(runFlags), "-h", "--help", "./docs/My", "Report.txt"),
+		},
+		{
+			name:     "run_after_dashdash_dash_prefix_no_lid_awake_flags",
+			cmdLine:  "lid-awake run -- -",
+			wantNone: append(slices.Clone(runFlags), "-h", "--help"),
+		},
+		{
+			name:     "run_after_dashdash_subsequent_word_completes_files",
+			cmdLine:  "lid-awake run -- echo docs/My",
+			wantAll:  []string{"docs/My Report.txt"},
+			wantNone: append(slices.Clone(runFlags), "-h", "--help", "docs/My", "Report.txt"),
+		},
+		{
+			name:     "install_no_idempotent_yet",
+			cmdLine:  "lid-awake install -",
+			wantAll:  []string{"-h", "--help"},
+			wantNone: []string{"--idempotent", "--from-brew"},
+		},
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "cd %q\n", workDir)
+	fmt.Fprintf(&sb, "set -gx PATH %q $PATH\n", fakeBin)
+	fmt.Fprintf(&sb, "source %q\n", scriptPath)
+	for i, tc := range cases {
+		fmt.Fprintf(&sb, "echo '===CASE:%d==='\n", i)
+		fmt.Fprintf(&sb, "for line in (complete -C %q); string replace -r '\\t.*$' '' -- \"$line\"; end\n", tc.cmdLine)
+	}
+
+	out, err := exec.CommandContext(ctx, fishBin, "--no-config", "-c", sb.String()).CombinedOutput()
+	if err != nil {
+		t.Fatalf("fish complete -C harness failed: %v\n%s", err, string(out))
+	}
+	parsed := parseCaseOutput(string(out))
+	for i, tc := range cases {
+		got := parsed[i]
+		assertContainsAll(t, tc.name, got, tc.wantAll)
+		assertContainsNone(t, tc.name, got, tc.wantNone)
 	}
 }
 
