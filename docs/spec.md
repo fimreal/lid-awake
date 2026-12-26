@@ -135,7 +135,7 @@ lid-awake disable
 lid-awake run [--detach] [--on ac|battery] [--display-sleep <0..180>] [--lock-on-lid-close <on|off>] -- <cmd> [args...]
 lid-awake lease list [--json]
 lid-awake lease stop <lease_id>
-lid-awake status [--json]
+lid-awake status [--verbose] [--json]
 lid-awake config get
 lid-awake config set min-battery <pct>
 lid-awake config set display-sleep <minutes>
@@ -402,19 +402,31 @@ lid-awake config <get|set> [key] [value]
 - **并发**：支持同时运行多个 `lid-awake run`（前台与 `--detach` 可任意混跑，且可各自携带不同租约级策略），每个进程持有独立 UDS 连接与独立 lease；多租约冲突按 4.1.2 节合并规则统一求值，所有 lease 均释放且持久策略未生效时才恢复睡眠。
 - **前置错误**：若 daemon 未就绪返回退出码 `3`（不启动子进程）；若 `<cmd>` 不存在、无法启动或日志目录创建失败，先释放 lease 再返回退出码 `1`。
 
-#### 3.3.5 `lid-awake status [--json]`
+#### 3.3.5 `lid-awake status [--verbose] [--json]`
 
 - **作用**：展示当前合盖后是否会睡眠、期望态与系统实际态、护栏状态、合盖熄屏与锁屏的配置值及当前生效状态、以及活跃任务。
-- **文本输出规范（默认）**：
-  - **第一行必须直接回答**：`合盖后：不会睡眠` 或 `合盖后：会睡眠`。
-  - 随后依次展示：
-    - 原因与下一步（仅在策略/租约期望保活但当前会睡眠，或 daemon 未运行、发生漂移时展示；给出可直接复制的下一步命令）
-    - 电源、电量、盒盖与外接屏状态（`AC 供电` / `电池供电`、电量百分比、盒盖开合状态、外接屏连接状态）
-    - 持久策略与生效条件（已开启/未开启、`--on ac` / `--on battery`、电量下限及滞回恢复值、剩余时长与到期时刻）
+- **文本输出模式（默认精简 vs `--verbose` 完整）**：
+  - **第一行必须直接回答**：`合盖后：不会睡眠` 或 `合盖后：会睡眠`（默认与 `--verbose` 一致）。
+  - **默认精简模式（`lid-awake status`）**：仅保留首屏高信号信息，把低频/就绪/空闲细节移出默认篇幅：
+    - **始终展示的核心行**：
+      - 合盖结论（首行：`合盖后：不会睡眠...` / `合盖后：会睡眠`）
+      - 原因与下一步（仅在策略/租约期望保活但当前会睡眠，或 daemon 未运行、发生漂移时展示；给出可直接复制的下一步命令）
+      - 状态文件未就绪提示（仅 FileVault 登录后尚未加载 `state.json` 即 `daemon_running && !state_loaded` 时展示）
+      - 电源、电量、盒盖与外接屏简况（`AC 供电` / `电池供电`、电量百分比、盒盖开合状态、外接屏连接状态）
+      - 持久策略与生效条件（仅 daemon 运行时展示：已开启/未开启、`--on ac` / `--on battery`、电量下限及滞回恢复值、剩余时长与到期时刻、活跃租约电池覆盖提示）
+    - **按条件展示的低频/保护行（默认省略正常就绪/空闲/已关闭细节）**：
+      - **合盖熄屏**（仅 daemon 运行时）：仅在**非就绪或异常**时展示，包括：`state == "error"`、`state == "disabled"`（`display-sleep=0`）、`state == "skipped-external-display"`、`drift_detected == true` 或 `last_error` 非空。正常 `armed`（就绪）、无漂移无错误的正常 `active`（合盖生效中）以及无错误的 `inactive`（首行已明确回答「会睡眠」）不在默认输出中占篇幅。
+      - **合盖锁屏**（仅 daemon 运行时）：仅在**非就绪或异常**时展示，包括：`state == "disabled"`（`lock-on-lid-close=off`）、`state == "skipped-external-display"`、`fallback_warning` 非空、`last_outcome` 为 `"failed"` 或 `"fallback-display-only"` 或 `last_error` 非空。正常 `armed`（就绪，含无告警的最近触发/回退/冷却/无图形用户跳过细节）以及无异常的 `inactive` 不在默认输出中占篇幅。
+      - **保活任务**（仅 daemon 运行时）：仅在存在活跃 `run` 租约（`len(active_leases) > 0`）时展示完整租约明细（`lease_id`、前台/后台模式标记、PID、命令摘要、租约级策略覆盖、`--detach` 日志路径及 `lid-awake lease stop <lease_id>` 停止提示）；无活跃任务时省略 `保活任务：无`。
+      - **温度保护**：仅在**护栏已开启、已触发锁定、探测降级或高热压力**时展示：
+        - daemon 运行且 `thermal-guardrail=on`（护栏已开启，含 `nominal`/`moderate`/`heavy` 正常状态、`unknown` 探测降级与 `trapping`/`sleeping` 已触发锁定）：展示温度保护状态行；
+        - daemon 运行且 `thermal-guardrail=off`：仅在 `pressure == "unknown"`（探测降级）或 `pressure` 达到 `trapping`/`sleeping`（高热压力）时展示；`nominal`/`moderate`/`heavy` 下护栏已关闭且无告警无降级，默认省略；
+        - daemon 未运行：仅在 `pressure == "unknown"` 或 `trapping`/`sleeping` 时展示，正常热压力默认省略。
+  - **完整排障模式（`lid-awake status --verbose`）**：始终输出完整 7 项与全部就绪/未激活/无任务/护栏已关闭/离线热压力细节，供排障核对：
     - **合盖熄屏**：展示 `display_sleep` 配置值、当前生效状态（就绪 / 生效中 / 不主动熄灭 / 未激活 / 已跳过（外接屏） / 异常）以及系统当前 `displaysleep` 分钟数
     - **合盖锁屏**：展示 `lock_on_lid_close` 配置值、当前生效状态（就绪 / 已关闭 / 未激活 / 已跳过（外接屏））、系统锁屏策略（来自 `sysadminctl -screenLock status`），以及最近一次触发/回退/告警信息（若有）
-    - 活跃保活任务（`run` 租约数量及逐条明细：`lease_id`、前台/后台模式标记、PID、命令摘要、租约级策略覆盖（若有）；`--detach` 租约额外展示日志路径；停止提示为 `lid-awake lease stop <lease_id>`，无则显示 `无`）
-    - 温度保护状态行：动态展示温度护栏开关状态与实时热压力等级：
+    - **活跃保活任务**：展示全部活跃 `run` 租约明细，无活跃任务时显式输出 `保活任务：无`
+    - **温度保护状态行**：无论护栏开启/关闭或 daemon 在线/离线均完整输出当前状态与热压力等级：
       - `thermal-guardrail=on`（默认）：
         - 正常未触发（`nominal` / `moderate` / `heavy`）：`温度保护：已启用（当前热压力：<pressure>；trapping 及以上自动关闭并锁定）`（`heavy` 属正常降频，不告警不干预）
         - 探测失败降级：`温度保护：已启用（当前热压力：unknown，读取失败已安全降级；trapping 及以上自动关闭并锁定）`
@@ -423,10 +435,27 @@ lid-awake config <get|set> [key] [value]
         - 任意已知热压力（`nominal` / `moderate` / `heavy` / `trapping` / `sleeping`）：`温度保护：已关闭（当前热压力：<pressure>；护栏已关闭，不告警不阻断）`（任何等级均不向 `stderr` 输出护栏告警）
         - 探测失败降级：`温度保护：已关闭（当前热压力：unknown，读取失败已安全降级；护栏已关闭）`（不向 `stderr` 输出护栏告警）
       - daemon 未运行：`温度保护：已启用（后台服务未运行；当前热压力：<pressure>）`
+  - **`stderr` 运行告警不变**：无论默认模式还是 `--verbose`，`StatusWarnings`（如显示睡眠失败、锁屏回退警告、锁屏失败、漂移重施加失败、低电量暂停、温度护栏锁定或开启态 `unknown` 降级）仍照常输出到 `stderr`；`--json` 模式下 `stderr` 始终保持为空。
+  - **`--json` 与 `--verbose` 组合**：`--json` 已覆盖全部 machine-readable 字段；同时传入 `--json --verbose` 时仍输出完全相同的稳定 JSON Schema（`schema_version: 1`），`stderr` 为空且退出码保持不变。
 
 ##### 文本输出样例
 
-**样例 A：已开启且生效中（盒盖打开，熄屏与锁屏就绪）**
+**样例 A1：默认精简输出（已开启且生效中、护栏已开启、熄屏/锁屏就绪且无保活任务）**
+```text
+合盖后：不会睡眠（到期：2026-12-20 22:13，剩余 1 小时 47 分）
+电源：AC 供电 · 电量 87% · 盒盖：打开 · 外接屏：无
+生效条件：仅接电源（--on ac）
+温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
+```
+
+**样例 A2：默认精简输出（已开启且生效中、护栏已关闭且热压力正常、熄屏/锁屏就绪且无保活任务）**
+```text
+合盖后：不会睡眠（一直生效直到 disable）
+电源：AC 供电 · 电量 80% · 盒盖：打开 · 外接屏：无
+生效条件：插电及电池供电（--on battery，下限 20% / 恢复 25%，一直生效直到 disable）
+```
+
+**样例 A3：`--verbose` 完整输出（对应样例 A1，完整展示 7 项与就绪细节）**
 ```text
 合盖后：不会睡眠（到期：2026-12-20 22:13，剩余 1 小时 47 分）
 电源：AC 供电 · 电量 87% · 盒盖：打开 · 外接屏：无
@@ -437,7 +466,7 @@ lid-awake config <get|set> [key] [value]
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 B：已合盖保活中（熄屏已生效 + 已锁屏）**
+**样例 B：`--verbose` 已合盖保活中（熄屏已生效 + 已锁屏；默认模式无漂移/告警时仅展示核心行与开启态温度保护）**
 ```text
 合盖后：不会睡眠（一直生效直到 disable）
 电源：AC 供电 · 电量 95% · 盒盖：合上 · 外接屏：无
@@ -448,72 +477,60 @@ lid-awake config <get|set> [key] [value]
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 C：已连接外接显示器（跳过熄屏覆写与锁屏）**
+**样例 C：已连接外接显示器（非就绪：默认模式亦展示被跳过的熄屏与锁屏行）**
 ```text
 合盖后：不会睡眠（一直生效直到 disable）
 电源：AC 供电 · 电量 100% · 盒盖：合上 · 外接屏：已连接
 生效条件：仅接电源（--on ac，一直生效直到 disable）
 合盖熄屏：1 分钟后熄屏（已跳过：检测到外接显示器，保留 displaysleep=10 分钟）
 合盖锁屏：开启（已跳过：检测到外接显示器）
-保活任务：无
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 D：已关闭合盖熄屏与锁屏（`display-sleep=0`、`lock-on-lid-close=off`）**
+**样例 D：已关闭合盖熄屏与锁屏（`display-sleep=0`、`lock-on-lid-close=off`；非就绪：默认模式亦展示）**
 ```text
 合盖后：不会睡眠（一直生效直到 disable）
 电源：AC 供电 · 电量 82% · 盒盖：打开 · 外接屏：无
 生效条件：仅接电源（--on ac，一直生效直到 disable）
 合盖熄屏：不主动熄灭（display-sleep=0，保留系统现状 10 分钟）
 合盖锁屏：关闭（lock-on-lid-close=off）
-保活任务：无
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 E：锁屏触发失败回退 `pmset displaysleepnow` 且系统锁屏策略为关闭**
+**样例 E：锁屏触发失败回退 `pmset displaysleepnow` 且系统锁屏策略为关闭（异常告警：默认模式展示锁屏行并向 `stderr` 输出警告）**
 ```text
 合盖后：不会睡眠（一直生效直到 disable）
 电源：AC 供电 · 电量 90% · 盒盖：合上 · 外接屏：无
 生效条件：仅接电源（--on ac，一直生效直到 disable）
-合盖熄屏：1 分钟后熄屏（生效中，当前 displaysleep=1 分钟，原值 AC 10 / 电池 10 分钟）
 合盖锁屏：开启（最近回退 pmset displaysleepnow；警告：系统锁屏策略为「关闭」，仅熄屏未锁屏，请在「系统设置 → 锁定屏幕」开启密码）
-保活任务：无
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 F：已开启但当前电池供电（暂不生效）**
+**样例 F：已开启但当前电池供电（默认模式省略未激活的熄屏/锁屏与空任务行，`--verbose` 展示完整行）**
 ```text
 合盖后：会睡眠
 原因：当前电池供电，策略为「仅接电源」（on-battery）
 下一步：接上电源后自动生效，或运行 lid-awake enable --on battery
 电源：电池供电 · 电量 68% · 盒盖：打开 · 外接屏：无
 生效条件：仅接电源（--on ac）
-合盖熄屏：1 分钟后熄屏（未激活：当前会睡眠）
-合盖锁屏：开启（未激活：当前会睡眠）
-保活任务：无
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 G：`--on battery` 触发低电量保护**
+**样例 G：`--on battery` 触发低电量保护（默认模式）**
 ```text
 合盖后：会睡眠
 原因：电量 18%，低于下限 20%（充回 25% 自动恢复）（low-battery）
 下一步：接通电源充电后自动恢复
 电源：电池供电 · 电量 18% · 盒盖：打开 · 外接屏：无
 生效条件：插电及电池供电（--on battery，下限 20% / 恢复 25%）
-合盖熄屏：1 分钟后熄屏（未激活：当前会睡眠）
-合盖锁屏：开启（未激活：当前会睡眠）
-保活任务：无
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 H：持久策略与带策略覆盖的 `--detach` 后台任务并存**
+**样例 H：持久策略与带策略覆盖的 `--detach` 后台任务并存（默认模式展示活跃保活任务明细）**
 ```text
 合盖后：不会睡眠（持久策略：已开启；活跃保活任务：1 个）
 电源：AC 供电 · 电量 92% · 盒盖：打开 · 外接屏：无
 生效条件：仅接电源（--on ac，一直生效直到 disable；活跃租约覆盖含 --on battery）
-合盖熄屏：1 分钟后熄屏（就绪，当前系统 displaysleep=10 分钟）
-合盖锁屏：开启（就绪，系统锁屏策略：立即）
 保活任务（1 个）：
   - lease-2 [后台] PID 51024 (wrapper 51020) · rsync -av ./data remote:/backup
     策略覆盖：--on battery, --display-sleep 0, --lock-on-lid-close off
@@ -521,13 +538,12 @@ lid-awake config <get|set> [key] [value]
 温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）
 ```
 
-**样例 I：daemon 未运行**
+**样例 I：daemon 未运行（默认模式，热压力正常时省略温度保护行；`--verbose` 或 `unknown`/`trapping`/`sleeping` 时展示）**
 ```text
 合盖后：会睡眠
 原因：后台服务未运行（daemon-stopped）
 下一步：运行 sudo lid-awake install 安装并启动服务
 电源：AC 供电 · 电量 100% · 盒盖：打开 · 外接屏：无
-温度保护：已启用（后台服务未运行；当前热压力：nominal）
 ```
 
 **样例 J：温度护栏已触发并锁定（温度已回落至 `nominal` 仍保持关闭，不自动恢复）**
@@ -537,20 +553,14 @@ lid-awake config <get|set> [key] [value]
 下一步：确认设备已降温后运行 lid-awake enable 重新开启
 电源：AC 供电 · 电量 90% · 盒盖：打开 · 外接屏：无
 生效条件：未开启（配置：仅接电源（--on ac））
-合盖熄屏：1 分钟后熄屏（未激活：当前会睡眠）
-合盖锁屏：开启（未激活：当前会睡眠）
-保活任务：无
 温度保护：已触发并锁定（当前热压力：nominal；仍保持关闭且不自动恢复，请运行 lid-awake enable 解除）
 ```
 
-**样例 K：`thermal-guardrail=off` 且当前热压力达到 `trapping`（不告警不阻断，合盖仍不睡眠）**
+**样例 K：`thermal-guardrail=off` 且当前热压力达到 `trapping`（高热压力在默认模式仍展示，不告警不阻断，合盖仍不睡眠）**
 ```text
 合盖后：不会睡眠（一直生效直到 disable）
 电源：AC 供电 · 电量 90% · 盒盖：合上 · 外接屏：无
 生效条件：仅接电源（--on ac，一直生效直到 disable）
-合盖熄屏：1 分钟后熄屏（生效中，当前 displaysleep=1 分钟，原值 AC 10 / 电池 10 分钟）
-合盖锁屏：开启（就绪，系统锁屏策略：立即）
-保活任务：无
 温度保护：已关闭（当前热压力：trapping；护栏已关闭，不告警不阻断）
 ```
 
@@ -1776,7 +1786,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 
 **纳入多语言切换的范围（五变体完整覆盖）**：
 - 根命令与全部子命令 help 文案（`help` / `--help` / `-h` / `enable` / `disable` / `run` / `lease` / `status` / `config` / `install` / `uninstall` / `completion` / `version` / `upgrade` / `update` / `reset` / `daemon`），各语言均保留三条强制语义提示（`--for` 不传一直生效直到 `disable`、`run` 不能带 `--for`、温度护栏在 `trapping` 及以上自动关闭并锁定且不自动恢复）以及 `--on battery`（插电与电池供电都生效）的明确说明。
-- 面向人类的文本输出：`status` 完整文本输出（合盖结论、到期与剩余时长、原因与下一步、FileVault 提示、电源/电量/盒盖/外接屏、生效条件与租约电池覆盖提示、合盖熄屏/锁屏状态与漂移/回退细节、活跃租约明细、温度护栏实时热压力与锁定状态及 `stderr` 运行告警）、`enable` / `disable` / `run`（含 `--detach` 摘要与护栏警告）/ `lease list` / `lease stop` / `config get` / `config set` / `install`（含 `--idempotent` / `--from-brew` 幂等与非阻断引导文案）/ `uninstall` / `upgrade`（含 `update` 别名）/ `reset`。
+- 面向人类的文本输出：`status` 默认精简文本输出与 `status --verbose` 完整文本输出（合盖结论、到期与剩余时长、原因与下一步、FileVault 提示、电源/电量/盒盖/外接屏、生效条件与租约电池覆盖提示、合盖熄屏/锁屏状态与漂移/回退细节、活跃租约明细、温度护栏实时热压力与锁定状态及 `stderr` 运行告警）、`enable` / `disable` / `run`（含 `--detach` 摘要与护栏警告）/ `lease list` / `lease stop` / `config get` / `config set` / `install`（含 `--idempotent` / `--from-brew` 幂等与非阻断引导文案）/ `uninstall` / `upgrade`（含 `update` 别名）/ `reset`。
 - 全部 CLI 参数校验错误（含 `completion` 未知 shell 报错）、daemon 不可达提示、IPC 鉴权/归属/不存在错误与运行时错误提示。
 - 菜单栏 GUI 客户端（§14）的菜单文案与无障碍描述遵循与本节一致的五语检测与隐私边界。
 
@@ -1860,7 +1870,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 | `lid-awake lease` | `list`、`stop`、`-h`、`--help` | — |
 | `lid-awake lease list` | `--json`、`-h`、`--help` | 无位置参数 |
 | `lid-awake lease stop` | `-h`、`--help` | **不动态查询 daemon 租约列表**（遵守静态补全与隐私原则） |
-| `lid-awake status` | `--json`、`-h`、`--help` | 无位置参数 |
+| `lid-awake status` | `--verbose`、`--json`、`-h`、`--help` | 无位置参数 |
 | `lid-awake config` | `get`、`set`、`-h`、`--help` | — |
 | `lid-awake config get` | `-h`、`--help` | 无位置参数 |
 | `lid-awake config set` | `min-battery`、`display-sleep`、`lock-on-lid-close`、`thermal-guardrail`、`-h`、`--help` | `lock-on-lid-close` → `on` `off`；`thermal-guardrail` → `on` `off`；`min-battery` / `display-sleep` 仅静态提示（不查询当前 `state.json`） |
