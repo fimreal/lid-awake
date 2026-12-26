@@ -111,6 +111,9 @@ func TestHomebrewFormulaContract(t *testing.T) {
 	if len(postInstallMatch) != 2 {
 		t.Fatalf("Formula missing post_install_steps block")
 	}
+	if err := validatePostInstallVersion(ver, minHookVer); err != nil {
+		t.Fatal(err)
+	}
 	postInstallBody := postInstallMatch[1]
 	for _, req := range []string{
 		`if_path_exists "lid-awake", base: :opt_bin do`,
@@ -601,4 +604,33 @@ func extractGitTag(t *testing.T, ctx context.Context, repoRoot, tag, dstDir stri
 		}
 	}
 	return dstDir
+}
+
+// Declarative steps are registered independently of supports_brew_hooks?.
+func validatePostInstallVersion(ver, minHookVer string) error {
+	cmp, ok := version.CompareSemver(ver, minHookVer)
+	if !ok || cmp < 0 {
+		return fmt.Errorf("Formula declaring post_install_steps requires version %s >= MIN_HOOK_VERSION %s with valid SemVer", ver, minHookVer)
+	}
+	return nil
+}
+
+func TestPostInstallVersionContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, ver, minimum string
+		wantError          bool
+	}{
+		{"rollback", "0.1.6", "0.1.7", true},
+		{"equal", "0.1.7", "0.1.7", false},
+		{"newer", "0.1.10", "0.1.7", false},
+		{"prerelease", "0.1.7-rc.1", "0.1.7", true},
+		{"invalid_version", "invalid", "0.1.7", true},
+		{"invalid_minimum", "0.1.7", "invalid", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validatePostInstallVersion(tc.ver, tc.minimum); (err != nil) != tc.wantError {
+				t.Fatalf("validatePostInstallVersion(%q, %q) = %v, wantError %v", tc.ver, tc.minimum, err, tc.wantError)
+			}
+		})
+	}
 }
