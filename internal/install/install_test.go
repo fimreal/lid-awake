@@ -83,6 +83,8 @@ func (s *spyDisplay) DisplaySleepNow(_ context.Context) error {
 
 type spyLaunchctl struct {
 	events        *[]string
+	loaded        bool
+	isLoadedErr   error
 	bootoutErr    error
 	bootstrapErr  error
 	bootstrapErrs []error
@@ -90,8 +92,20 @@ type spyLaunchctl struct {
 	onBootout     func()
 }
 
+func (s *spyLaunchctl) IsLoaded(_ context.Context, target string) (bool, error) {
+	if s.events != nil {
+		*s.events = append(*s.events, "isloaded:"+target)
+	}
+	if s.isLoadedErr != nil {
+		return false, s.isLoadedErr
+	}
+	return s.loaded, nil
+}
+
 func (s *spyLaunchctl) Bootout(_ context.Context, target string) error {
-	*s.events = append(*s.events, "bootout:"+target)
+	if s.events != nil {
+		*s.events = append(*s.events, "bootout:"+target)
+	}
 	if s.onBootout != nil {
 		s.onBootout()
 	}
@@ -99,7 +113,9 @@ func (s *spyLaunchctl) Bootout(_ context.Context, target string) error {
 }
 
 func (s *spyLaunchctl) Bootstrap(_ context.Context, domain, plist string) error {
-	*s.events = append(*s.events, "bootstrap:"+domain+":"+plist)
+	if s.events != nil {
+		*s.events = append(*s.events, "bootstrap:"+domain+":"+plist)
+	}
 	if len(s.bootstrapErrs) > 0 {
 		idx := s.bootstrapIdx
 		s.bootstrapIdx++
@@ -111,22 +127,46 @@ func (s *spyLaunchctl) Bootstrap(_ context.Context, domain, plist string) error 
 	return s.bootstrapErr
 }
 
+func rootOwner(_ os.FileInfo) (int, int, bool) {
+	return 0, 0, true
+}
+
+func writeFakeBinary(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestUninstallStrictOrderWithDisplayRestore(t *testing.T) {
 	tmp := t.TempDir()
 	adminHome := filepath.Join(tmp, "Users", "alice")
 	stateDir := filepath.Join(adminHome, store.StateDirName)
 	statePath := filepath.Join(stateDir, store.StateFileName)
 	plistPath := filepath.Join(tmp, "com.lid-awake.daemon.plist")
+	daemonDir := filepath.Join(tmp, "Library", "Application Support", "lid-awake")
+	daemonBinPath := filepath.Join(daemonDir, "lid-awake")
 	sockPath := filepath.Join(tmp, "lid-awake.sock")
 	bootPath := filepath.Join(tmp, "db", "daemon.json")
 
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(daemonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(statePath, []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(plistPath, []byte(`<plist/>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemonBinPath, []byte("fake-daemon-bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(sockPath, []byte{}, 0o666); err != nil {
@@ -154,14 +194,15 @@ func TestUninstallStrictOrderWithDisplayRestore(t *testing.T) {
 	pwr := &spyPower{events: &events, disabled: true}
 	disp := &spyDisplay{events: &events, profile: core.DisplaySleepProfile{AC: 1, Battery: 1}}
 	deps := Deps{
-		EUID:          func() int { return 0 },
-		Power:         pwr,
-		Display:       disp,
-		Launchctl:     &spyLaunchctl{events: &events},
-		PlistPath:     plistPath,
-		SocketPath:    sockPath,
-		BootstrapPath: bootPath,
-		Stderr:        &stderr,
+		EUID:             func() int { return 0 },
+		Power:            pwr,
+		Display:          disp,
+		Launchctl:        &spyLaunchctl{events: &events},
+		PlistPath:        plistPath,
+		DaemonBinaryPath: daemonBinPath,
+		SocketPath:       sockPath,
+		BootstrapPath:    bootPath,
+		Stderr:           &stderr,
 		Remove: func(path string) error {
 			events = append(events, "remove:"+path)
 			return os.Remove(path)
@@ -201,7 +242,7 @@ func TestUninstallStrictOrderWithDisplayRestore(t *testing.T) {
 			t.Fatalf("expected only remove actions after bootout, got %v", events)
 		}
 	}
-	for _, p := range []string{plistPath, sockPath, bootPath, statePath} {
+	for _, p := range []string{plistPath, daemonBinPath, daemonDir, sockPath, bootPath, statePath} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("expected %s removed on uninstall", p)
 		}
@@ -365,6 +406,12 @@ func TestInstallValidationSnapshotAndReinstallProtection(t *testing.T) {
 		}
 		plistPath := filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist")
 		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		srcBin := writeFakeBinary(t, tmp, "opt/homebrew/Cellar/lid-awake/0.1.6/bin/lid-awake", "bin-v0.1.6")
+		daemonRoot := filepath.Join(tmp, "root-managed")
+		if err := os.MkdirAll(daemonRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		daemonBin := filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake")
 
 		var events []string
 		disp := &spyDisplay{
@@ -372,20 +419,23 @@ func TestInstallValidationSnapshotAndReinstallProtection(t *testing.T) {
 			profile: core.DisplaySleepProfile{AC: 15, Battery: 5},
 		}
 		deps := Deps{
-			GOOS:          "darwin",
-			GOARCH:        "arm64",
-			EUID:          func() int { return 0 },
-			Display:       disp,
-			Launchctl:     &spyLaunchctl{events: &events},
-			PlistPath:     plistPath,
-			BootstrapPath: bootPath,
-			LogPath:       "/var/log/lid-awake.log",
-			BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+			GOOS:             "darwin",
+			GOARCH:           "arm64",
+			EUID:             func() int { return 0 },
+			Display:          disp,
+			Launchctl:        &spyLaunchctl{events: &events},
+			PlistPath:        plistPath,
+			DaemonBinaryPath: daemonBin,
+			DaemonDirRoot:    daemonRoot,
+			BootstrapPath:    bootPath,
+			LogPath:          "/var/log/lid-awake.log",
+			BinaryPath:       func() (string, error) { return srcBin, nil },
 			ResolveAdmin: func() (AdminUser, error) {
 				return AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
 			},
 			PingDaemon:   func(_ context.Context) error { return nil },
 			Chown:        func(_ string, _, _ int) error { return nil },
+			StatOwner:    rootOwner,
 			ReadyTimeout: time.Second,
 			PollInterval: 10 * time.Millisecond,
 		}
@@ -443,6 +493,12 @@ func TestInstallValidationSnapshotAndReinstallProtection(t *testing.T) {
 		plistPath := filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist")
 		bootPath := filepath.Join(tmp, "db", "daemon.json")
 		statePath := filepath.Join(adminHome, ".lid-awake", "state.json")
+		srcBin := writeFakeBinary(t, tmp, "opt/homebrew/bin/lid-awake", "bin-v0.1.6")
+		daemonRoot := filepath.Join(tmp, "root-managed")
+		if err := os.MkdirAll(daemonRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		daemonBin := filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake")
 
 		// First install failed to capture original_display_sleep (nil), then daemon
 		// applied override=1 while recording pre_override={10, 5}.
@@ -467,21 +523,24 @@ func TestInstallValidationSnapshotAndReinstallProtection(t *testing.T) {
 			profile: core.DisplaySleepProfile{AC: 1, Battery: 1}, // currently overridden!
 		}
 		deps := Deps{
-			GOOS:          "darwin",
-			GOARCH:        "arm64",
-			EUID:          func() int { return 0 },
-			Display:       disp,
-			Launchctl:     &spyLaunchctl{events: &events},
-			PlistPath:     plistPath,
-			BootstrapPath: bootPath,
-			LogPath:       "/var/log/lid-awake.log",
-			Stderr:        &stderr,
-			BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+			GOOS:             "darwin",
+			GOARCH:           "arm64",
+			EUID:             func() int { return 0 },
+			Display:          disp,
+			Launchctl:        &spyLaunchctl{events: &events},
+			PlistPath:        plistPath,
+			DaemonBinaryPath: daemonBin,
+			DaemonDirRoot:    daemonRoot,
+			BootstrapPath:    bootPath,
+			LogPath:          "/var/log/lid-awake.log",
+			Stderr:           &stderr,
+			BinaryPath:       func() (string, error) { return srcBin, nil },
 			ResolveAdmin: func() (AdminUser, error) {
 				return AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
 			},
 			PingDaemon:   func(_ context.Context) error { return nil },
 			Chown:        func(_ string, _, _ int) error { return nil },
+			StatOwner:    rootOwner,
 			ReadyTimeout: time.Second,
 			PollInterval: 10 * time.Millisecond,
 		}
@@ -714,21 +773,30 @@ func TestInstallBootoutBootstrapTimingAndRetry(t *testing.T) {
 		}
 		plistPath := filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist")
 		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		srcBin := writeFakeBinary(t, tmp, "opt/homebrew/bin/lid-awake", "bin-v0.1.6")
+		daemonRoot := filepath.Join(tmp, "root-managed")
+		if err := os.MkdirAll(daemonRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		daemonBin := filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake")
 		deps := Deps{
-			GOOS:          "darwin",
-			GOARCH:        "arm64",
-			EUID:          func() int { return 0 },
-			Display:       &spyDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
-			Launchctl:     lc,
-			PlistPath:     plistPath,
-			BootstrapPath: bootPath,
-			LogPath:       "/var/log/lid-awake.log",
-			BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+			GOOS:             "darwin",
+			GOARCH:           "arm64",
+			EUID:             func() int { return 0 },
+			Display:          &spyDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
+			Launchctl:        lc,
+			PlistPath:        plistPath,
+			DaemonBinaryPath: daemonBin,
+			DaemonDirRoot:    daemonRoot,
+			BootstrapPath:    bootPath,
+			LogPath:          "/var/log/lid-awake.log",
+			BinaryPath:       func() (string, error) { return srcBin, nil },
 			ResolveAdmin: func() (AdminUser, error) {
 				return AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
 			},
 			PingDaemon: func(_ context.Context) error { return nil },
 			Chown:      func(_ string, _, _ int) error { return nil },
+			StatOwner:  rootOwner,
 			Sleep: func(_ context.Context, d time.Duration) error {
 				if d != DefaultBootoutWait {
 					t.Errorf("unexpected sleep duration %v, want %v", d, DefaultBootoutWait)

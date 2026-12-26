@@ -612,6 +612,8 @@ type funcLaunchctl struct {
 	onBootout func(target string) error
 }
 
+func (funcLaunchctl) IsLoaded(_ context.Context, _ string) (bool, error) { return true, nil }
+
 func (f funcLaunchctl) Bootout(_ context.Context, target string) error {
 	if f.onBootout != nil {
 		return f.onBootout(target)

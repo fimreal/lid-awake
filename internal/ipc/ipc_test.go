@@ -521,3 +521,27 @@ func TestIPCLeaseListStopPolicyAndOwnershipAuth(t *testing.T) {
 		t.Fatalf("expected original lease connection to be closed by server")
 	}
 }
+
+func TestIsDaemonUnavailableExcludesPermAndTimeout(t *testing.T) {
+	if !IsDaemonUnavailable(syscall.ENOENT) {
+		t.Fatal("ENOENT must be treated as daemon unavailable")
+	}
+	if !IsDaemonUnavailable(syscall.ECONNREFUSED) {
+		t.Fatal("ECONNREFUSED must be treated as daemon unavailable")
+	}
+	if IsDaemonUnavailable(syscall.EACCES) {
+		t.Fatal("EACCES must NOT be treated as daemon unavailable")
+	}
+	if IsDaemonUnavailable(syscall.EPERM) {
+		t.Fatal("EPERM must NOT be treated as daemon unavailable")
+	}
+	if IsDaemonUnavailable(os.ErrPermission) {
+		t.Fatal("os.ErrPermission must NOT be treated as daemon unavailable")
+	}
+	if IsDaemonUnavailable(context.DeadlineExceeded) {
+		t.Fatal("DeadlineExceeded must NOT be treated as daemon unavailable")
+	}
+	if IsDaemonUnavailable(&net.OpError{Op: "dial", Err: syscall.EACCES}) {
+		t.Fatal("net.OpError wrapping EACCES must NOT be treated as daemon unavailable")
+	}
+}
