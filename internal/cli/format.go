@@ -154,13 +154,7 @@ func shouldShowThermalLine(report core.StatusReport) bool {
 	if pressure == "" {
 		pressure = core.ThermalUnknown
 	}
-	if th.Active || pressure == core.ThermalUnknown || pressure.TriggersThermalShutdown() {
-		return true
-	}
-	if !report.Actual.DaemonRunning {
-		return false
-	}
-	return !isThermalGuardrailOff(report)
+	return th.Active || pressure == core.ThermalUnknown || pressure.TriggersThermalShutdown()
 }
 
 func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language, verbose bool) string {
@@ -170,19 +164,21 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 	// Line 1: Must directly answer whether lid close will sleep.
 	if !report.WillSleepOnLidClose {
 		line1 := m.StatusLidWillNotSleep
-		hasPolicy := report.Desired.Enabled
-		leaseCount := len(report.Desired.ActiveLeases)
-		switch {
-		case hasPolicy && leaseCount > 0:
-			line1 += fmt.Sprintf(m.StatusLidWillNotSleepBothFmt, leaseCount)
-		case hasPolicy && report.Desired.ExpiresAt != nil:
-			expLocal := report.Desired.ExpiresAt.Local()
-			rem := report.Desired.ExpiresAt.Sub(now)
-			line1 += fmt.Sprintf(m.StatusLidWillNotSleepExpiryFmt, expLocal.Format("2006-01-02 15:04"), formatRemainingFor(rem, m))
-		case hasPolicy && report.Desired.ExpiresAt == nil:
-			line1 += m.StatusLidWillNotSleepIndefinite
-		case leaseCount > 0:
-			line1 += fmt.Sprintf(m.StatusLidWillNotSleepLeasesFmt, leaseCount)
+		if verbose {
+			hasPolicy := report.Desired.Enabled
+			leaseCount := len(report.Desired.ActiveLeases)
+			switch {
+			case hasPolicy && leaseCount > 0:
+				line1 += fmt.Sprintf(m.StatusLidWillNotSleepBothFmt, leaseCount)
+			case hasPolicy && report.Desired.ExpiresAt != nil:
+				expLocal := report.Desired.ExpiresAt.Local()
+				rem := report.Desired.ExpiresAt.Sub(now)
+				line1 += fmt.Sprintf(m.StatusLidWillNotSleepExpiryFmt, expLocal.Format("2006-01-02 15:04"), formatRemainingFor(rem, m))
+			case hasPolicy && report.Desired.ExpiresAt == nil:
+				line1 += m.StatusLidWillNotSleepIndefinite
+			case leaseCount > 0:
+				line1 += fmt.Sprintf(m.StatusLidWillNotSleepLeasesFmt, leaseCount)
+			}
 		}
 		b.WriteString(line1 + "\n")
 	} else {
@@ -237,28 +233,48 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 		b.WriteString(m.StatusStateNotLoaded)
 	}
 
-	// Power, battery, lid & external display state.
-	b.WriteString(fmt.Sprintf(m.StatusSummaryLineFmt,
-		formatPowerSourceFor(report.Actual.PowerSource, m),
-		report.Actual.BatteryPercent,
-		formatLidStateFor(report.Actual.LidState, m),
-		formatExternalDisplayFor(report.Actual.ExternalDisplay, m),
-	))
+	// Power, battery, lid (& external display when verbose or connected).
+	if verbose || (report.Actual.ExternalDisplay != nil && *report.Actual.ExternalDisplay) {
+		b.WriteString(fmt.Sprintf(m.StatusSummaryLineFmt,
+			formatPowerSourceFor(report.Actual.PowerSource, m),
+			report.Actual.BatteryPercent,
+			formatLidStateFor(report.Actual.LidState, m),
+			formatExternalDisplayFor(report.Actual.ExternalDisplay, m),
+		))
+	} else {
+		b.WriteString(fmt.Sprintf(m.StatusSummaryConciseFmt,
+			formatPowerSourceFor(report.Actual.PowerSource, m),
+			report.Actual.BatteryPercent,
+			formatLidStateFor(report.Actual.LidState, m),
+		))
+	}
 
 	// Desired policy, display-sleep, lock-on-lid-close & active leases (when daemon is running).
 	if report.Actual.DaemonRunning {
-		b.WriteString(formatPolicyLineFor(report.Desired, now, m) + "\n")
-		if verbose || shouldShowDisplaySleepLine(report) {
+		if verbose {
+			b.WriteString(formatPolicyLineFor(report.Desired, now, m) + "\n")
 			b.WriteString(formatDisplaySleepLineFor(report, m) + "\n")
-		}
-		if verbose || shouldShowLockLine(report) {
 			b.WriteString(formatLockOnLidCloseLineFor(report, m) + "\n")
+		} else {
+			b.WriteString(formatPolicyConciseLineFor(report.Desired, now, m) + "\n")
+			if shouldShowDisplaySleepLine(report) {
+				b.WriteString(formatDisplaySleepConciseLineFor(report, m) + "\n")
+			}
+			if shouldShowLockLine(report) {
+				b.WriteString(formatLockOnLidCloseConciseLineFor(report, m) + "\n")
+			}
 		}
 
 		if len(report.Desired.ActiveLeases) == 0 {
 			if verbose {
 				b.WriteString(m.StatusLeasesNone)
 			}
+		} else if !verbose {
+			ids := make([]string, 0, len(report.Desired.ActiveLeases))
+			for _, lease := range report.Desired.ActiveLeases {
+				ids = append(ids, lease.ID)
+			}
+			b.WriteString(fmt.Sprintf(m.StatusLeasesConciseFmt, len(report.Desired.ActiveLeases), strings.Join(ids, ", ")))
 		} else {
 			b.WriteString(fmt.Sprintf(m.StatusLeasesHeaderFmt, len(report.Desired.ActiveLeases)))
 			for _, lease := range report.Desired.ActiveLeases {
@@ -292,10 +308,99 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 	}
 
 	// Thermal guardrail line (spec section 3.3.5).
-	if verbose || shouldShowThermalLine(report) {
+	if verbose {
 		b.WriteString(formatThermalLineFor(report, m) + "\n")
+	} else if shouldShowThermalLine(report) {
+		b.WriteString(formatThermalConciseLineFor(report, m) + "\n")
 	}
 	return b.String()
+}
+
+func formatPolicyConciseLineFor(d core.DesiredStatus, now time.Time, m *cliCatalog) string {
+	if !d.Enabled {
+		return m.PolicyConciseDisabled
+	}
+	cond := m.PolicyConciseAC
+	if d.On == core.OnBattery {
+		cond = m.PolicyConciseBatt
+	}
+	if d.ExpiresAt == nil {
+		return fmt.Sprintf(m.PolicyConciseEnabledFmt, cond)
+	}
+	rem := d.ExpiresAt.Sub(now)
+	expLocal := d.ExpiresAt.Local().Format("2006-01-02 15:04")
+	return fmt.Sprintf(m.PolicyConciseTimedFmt, cond, expLocal, formatRemainingFor(rem, m))
+}
+
+func formatDisplaySleepConciseLineFor(report core.StatusReport, m *cliCatalog) string {
+	ds := report.Effective.DisplaySleep
+	if ds.State == core.DisplaySleepError || (ds.LastError != nil && *ds.LastError != "") {
+		errMsg := m.DisplaySleepUnknownErr
+		if ds.LastError != nil && *ds.LastError != "" {
+			errMsg = *ds.LastError
+		}
+		return fmt.Sprintf(m.DisplaySleepConciseErrorFmt, errMsg)
+	}
+	switch ds.State {
+	case core.DisplaySleepDisabled:
+		return m.DisplaySleepConciseDisabled
+	case core.DisplaySleepSkippedExternal:
+		return m.DisplaySleepConciseSkippedExternal
+	default:
+		if ds.DriftDetected {
+			return m.DisplaySleepConciseDriftRecovered
+		}
+		return formatDisplaySleepLineFor(report, m)
+	}
+}
+
+func formatLockOnLidCloseConciseLineFor(report core.StatusReport, m *cliCatalog) string {
+	lk := report.Effective.LockOnLidClose
+	if lk.FallbackWarning != nil && *lk.FallbackWarning != "" {
+		return fmt.Sprintf(m.LockConciseFallbackFmt, *lk.FallbackWarning)
+	}
+	if (lk.LastOutcome != nil && *lk.LastOutcome == core.LockOutcomeFailed) || (lk.LastError != nil && *lk.LastError != "") {
+		errMsg := m.DisplaySleepUnknownErr
+		if lk.LastError != nil && *lk.LastError != "" {
+			errMsg = *lk.LastError
+		}
+		return fmt.Sprintf(m.LockConciseFailedFmt, errMsg)
+	}
+	if lk.LastOutcome != nil && *lk.LastOutcome == core.LockOutcomeFallbackDisplayOnly {
+		return m.LockConciseFallbackDisplayOnly
+	}
+	switch lk.State {
+	case core.LockStateDisabled:
+		return m.LockConciseDisabled
+	case core.LockStateSkippedExternal:
+		return m.LockConciseSkippedExternal
+	default:
+		return formatLockOnLidCloseLineFor(report, m)
+	}
+}
+
+func formatThermalConciseLineFor(report core.StatusReport, m *cliCatalog) string {
+	th := report.Guardrails.Thermal
+	pressure := th.Pressure
+	if pressure == "" {
+		pressure = report.Actual.ThermalPressure
+	}
+	if pressure == "" {
+		pressure = core.ThermalUnknown
+	}
+	if th.Active {
+		return fmt.Sprintf(m.ThermalConciseLockedFmt, pressure)
+	}
+	if pressure == core.ThermalUnknown {
+		if report.Actual.DaemonRunning && isThermalGuardrailOff(report) {
+			return m.ThermalConciseOffUnknown
+		}
+		return m.ThermalConciseUnknown
+	}
+	if report.Actual.DaemonRunning && isThermalGuardrailOff(report) {
+		return fmt.Sprintf(m.ThermalConciseOffHighFmt, pressure)
+	}
+	return fmt.Sprintf(m.ThermalConciseHighFmt, pressure)
 }
 
 func formatThermalLineFor(report core.StatusReport, m *cliCatalog) string {

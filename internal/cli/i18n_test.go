@@ -490,9 +490,17 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 						t.Fatalf("[%s/%s/%s] missing battery detail:\n%s", lang, tc.name, modeName, out)
 					}
 					if tc.name == "active_with_policy_leases_drift_and_display" {
-						for _, must := range []string{"lease-2", "--on battery, --display-sleep 0, --lock-on-lid-close off", "lid-awake lease stop lease-2", "config-drift"} {
-							if !strings.Contains(out, must) {
-								t.Errorf("[%s/%s/%s] missing %q in:\n%s", lang, tc.name, modeName, must, out)
+						if modeName == "concise" {
+							for _, must := range []string{"lease-2", "config-drift"} {
+								if !strings.Contains(out, must) {
+									t.Errorf("[%s/%s/%s] missing %q in:\n%s", lang, tc.name, modeName, must, out)
+								}
+							}
+						} else {
+							for _, must := range []string{"lease-2", "--on battery, --display-sleep 0, --lock-on-lid-close off", "lid-awake lease stop lease-2", "config-drift"} {
+								if !strings.Contains(out, must) {
+									t.Errorf("[%s/%s/%s] missing %q in:\n%s", lang, tc.name, modeName, must, out)
+								}
 							}
 						}
 					}
@@ -534,107 +542,111 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 				}
 			}
 
-			// Thermal guardrail branches: enabled (heavy active, cooled locked, unknown degraded, daemon stopped)
-			// and disabled (off nominal, off trapping, off unknown).
+			// Thermal guardrail branches: normal states hidden in concise mode (shown in --verbose);
+			// triggered/locked, degraded (unknown), and high pressure (trapping) shown in both.
 			thermalCases := []struct {
-				name           string
-				daemonRunning  bool
-				guardrailMode  core.ThermalGuardrailMode
-				pressure       core.ThermalPressure
-				active         bool
-				wantInConcise  bool
-				wantSubstrings []string
-				wantWarnCount  int
+				name                  string
+				daemonRunning         bool
+				guardrailMode         core.ThermalGuardrailMode
+				pressure              core.ThermalPressure
+				active                bool
+				wantInConcise         bool
+				wantVerboseSubstrings []string
+				wantConciseSubstrings []string
+				wantWarnCount         int
 			}{
 				{
-					name:           "thermal_trapping_locked",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOn,
-					pressure:       core.ThermalTrapping,
-					active:         true,
-					wantInConcise:  true,
-					wantSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
-					wantWarnCount:  1,
+					name:                  "thermal_trapping_locked",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOn,
+					pressure:              core.ThermalTrapping,
+					active:                true,
+					wantInConcise:         true,
+					wantVerboseSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
+					wantConciseSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
+					wantWarnCount:         1,
 				},
 				{
-					name:           "thermal_cooled_locked",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOn,
-					pressure:       core.ThermalNominal,
-					active:         true,
-					wantInConcise:  true,
-					wantSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
-					wantWarnCount:  1,
+					name:                  "thermal_cooled_locked",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOn,
+					pressure:              core.ThermalNominal,
+					active:                true,
+					wantInConcise:         true,
+					wantVerboseSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
+					wantConciseSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
+					wantWarnCount:         1,
 				},
 				{
-					name:           "thermal_heavy_silent_on",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOn,
-					pressure:       core.ThermalHeavy,
-					active:         false,
-					wantInConcise:  true,
-					wantSubstrings: []string{"heavy", "trapping"},
-					wantWarnCount:  0,
+					name:                  "thermal_heavy_silent_on",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOn,
+					pressure:              core.ThermalHeavy,
+					active:                false,
+					wantInConcise:         false,
+					wantVerboseSubstrings: []string{"heavy", "trapping"},
+					wantWarnCount:         0,
 				},
 				{
-					name:           "thermal_unknown_degraded",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOn,
-					pressure:       core.ThermalUnknown,
-					active:         false,
-					wantInConcise:  true,
-					wantSubstrings: []string{"unknown", "trapping"},
-					wantWarnCount:  1,
+					name:                  "thermal_unknown_degraded",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOn,
+					pressure:              core.ThermalUnknown,
+					active:                false,
+					wantInConcise:         true,
+					wantVerboseSubstrings: []string{"unknown", "trapping"},
+					wantWarnCount:         1,
 				},
 				{
-					name:           "thermal_daemon_stopped",
-					daemonRunning:  false,
-					guardrailMode:  core.ThermalGuardrailOn,
-					pressure:       core.ThermalModerate,
-					active:         false,
-					wantInConcise:  false,
-					wantSubstrings: []string{"moderate"},
-					wantWarnCount:  0,
+					name:                  "thermal_daemon_stopped",
+					daemonRunning:         false,
+					guardrailMode:         core.ThermalGuardrailOn,
+					pressure:              core.ThermalModerate,
+					active:                false,
+					wantInConcise:         false,
+					wantVerboseSubstrings: []string{"moderate"},
+					wantWarnCount:         0,
 				},
 				{
-					name:           "thermal_daemon_stopped_unknown",
-					daemonRunning:  false,
-					guardrailMode:  core.ThermalGuardrailOn,
-					pressure:       core.ThermalUnknown,
-					active:         false,
-					wantInConcise:  true,
-					wantSubstrings: []string{"unknown"},
-					wantWarnCount:  0,
+					name:                  "thermal_daemon_stopped_unknown",
+					daemonRunning:         false,
+					guardrailMode:         core.ThermalGuardrailOn,
+					pressure:              core.ThermalUnknown,
+					active:                false,
+					wantInConcise:         true,
+					wantVerboseSubstrings: []string{"unknown"},
+					wantWarnCount:         0,
 				},
 				{
-					name:           "thermal_off_nominal",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOff,
-					pressure:       core.ThermalNominal,
-					active:         false,
-					wantInConcise:  false,
-					wantSubstrings: []string{"nominal"},
-					wantWarnCount:  0,
+					name:                  "thermal_off_nominal",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOff,
+					pressure:              core.ThermalNominal,
+					active:                false,
+					wantInConcise:         false,
+					wantVerboseSubstrings: []string{"nominal"},
+					wantWarnCount:         0,
 				},
 				{
-					name:           "thermal_off_trapping_silent",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOff,
-					pressure:       core.ThermalTrapping,
-					active:         false,
-					wantInConcise:  true,
-					wantSubstrings: []string{"trapping"},
-					wantWarnCount:  0,
+					name:                  "thermal_off_trapping_silent",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOff,
+					pressure:              core.ThermalTrapping,
+					active:                false,
+					wantInConcise:         true,
+					wantVerboseSubstrings: []string{"trapping"},
+					wantConciseSubstrings: []string{"trapping"},
+					wantWarnCount:         0,
 				},
 				{
-					name:           "thermal_off_unknown_silent",
-					daemonRunning:  true,
-					guardrailMode:  core.ThermalGuardrailOff,
-					pressure:       core.ThermalUnknown,
-					active:         false,
-					wantInConcise:  true,
-					wantSubstrings: []string{"unknown"},
-					wantWarnCount:  0,
+					name:                  "thermal_off_unknown_silent",
+					daemonRunning:         true,
+					guardrailMode:         core.ThermalGuardrailOff,
+					pressure:              core.ThermalUnknown,
+					active:                false,
+					wantInConcise:         true,
+					wantVerboseSubstrings: []string{"unknown"},
+					wantWarnCount:         0,
 				},
 			}
 			for _, tc := range thermalCases {
@@ -674,16 +686,25 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 						t.Errorf("[%s/%s/%s] malformed thermal status:\n%s", lang, tc.name, modeName, out)
 					}
 				}
-				for _, sub := range tc.wantSubstrings {
+				for _, sub := range tc.wantVerboseSubstrings {
 					if !strings.Contains(verbose, sub) {
 						t.Errorf("[%s/%s/verbose] missing %q in:\n%s", lang, tc.name, sub, verbose)
-					}
-					if tc.wantInConcise && !strings.Contains(concise, sub) {
-						t.Errorf("[%s/%s/concise] missing %q in:\n%s", lang, tc.name, sub, concise)
 					}
 					if !tc.wantInConcise && strings.Contains(concise, sub) {
 						t.Errorf("[%s/%s/concise] should omit %q in:\n%s", lang, tc.name, sub, concise)
 					}
+				}
+				for _, sub := range tc.wantConciseSubstrings {
+					if !strings.Contains(concise, sub) {
+						t.Errorf("[%s/%s/concise] missing %q in:\n%s", lang, tc.name, sub, concise)
+					}
+				}
+				if tc.wantInConcise {
+					conciseLine := formatThermalConciseLineFor(rep, catalogFor(lang))
+					if !strings.Contains(concise, conciseLine) {
+						t.Errorf("[%s/%s/concise] missing concise thermal line %q in:\n%s", lang, tc.name, conciseLine, concise)
+					}
+					assertNoParens(t, string(lang)+"/"+tc.name+"/thermal_line", conciseLine)
 				}
 				warns := StatusWarningsFor(rep, lang)
 				if len(warns) != tc.wantWarnCount {

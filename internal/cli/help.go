@@ -168,7 +168,7 @@ Flags:
   lid-awake status --json
 
 说明:
-  - 默认输出精简高频信息；当合盖熄屏/锁屏非就绪或异常、存在活跃保活任务，或温度护栏已开启/告警/降级时会自动展开对应行。
+  - 默认仅输出核心结论（去掉括号内解释与排障细节）；存在活跃保活任务，或熄屏/锁屏非就绪异常、温度护栏告警/降级时自动展示简要状态。
   - 温度护栏默认在热压力达到 trapping 及以上触发锁定保护（不自动恢复）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
@@ -442,7 +442,7 @@ Flags:
   lid-awake status --json
 
 說明:
-  - 預設輸出精簡高頻資訊；當合蓋熄屏/鎖屏非就緒或異常、存在活躍保活任務，或溫度護欄已開啟/告警/降級時會自動展開對應列。
+  - 預設僅輸出核心結論（去除括號內解釋與排障細節）；存在活躍保活任務，或熄屏/鎖屏非就緒異常、溫度護欄告警/降級時自動顯示簡要狀態。
   - 溫度護欄預設在熱壓力達到 trapping 及以上觸發鎖定保護（不自動恢復）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
@@ -717,7 +717,7 @@ Examples:
   lid-awake status --json
 
 Notes:
-  - Default output stays concise; lid display-sleep/lock lines appear when non-ready or abnormal, leases appear when active, and thermal status appears when enabled, degraded, or triggered/high.
+  - Default output shows core conclusions without parenthetical diagnostic details; active leases, non-ready/abnormal display-sleep or lock states, and thermal alerts/degradation appear as concise lines automatically.
   - Thermal guardrail triggers and locks at trapping or above with no auto-recovery.
 `,
 		config: `lid-awake config <get|set> [key] [value]
@@ -993,7 +993,7 @@ Examples:
   lid-awake status --json
 
 説明:
-  - 既定は簡潔な表示です。画面消灯・ロックが非待機/異常の場合、実行中リースがある場合、または温度ガードレールが有効/警告/フォールバック中/高熱負荷の場合は該当行を自動表示します。
+  - 既定は括弧内の補足や診断詳細を省いた簡潔表示です。実行中リース、画面消灯・ロックの非待機/異常、または温度ガードレールの警告・フォールバック・高熱負荷がある場合のみ簡潔な 1 行を自動表示します。
   - 温度ガードレールは trapping 以上でロック保護が作動し自動再開しません。
 `,
 		config: `lid-awake config <get|set> [key] [value]
@@ -1267,7 +1267,7 @@ Examples:
   lid-awake status --json
 
 설명:
-  - 기본 출력은 간결하게 유지되며, 화면 끄기/잠금이 비대기 또는 이상 상태이거나 활성 리스가 있을 때, 또는 온도 가드레일이 활성화·경고·폴백·고발열 상태일 때 해당 항목을 자동 표시합니다.
+  - 기본 출력은 괄호 안의 설명·진단 정보를 제외한 핵심 결론만 표시하며, 활성 리스, 화면 끄기/잠금 비대기·이상, 또는 온도 가드레일 경고·폴백·고발열 상태일 때만 간략한 한 줄을 자동 표시합니다.
   - 온도 가드레일은 trapping 이상에서 잠금 보호가 작동하며 자동 복구하지 않습니다.
 `,
 		config: `lid-awake config <get|set> [key] [value]
