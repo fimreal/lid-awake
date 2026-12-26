@@ -231,8 +231,8 @@ Flags:
 示例:
   # zsh（写入 fpath 持久化）
   mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
-  # zsh（当前会话临时生效）
-  eval "$(lid-awake completion zsh)"
+  # zsh（当前会话临时生效，需先执行 autoload -Uz compinit && compinit）
+  autoload -Uz compinit && compinit && eval "$(lid-awake completion zsh)"
 
   # bash（当前会话临时生效）
   source <(lid-awake completion bash)
@@ -497,8 +497,8 @@ Flags:
 範例:
   # zsh（寫入 fpath 持久化）
   mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
-  # zsh（目前工作階段暫時生效）
-  eval "$(lid-awake completion zsh)"
+  # zsh（目前工作階段暫時生效，需先執行 autoload -Uz compinit && compinit）
+  autoload -Uz compinit && compinit && eval "$(lid-awake completion zsh)"
 
   # bash（目前工作階段暫時生效）
   source <(lid-awake completion bash)
@@ -767,8 +767,8 @@ Flags:
 Examples:
   # zsh (persist in fpath)
   mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
-  # zsh (current session)
-  eval "$(lid-awake completion zsh)"
+  # zsh (current session; requires compinit first)
+  autoload -Uz compinit && compinit && eval "$(lid-awake completion zsh)"
 
   # bash (current session)
   source <(lid-awake completion bash)
@@ -1034,8 +1034,8 @@ Examples:
 例:
   # zsh（fpath に保存して永続化）
   mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
-  # zsh（現在のセッションのみ有効化）
-  eval "$(lid-awake completion zsh)"
+  # zsh（現在のセッションのみ有効化、事前に compinit が必要）
+  autoload -Uz compinit && compinit && eval "$(lid-awake completion zsh)"
 
   # bash（現在のセッションのみ有効化）
   source <(lid-awake completion bash)
@@ -1301,8 +1301,8 @@ Examples:
 예시:
   # zsh (fpath 에 저장하여 영구 적용)
   mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
-  # zsh (현재 세션에만 적용)
-  eval "$(lid-awake completion zsh)"
+  # zsh (현재 세션에만 적용; 먼저 compinit 실행 필요)
+  autoload -Uz compinit && compinit && eval "$(lid-awake completion zsh)"
 
   # bash (현재 세션에만 적용)
   source <(lid-awake completion bash)

@@ -87,7 +87,8 @@ sudo lid-awake uninstall                  # 卸载服务，先恢复 disableslee
 ```bash
 # zsh（推荐：写入 fpath 目录持久化；确保 ~/.zshrc 已配置 fpath 与 compinit）
 mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
-# 或仅当前会话生效：
+# 或仅当前会话生效（需已执行 autoload -Uz compinit && compinit）：
+autoload -Uz compinit && compinit
 eval "$(lid-awake completion zsh)"
 
 # bash（写入 bash-completion 目录，或当前会话临时加载）
@@ -143,9 +144,11 @@ pmset -g && pmset -g custom
 
 ```bash
 make build                    # 构建 ./bin/lid-awake（注入版本信息）
-go test -race ./...           # 纯 Go 单元测试（Linux / macOS 均可）
+go test -race ./...           # 单元测试与 shell 补全验证（Linux / macOS 均可）
 go test -v -tags=integration ./...   # macOS 集成测试
 ```
+
+测试环境依赖：`go test -race ./...` 中的真实 shell 补全验收要求系统已安装 `bash` 与 `zsh`（含 `zsh/zpty` 模块）；`fish` 为可选依赖（环境存在 `fish` 时自动额外执行 `fish -n` 与 `complete -C` 补全断言）。
 
 更多细节（状态机、安全护栏、退出码、IPC、配置项与完整恢复流程）见 [docs/spec.md](docs/spec.md)。
 
