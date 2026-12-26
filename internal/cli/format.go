@@ -88,14 +88,82 @@ func StatusWarningsFor(report core.StatusReport, lang Language) []string {
 	return warnings
 }
 
-// FormatStatusText renders full human-readable status output in the selected locale.
+// FormatStatusText renders default concise human-readable status output in the selected locale.
 func FormatStatusText(report core.StatusReport, now time.Time) string {
 	return FormatStatusTextFor(report, now, CurrentLanguage())
 }
 
-// FormatStatusTextFor renders full human-readable status output in the given language,
-// preserving complete status, reason, next-step, display-sleep, screen-lock, lease, and guardrail details.
+// FormatStatusTextFor renders default concise human-readable status output in the given language,
+// omitting ready/idle display-sleep, screen-lock, empty-lease, and off-normal thermal details.
 func FormatStatusTextFor(report core.StatusReport, now time.Time, lang Language) string {
+	return formatStatusTextFor(report, now, lang, false)
+}
+
+// FormatStatusTextVerbose renders full human-readable status output (--verbose) in the selected locale.
+func FormatStatusTextVerbose(report core.StatusReport, now time.Time) string {
+	return FormatStatusTextVerboseFor(report, now, CurrentLanguage())
+}
+
+// FormatStatusTextVerboseFor renders full human-readable status output (--verbose) in the given language,
+// preserving complete status, reason, next-step, display-sleep, screen-lock, lease, and guardrail details.
+func FormatStatusTextVerboseFor(report core.StatusReport, now time.Time, lang Language) string {
+	return formatStatusTextFor(report, now, lang, true)
+}
+
+func shouldShowDisplaySleepLine(report core.StatusReport) bool {
+	ds := report.Effective.DisplaySleep
+	if ds.DriftDetected || (ds.LastError != nil && *ds.LastError != "") {
+		return true
+	}
+	switch ds.State {
+	case core.DisplaySleepError, core.DisplaySleepDisabled, core.DisplaySleepSkippedExternal:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldShowLockLine(report core.StatusReport) bool {
+	lk := report.Effective.LockOnLidClose
+	if lk.FallbackWarning != nil && *lk.FallbackWarning != "" {
+		return true
+	}
+	if lk.LastError != nil && *lk.LastError != "" {
+		return true
+	}
+	if lk.LastOutcome != nil {
+		switch *lk.LastOutcome {
+		case core.LockOutcomeFailed, core.LockOutcomeFallbackDisplayOnly:
+			return true
+		}
+	}
+	switch lk.State {
+	case core.LockStateDisabled, core.LockStateSkippedExternal:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldShowThermalLine(report core.StatusReport) bool {
+	th := report.Guardrails.Thermal
+	pressure := th.Pressure
+	if pressure == "" {
+		pressure = report.Actual.ThermalPressure
+	}
+	if pressure == "" {
+		pressure = core.ThermalUnknown
+	}
+	if th.Active || pressure == core.ThermalUnknown || pressure.TriggersThermalShutdown() {
+		return true
+	}
+	if !report.Actual.DaemonRunning {
+		return false
+	}
+	return !isThermalGuardrailOff(report)
+}
+
+func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language, verbose bool) string {
 	m := catalogFor(lang)
 	var b strings.Builder
 
@@ -180,11 +248,17 @@ func FormatStatusTextFor(report core.StatusReport, now time.Time, lang Language)
 	// Desired policy, display-sleep, lock-on-lid-close & active leases (when daemon is running).
 	if report.Actual.DaemonRunning {
 		b.WriteString(formatPolicyLineFor(report.Desired, now, m) + "\n")
-		b.WriteString(formatDisplaySleepLineFor(report, m) + "\n")
-		b.WriteString(formatLockOnLidCloseLineFor(report, m) + "\n")
+		if verbose || shouldShowDisplaySleepLine(report) {
+			b.WriteString(formatDisplaySleepLineFor(report, m) + "\n")
+		}
+		if verbose || shouldShowLockLine(report) {
+			b.WriteString(formatLockOnLidCloseLineFor(report, m) + "\n")
+		}
 
 		if len(report.Desired.ActiveLeases) == 0 {
-			b.WriteString(m.StatusLeasesNone)
+			if verbose {
+				b.WriteString(m.StatusLeasesNone)
+			}
 		} else {
 			b.WriteString(fmt.Sprintf(m.StatusLeasesHeaderFmt, len(report.Desired.ActiveLeases)))
 			for _, lease := range report.Desired.ActiveLeases {
@@ -218,7 +292,9 @@ func FormatStatusTextFor(report core.StatusReport, now time.Time, lang Language)
 	}
 
 	// Thermal guardrail line (spec section 3.3.5).
-	b.WriteString(formatThermalLineFor(report, m) + "\n")
+	if verbose || shouldShowThermalLine(report) {
+		b.WriteString(formatThermalLineFor(report, m) + "\n")
+	}
 	return b.String()
 }
 

@@ -152,20 +152,24 @@ Flags:
 说明:
   - lease stop 仅允许停止当前用户自己的租约（或由 root 执行）。
 `,
-		status: `lid-awake status [--json]
+		status: `lid-awake status [--verbose] [--json]
 
-  查看当前合盖后是否会睡眠、电源与电量、合盖熄屏与锁屏配置及生效状态、持久策略与活跃 run 保活任务。
+  查看当前合盖后是否会睡眠、电源与盒盖简况及生效条件；异常、非就绪或活跃任务会自动展示，
+  传 --verbose 可查看完整 7 项细节。
 
 Flags:
-  --json        以稳定 JSON Schema（schema_version=1）输出状态
+  --verbose     输出完整状态（含就绪的合盖熄屏/锁屏细节、空保活任务行与已关闭的温度护栏详情）
+  --json        以稳定 JSON Schema（schema_version=1）输出完整状态
   -h, --help    显示帮助信息
 
 示例:
   lid-awake status
+  lid-awake status --verbose
   lid-awake status --json
 
 说明:
-  - 展示实时系统热压力等级与温度护栏状态（trapping 及以上触发锁定保护，不自动恢复）。
+  - 默认输出精简高频信息；当合盖熄屏/锁屏非就绪或异常、存在活跃保活任务，或温度护栏已开启/告警/降级时会自动展开对应行。
+  - 温度护栏默认在热压力达到 trapping 及以上触发锁定保护（不自动恢复）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -422,20 +426,24 @@ Flags:
 說明:
   - lease stop 僅允許停止目前使用者自己的租約（或由 root 執行）。
 `,
-		status: `lid-awake status [--json]
+		status: `lid-awake status [--verbose] [--json]
 
-  查看目前合蓋後是否會睡眠、電源與電量、合蓋熄屏與鎖屏設定及生效狀態、持久策略與活躍 run 保活任務。
+  查看目前合蓋後是否會睡眠、電源與盒蓋簡況及生效條件；異常、非就緒或活躍任務會自動顯示，
+  傳入 --verbose 可查看完整 7 項細節。
 
 Flags:
-  --json        以穩定 JSON Schema（schema_version=1）輸出狀態
+  --verbose     輸出完整狀態（含就緒的合蓋熄屏/鎖屏細節、空保活任務列與已關閉的溫度護欄詳情）
+  --json        以穩定 JSON Schema（schema_version=1）輸出完整狀態
   -h, --help    顯示說明資訊
 
 範例:
   lid-awake status
+  lid-awake status --verbose
   lid-awake status --json
 
 說明:
-  - 展示即時系統熱壓力等級與溫度護欄狀態（trapping 及以上觸發鎖定保護，不自動恢復）。
+  - 預設輸出精簡高頻資訊；當合蓋熄屏/鎖屏非就緒或異常、存在活躍保活任務，或溫度護欄已開啟/告警/降級時會自動展開對應列。
+  - 溫度護欄預設在熱壓力達到 trapping 及以上觸發鎖定保護（不自動恢復）。
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -693,21 +701,24 @@ Examples:
 Notes:
   - lease stop only allows stopping leases owned by the current user (or when run as root).
 `,
-		status: `lid-awake status [--json]
+		status: `lid-awake status [--verbose] [--json]
 
-  Show whether closing the lid will sleep, power and battery state, lid-close display-sleep and lock settings/state,
-  persistent policy, and active run keep-awake leases.
+  Show whether closing the lid will sleep, power/lid summary, and active policy.
+  Non-ready/error states and active leases appear automatically; pass --verbose for all details.
 
 Flags:
-  --json        Output status in stable JSON Schema (schema_version=1)
+  --verbose     Show full status details (including ready display-sleep/lock details, empty leases, and off guardrail state)
+  --json        Output full status in stable JSON Schema (schema_version=1)
   -h, --help    Show help information
 
 Examples:
   lid-awake status
+  lid-awake status --verbose
   lid-awake status --json
 
 Notes:
-  - Displays real-time system thermal pressure and thermal guardrail state (triggers and locks at trapping or above with no auto-recovery).
+  - Default output stays concise; lid display-sleep/lock lines appear when non-ready or abnormal, leases appear when active, and thermal status appears when enabled, degraded, or triggered/high.
+  - Thermal guardrail triggers and locks at trapping or above with no auto-recovery.
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -966,21 +977,24 @@ Examples:
 説明:
   - lease stop は現在のユーザー自身のリース（または root 実行時）のみ停止できます。
 `,
-		status: `lid-awake status [--json]
+		status: `lid-awake status [--verbose] [--json]
 
-  現在蓋を閉じるとスリープするか、電源とバッテリー、蓋閉じ画面消灯・ロック設定と有効状態、
-  永続ポリシーおよび実行中 run リースを表示します。
+  現在蓋を閉じるとスリープするか、電源・蓋の概要と適用条件を表示します。
+  非待機・異常状態や実行中リースは自動で表示され、--verbose で全 7 項目の詳細を表示できます。
 
 フラグ:
-  --json        安定した JSON Schema（schema_version=1）で状態を出力
+  --verbose     詳細表示（待機中の画面消灯・ロック詳細、空のリース行、無効時の温度ガードレール詳細を含む）
+  --json        安定した JSON Schema（schema_version=1）で完全な状態を出力
   -h, --help    ヘルプを表示
 
 例:
   lid-awake status
+  lid-awake status --verbose
   lid-awake status --json
 
 説明:
-  - リアルタイムのシステム熱負荷レベルと温度ガードレール状態を表示します（trapping 以上でロック保護が作動し自動再開しません）。
+  - 既定は簡潔な表示です。画面消灯・ロックが非待機/異常の場合、実行中リースがある場合、または温度ガードレールが有効/警告/フォールバック中/高熱負荷の場合は該当行を自動表示します。
+  - 温度ガードレールは trapping 以上でロック保護が作動し自動再開しません。
 `,
 		config: `lid-awake config <get|set> [key] [value]
 
@@ -1237,21 +1251,24 @@ Examples:
 설명:
   - lease stop 은 현재 사용자 본인의 리스(또는 root 실행 시)만 중지할 수 있습니다.
 `,
-		status: `lid-awake status [--json]
+		status: `lid-awake status [--verbose] [--json]
 
-  현재 덮개를 닫으면 잠자기에 드는지 여부, 전원/배터리, 덮개 화면 끄기·잠금 설정과 적용 상태,
-  영구 정책 및 활성 run 유지 작업을 확인합니다.
+  현재 덮개를 닫으면 잠자기에 드는지 여부, 전원/덮개 요약과 적용 조건을 확인합니다.
+  비대기·이상 상태나 활성 리스는 자동으로 표시되며, --verbose 로 전체 7개 항목을 볼 수 있습니다.
 
 플래그:
-  --json        안정적인 JSON Schema (schema_version=1)로 상태 출력
+  --verbose     전체 상세 출력 (대기 중인 화면 끄기/잠금 세부 정보, 빈 리스 항목, 꺼진 온도 가드레일 정보 포함)
+  --json        안정적인 JSON Schema (schema_version=1)로 전체 상태 출력
   -h, --help    도움말 표시
 
 예시:
   lid-awake status
+  lid-awake status --verbose
   lid-awake status --json
 
 설명:
-  - 실시간 시스템 발열 압력 수준과 온도 가드레일 상태를 표시합니다(trapping 이상에서 잠금 보호 작동, 자동 복구 안 함).
+  - 기본 출력은 간결하게 유지되며, 화면 끄기/잠금이 비대기 또는 이상 상태이거나 활성 리스가 있을 때, 또는 온도 가드레일이 활성화·경고·폴백·고발열 상태일 때 해당 항목을 자동 표시합니다.
+  - 온도 가드레일은 trapping 이상에서 잠금 보호가 작동하며 자동 복구하지 않습니다.
 `,
 		config: `lid-awake config <get|set> [key] [value]
 

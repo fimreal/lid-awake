@@ -295,6 +295,11 @@ func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
 				}
 			}
 
+			_, stHelp, _ := runCLI(app, "status", "--help")
+			if !strings.Contains(stHelp, "--verbose") || !strings.Contains(stHelp, "--json") {
+				t.Errorf("[%s] status --help missing --verbose or --json", lang)
+			}
+
 			_, cfgHelp, _ := runCLI(app, "config", "--help")
 			if !strings.Contains(cfgHelp, "thermal-guardrail") {
 				t.Errorf("[%s] config --help missing thermal-guardrail", lang)
@@ -472,27 +477,32 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 	for _, lang := range SupportedLanguages {
 		t.Run(string(lang), func(t *testing.T) {
 			for _, tc := range reports {
-				out := FormatStatusTextFor(tc.report, now, lang)
-				if strings.TrimSpace(out) == "" || !utf8.ValidString(out) {
-					t.Fatalf("[%s/%s] empty or invalid UTF-8 output", lang, tc.name)
-				}
-				if strings.Contains(out, `\n`) || strings.Contains(out, "%!") {
-					t.Fatalf("[%s/%s] formatting defect in status output:\n%s", lang, tc.name, out)
-				}
-				if !strings.Contains(out, "92%") && tc.name == "active_with_policy_leases_drift_and_display" {
-					t.Fatalf("[%s/%s] missing battery detail:\n%s", lang, tc.name, out)
-				}
-				if tc.name == "active_with_policy_leases_drift_and_display" {
-					for _, must := range []string{"lease-2", "--on battery, --display-sleep 0, --lock-on-lid-close off", "lid-awake lease stop lease-2", "config-drift"} {
-						if !strings.Contains(out, must) {
-							t.Errorf("[%s/%s] missing %q in:\n%s", lang, tc.name, must, out)
+				concise := FormatStatusTextFor(tc.report, now, lang)
+				verbose := FormatStatusTextVerboseFor(tc.report, now, lang)
+				for modeName, out := range map[string]string{"concise": concise, "verbose": verbose} {
+					if strings.TrimSpace(out) == "" || !utf8.ValidString(out) {
+						t.Fatalf("[%s/%s/%s] empty or invalid UTF-8 output", lang, tc.name, modeName)
+					}
+					if strings.Contains(out, `\n`) || strings.Contains(out, "%!") {
+						t.Fatalf("[%s/%s/%s] formatting defect in status output:\n%s", lang, tc.name, modeName, out)
+					}
+					if !strings.Contains(out, "92%") && tc.name == "active_with_policy_leases_drift_and_display" {
+						t.Fatalf("[%s/%s/%s] missing battery detail:\n%s", lang, tc.name, modeName, out)
+					}
+					if tc.name == "active_with_policy_leases_drift_and_display" {
+						for _, must := range []string{"lease-2", "--on battery, --display-sleep 0, --lock-on-lid-close off", "lid-awake lease stop lease-2", "config-drift"} {
+							if !strings.Contains(out, must) {
+								t.Errorf("[%s/%s/%s] missing %q in:\n%s", lang, tc.name, modeName, must, out)
+							}
+						}
+					}
+					if tc.name == "low_battery_and_warnings" {
+						if !strings.Contains(out, "low-battery") || !strings.Contains(out, "18%") {
+							t.Errorf("[%s/%s/%s] missing low-battery details:\n%s", lang, tc.name, modeName, out)
 						}
 					}
 				}
 				if tc.name == "low_battery_and_warnings" {
-					if !strings.Contains(out, "low-battery") || !strings.Contains(out, "18%") {
-						t.Errorf("[%s/%s] missing low-battery details:\n%s", lang, tc.name, out)
-					}
 					warnings := StatusWarningsFor(tc.report, lang)
 					if len(warnings) < 5 {
 						t.Errorf("[%s/%s] expected >=5 warnings, got %d: %v", lang, tc.name, len(warnings), warnings)
@@ -508,28 +518,31 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 			for _, r := range extraReasons {
 				rep := reports[1].report
 				rep.Effective.Reason = r
-				out := FormatStatusTextFor(rep, now, lang)
-				if strings.Contains(out, "%!") || strings.Contains(out, `\n`) || !strings.Contains(out, string(*r)) {
-					t.Errorf("[%s] reason %s formatting issue:\n%s", lang, *r, out)
+				for _, out := range []string{FormatStatusTextFor(rep, now, lang), FormatStatusTextVerboseFor(rep, now, lang)} {
+					if strings.Contains(out, "%!") || strings.Contains(out, `\n`) || !strings.Contains(out, string(*r)) {
+						t.Errorf("[%s] reason %s formatting issue:\n%s", lang, *r, out)
+					}
 				}
 			}
 			for _, o := range extraOutcomes {
 				rep := reports[0].report
 				rep.Effective.LockOnLidClose.LastOutcome = o
-				out := FormatStatusTextFor(rep, now, lang)
-				if strings.Contains(out, "%!") || strings.Contains(out, `\n`) {
-					t.Errorf("[%s] outcome %s formatting issue:\n%s", lang, *o, out)
+				for _, out := range []string{FormatStatusTextFor(rep, now, lang), FormatStatusTextVerboseFor(rep, now, lang)} {
+					if strings.Contains(out, "%!") || strings.Contains(out, `\n`) {
+						t.Errorf("[%s] outcome %s formatting issue:\n%s", lang, *o, out)
+					}
 				}
 			}
 
 			// Thermal guardrail branches: enabled (heavy active, cooled locked, unknown degraded, daemon stopped)
-			// and disabled (off nominal, off heavy warning, off unknown).
+			// and disabled (off nominal, off trapping, off unknown).
 			thermalCases := []struct {
 				name           string
 				daemonRunning  bool
 				guardrailMode  core.ThermalGuardrailMode
 				pressure       core.ThermalPressure
 				active         bool
+				wantInConcise  bool
 				wantSubstrings []string
 				wantWarnCount  int
 			}{
@@ -539,6 +552,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalTrapping,
 					active:         true,
+					wantInConcise:  true,
 					wantSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
 					wantWarnCount:  1,
 				},
@@ -548,6 +562,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalNominal,
 					active:         true,
+					wantInConcise:  true,
 					wantSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
 					wantWarnCount:  1,
 				},
@@ -557,6 +572,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalHeavy,
 					active:         false,
+					wantInConcise:  true,
 					wantSubstrings: []string{"heavy", "trapping"},
 					wantWarnCount:  0,
 				},
@@ -566,6 +582,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalUnknown,
 					active:         false,
+					wantInConcise:  true,
 					wantSubstrings: []string{"unknown", "trapping"},
 					wantWarnCount:  1,
 				},
@@ -575,7 +592,18 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOn,
 					pressure:       core.ThermalModerate,
 					active:         false,
+					wantInConcise:  false,
 					wantSubstrings: []string{"moderate"},
+					wantWarnCount:  0,
+				},
+				{
+					name:           "thermal_daemon_stopped_unknown",
+					daemonRunning:  false,
+					guardrailMode:  core.ThermalGuardrailOn,
+					pressure:       core.ThermalUnknown,
+					active:         false,
+					wantInConcise:  true,
+					wantSubstrings: []string{"unknown"},
 					wantWarnCount:  0,
 				},
 				{
@@ -584,6 +612,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOff,
 					pressure:       core.ThermalNominal,
 					active:         false,
+					wantInConcise:  false,
 					wantSubstrings: []string{"nominal"},
 					wantWarnCount:  0,
 				},
@@ -593,6 +622,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOff,
 					pressure:       core.ThermalTrapping,
 					active:         false,
+					wantInConcise:  true,
 					wantSubstrings: []string{"trapping"},
 					wantWarnCount:  0,
 				},
@@ -602,6 +632,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					guardrailMode:  core.ThermalGuardrailOff,
 					pressure:       core.ThermalUnknown,
 					active:         false,
+					wantInConcise:  true,
 					wantSubstrings: []string{"unknown"},
 					wantWarnCount:  0,
 				},
@@ -636,13 +667,22 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 				if tc.active {
 					rep.Effective.Reason = &reasonThermal
 				}
-				out := FormatStatusTextFor(rep, now, lang)
-				if strings.Contains(out, "%!") || strings.Contains(out, `\n`) || !utf8.ValidString(out) {
-					t.Errorf("[%s/%s] malformed thermal status:\n%s", lang, tc.name, out)
+				concise := FormatStatusTextFor(rep, now, lang)
+				verbose := FormatStatusTextVerboseFor(rep, now, lang)
+				for modeName, out := range map[string]string{"concise": concise, "verbose": verbose} {
+					if strings.Contains(out, "%!") || strings.Contains(out, `\n`) || !utf8.ValidString(out) {
+						t.Errorf("[%s/%s/%s] malformed thermal status:\n%s", lang, tc.name, modeName, out)
+					}
 				}
 				for _, sub := range tc.wantSubstrings {
-					if !strings.Contains(out, sub) {
-						t.Errorf("[%s/%s] missing %q in:\n%s", lang, tc.name, sub, out)
+					if !strings.Contains(verbose, sub) {
+						t.Errorf("[%s/%s/verbose] missing %q in:\n%s", lang, tc.name, sub, verbose)
+					}
+					if tc.wantInConcise && !strings.Contains(concise, sub) {
+						t.Errorf("[%s/%s/concise] missing %q in:\n%s", lang, tc.name, sub, concise)
+					}
+					if !tc.wantInConcise && strings.Contains(concise, sub) {
+						t.Errorf("[%s/%s/concise] should omit %q in:\n%s", lang, tc.name, sub, concise)
 					}
 				}
 				warns := StatusWarningsFor(rep, lang)

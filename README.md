@@ -59,7 +59,8 @@ lid-awake run -- make -j8                 # 前台运行，透传输出与退出
 lid-awake run --detach -- rsync -av ./data remote:/backup   # 后台脱离终端，SSH 断开也不中断
 
 # 查看与租约管理
-lid-awake status                          # 当前是否防睡、供电/电量、合盖/外接屏、锁屏与活跃租约
+lid-awake status                          # 默认精简查看：是否防睡、供电/盒盖、生效条件（异常或活跃任务自动展开）
+lid-awake status --verbose                # 查看完整状态细节（含就绪的熄屏/锁屏细节、空任务行与护栏详情）
 lid-awake lease list                      # 查看活跃的 run 租约（后台任务日志路径等）
 lid-awake lease stop lease-1              # 停止指定租约并终止对应后台任务
 lid-awake config get                      # 查看持久策略与全局配置

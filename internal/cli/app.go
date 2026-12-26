@@ -457,6 +457,7 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	lang := CurrentLanguage()
 	m := catalogFor(lang)
 	asJSON := false
+	verbose := false
 	for _, arg := range args {
 		switch arg {
 		case "-h", "--help":
@@ -465,6 +466,8 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 			return ExitOK
 		case "--json":
 			asJSON = true
+		case "--verbose":
+			verbose = true
 		default:
 			_, _ = fmt.Fprintf(a.Stderr, m.ErrStatusUnsupportedArgFmt, arg)
 			return ExitInvalidArg
@@ -499,7 +502,11 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 		return exitCode
 	}
 
-	_, _ = io.WriteString(a.Stdout, FormatStatusTextFor(report, a.now(), lang))
+	if verbose {
+		_, _ = io.WriteString(a.Stdout, FormatStatusTextVerboseFor(report, a.now(), lang))
+	} else {
+		_, _ = io.WriteString(a.Stdout, FormatStatusTextFor(report, a.now(), lang))
+	}
 	a.printStatusWarnings(report)
 	return exitCode
 }

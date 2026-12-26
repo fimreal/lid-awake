@@ -72,7 +72,7 @@ func TestCompletionScriptsCoverageAndSecurity(t *testing.T) {
 		"update",
 	}
 	flagNames := []string{
-		"on", "for", "detach", "display-sleep", "lock-on-lid-close", "json", "idempotent", "help",
+		"on", "for", "detach", "display-sleep", "lock-on-lid-close", "verbose", "json", "idempotent", "help",
 	}
 	forbiddenTokens := []string{
 		// Hidden/internal/unreleased commands & flags
@@ -471,6 +471,13 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			wantExact: true,
 		},
 		{
+			name:      "status_flags",
+			words:     []string{"lid-awake", "status", ""},
+			cword:     2,
+			wantAll:   []string{"--verbose", "--json", "-h", "--help"},
+			wantExact: true,
+		},
+		{
 			name:      "run_flags_before_dashdash",
 			words:     []string{"lid-awake", "run", ""},
 			cword:     2,
@@ -794,7 +801,7 @@ fi
 		{
 			name:      "status_flags",
 			input:     "lid-awake status ",
-			wantAll:   []string{"--json", "-h", "--help"},
+			wantAll:   []string{"--verbose", "--json", "-h", "--help"},
 			wantExact: true,
 		},
 		{
