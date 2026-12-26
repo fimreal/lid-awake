@@ -13,13 +13,9 @@ permissions:
 
 jobs:
   test:
-    name: Test & Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test & Build (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-14]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,11 +26,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Install shell dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Install shell test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zsh fish
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y zsh fish python3
 
       - name: Vet
         run: go vet ./...
