@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -340,15 +341,24 @@ if !tag_bin.empty? && Gem::Version.new(LidAwake.declared_version) < Gem::Version
   assert_eq(f_def.completion_calls.length, 0, "old binary must skip completions via capability probe")
 end
 
-# 2. Real HEAD CLI with version >= MIN_HOOK_VERSION: install generates completions, post_install runs real CLI cleanly.
+# 2. Real HEAD CLI with version >= MIN_HOOK_VERSION: install generates completions;
+#    post_install executes the real CLI ONLY when non-root so running tests as root on darwin/arm64
+#    can NEVER reach an unisolated P3 system install (root P3 is covered by isolated Go unit tests).
 hdir = setup_bin_dir(work_dir, "head-bin", head_bin)
 f_head = LidAwake.new(hdir, hdir, min_hook_ver)
 f_head.instance_variable_set(:@bin, hdir)
 f_head.install
 assert_eq(f_head.completion_calls.length, 1, "HEAD install must generate completions")
 assert_eq(f_head.completion_calls[0][1], "completion", "HEAD completion subcommand")
-f_head.post_install
-assert_eq(f_head.warnings.length, 0, "HEAD post_install with real CLI must exit 0 with zero warnings")
+if Process.euid == 0
+  ENV["HOMEBREW_LID_AWAKE_SKIP_INSTALL"] = "1"
+  f_head.post_install
+  assert_eq(f_head.warnings.length, 0, "HEAD post_install with skip env under root must exit 0 with zero warnings")
+  ENV.delete("HOMEBREW_LID_AWAKE_SKIP_INSTALL")
+else
+  f_head.post_install
+  assert_eq(f_head.warnings.length, 0, "HEAD post_install with real non-root CLI must exit 0 with zero warnings")
+end
 cav_head = f_head.caveats
 raise "HEAD caveats missing root fixed path" unless cav_head.include?("/Library/Application Support/lid-awake/lid-awake")
 raise "HEAD caveats missing skip env" unless cav_head.include?("HOMEBREW_LID_AWAKE_SKIP_INSTALL=1")
@@ -440,6 +450,13 @@ func verifyHeadCLIHooks(t *testing.T, ctx context.Context, headBin, tmpDir strin
 		t.Fatalf("head CLI install --from-brew (skip env) failed: %v\n%s", err, string(out))
 	}
 
+	// Never execute unisolated real `install --from-brew` without skip env as root
+	// (especially on darwin/arm64 where P3 could install to system paths); root P3 is
+	// verified with isolated temp dirs and injected dependencies in internal/install & internal/cli.
+	if os.Geteuid() == 0 {
+		t.Logf("skipping unisolated real `install --from-brew` execution under root (euid=0, %s/%s)", runtime.GOOS, runtime.GOARCH)
+		return
+	}
 	nonBlockCmd := exec.CommandContext(ctx, headBin, "install", "--from-brew")
 	nonBlockCmd.Env = append(os.Environ(),
 		"HOMEBREW_LID_AWAKE_SKIP_INSTALL=",

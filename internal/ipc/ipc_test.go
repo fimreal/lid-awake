@@ -523,44 +523,58 @@ func TestIPCLeaseListStopPolicyAndOwnershipAuth(t *testing.T) {
 }
 
 func TestIsDaemonUnavailableExcludesPermAndTimeout(t *testing.T) {
-	if !IsDaemonUnavailable(syscall.ENOENT) {
-		t.Fatal("ENOENT must be treated as daemon unavailable")
+	// Deterministic errno / net.OpError classification matrix (spec §13.2).
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"enoent", syscall.ENOENT, true},
+		{"econnrefused", syscall.ECONNREFUSED, true},
+		{"operr_enoent", &net.OpError{Op: "dial", Net: "unix", Err: syscall.ENOENT}, true},
+		{"operr_econnrefused", &net.OpError{Op: "dial", Net: "unix", Err: syscall.ECONNREFUSED}, true},
+		{"eacces", syscall.EACCES, false},
+		{"eperm", syscall.EPERM, false},
+		{"err_permission", os.ErrPermission, false},
+		{"deadline_exceeded", context.DeadlineExceeded, false},
+		{"operr_eacces", &net.OpError{Op: "dial", Net: "unix", Err: syscall.EACCES}, false},
+		{"operr_enotsock", &net.OpError{Op: "dial", Net: "unix", Err: syscall.ENOTSOCK}, false},
+		{"eio", syscall.EIO, false},
+		{"operr_eio", &net.OpError{Op: "dial", Net: "unix", Err: syscall.EIO}, false},
+		{"operr_enotdir", &net.OpError{Op: "dial", Net: "unix", Err: syscall.ENOTDIR}, false},
 	}
-	if !IsDaemonUnavailable(syscall.ECONNREFUSED) {
-		t.Fatal("ECONNREFUSED must be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(syscall.EACCES) {
-		t.Fatal("EACCES must NOT be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(syscall.EPERM) {
-		t.Fatal("EPERM must NOT be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(os.ErrPermission) {
-		t.Fatal("os.ErrPermission must NOT be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(context.DeadlineExceeded) {
-		t.Fatal("DeadlineExceeded must NOT be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(&net.OpError{Op: "dial", Err: syscall.EACCES}) {
-		t.Fatal("net.OpError wrapping EACCES must NOT be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(syscall.EIO) {
-		t.Fatal("EIO must NOT be treated as daemon unavailable")
-	}
-	if IsDaemonUnavailable(&net.OpError{Op: "dial", Err: syscall.EIO}) {
-		t.Fatal("net.OpError wrapping EIO must NOT be treated as daemon unavailable")
+	for _, tc := range cases {
+		if got := IsDaemonUnavailable(tc.err); got != tc.want {
+			t.Errorf("%s: IsDaemonUnavailable(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
 	}
 
-	// Dialing a regular file (ENOTSOCK / non-socket error) must NOT be misclassified as daemon unavailable.
-	notASocket := filepath.Join(t.TempDir(), "regular-file")
-	if err := os.WriteFile(notASocket, []byte("x"), 0o600); err != nil {
+	// Real dial checks using a short temporary directory (avoids sun_path ENAMETOOLONG).
+	shortDir, err := os.MkdirTemp("", "la-")
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewClient(notASocket).Ping(context.Background())
-	if err == nil {
-		t.Fatal("expected ping error for non-socket file")
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	// 1. Missing socket path -> ENOENT -> IsDaemonUnavailable == true.
+	_, err = NewClient(filepath.Join(shortDir, "missing.sock")).Ping(context.Background())
+	if !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("missing socket expected ENOENT, got: %v", err)
+	}
+	if !IsDaemonUnavailable(err) {
+		t.Fatalf("missing socket ENOENT must be classified as IsDaemonUnavailable: %v", err)
+	}
+
+	// 2. Non-directory component in socket path -> ENOTDIR on both Linux and macOS -> IsDaemonUnavailable == false.
+	regFile := filepath.Join(shortDir, "f")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewClient(filepath.Join(regFile, "s")).Ping(context.Background())
+	if !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("non-directory parent expected ENOTDIR, got: %v", err)
 	}
 	if IsDaemonUnavailable(err) {
-		t.Fatalf("non-socket dial error must NOT be classified as IsDaemonUnavailable: %v", err)
+		t.Fatalf("ENOTDIR dial error must NOT be classified as IsDaemonUnavailable: %v", err)
 	}
 }
