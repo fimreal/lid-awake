@@ -99,12 +99,13 @@
 - **Plist 路径**：`/Library/LaunchDaemons/com.lid-awake.daemon.plist`
 - **Label**：`com.lid-awake.daemon`
 - **文件属主与权限**：`root:wheel`，`0644`
+- **root 托管固定二进制路径**：`/Library/Application Support/lid-awake/lid-awake`（父目录 `/Library/Application Support/lid-awake` 与二进制本身均属 `root:wheel`，权限 `0755`，普通用户不可写，严禁软链）
 - **关键配置项**：
-  - `ProgramArguments`：`["<installed-binary-path>", "daemon"]`（Homebrew 托管安装满足 §13.3 路径安全校验时优先写入稳定的 Homebrew `opt_bin` 路径，否则写入解析后的真实绝对路径）
+  - `ProgramArguments`：`["/Library/Application Support/lid-awake/lid-awake", "daemon"]`（plist 仅引用该 root 管理的固定路径，严禁指向 Homebrew `opt`/Cellar 或任意非 root 可写路径，详见 §13.3）
   - `RunAtLoad`：`true`
   - `KeepAlive`：`true`
   - `StandardOutPath` / `StandardErrorPath`：`/var/log/lid-awake.log`（或统一日志路径，由 daemon 控制日志精简输出）
-- **升级与幂等约束**：Homebrew `brew install` / `brew upgrade` 触发的 `post_install` 钩子遵循 §13 幂等与非特权边界，已加载 plist 时不重复 `bootstrap`。
+- **升级与幂等约束**：Homebrew `brew install` / `brew upgrade` 触发的 `post_install` 钩子仅作只读检查与提示，遵循 §13 幂等与非特权边界；部署新版 daemon 或迁移旧 plist（曾指向 Cellar / `/usr/local/bin` 等路径）必须显式运行 `sudo lid-awake install`，不能仅靠 `launchctl kickstart`。
 
 ### 2.3 安全边界
 
@@ -726,7 +727,7 @@ lid-awake config <get|set> [key] [value]
      - 读取系统当前 `pmset -g custom`，分别提取 `AC Power` 与 `Battery Power` 的 `displaysleep` 分钟数（若某项缺失则回退至 `pmset -g` 的 `displaysleep`；若读取失败则记录日志，不阻断安装，但 `original_display_sleep` 置为 `null` 并提示用户）。
      - **重装保护**：若 `/var/db/lid-awake/daemon.json` 已存在且包含有效的 `original_display_sleep`，重复执行 `sudo lid-awake install` 时**保留既有 `original_display_sleep`**（以及未完成的 `display_sleep_override_active` 状态），避免在 `displaysleep` 处于覆写态时重装把 `1` 误存为安装前原值。
   4. 确保 `~/.lid-awake` 目录存在，归该管理员用户所有（`uid:gid`），权限 `0700`。
-  5. 确定当前可执行文件绝对路径（若当前二进制由 Homebrew 托管且满足 §13.3 稳定 `opt_bin` 路径安全校验，优先写入 `/opt/homebrew/opt/lid-awake/bin/lid-awake` 或 `/usr/local/opt/lid-awake/bin/lid-awake`，否则写入解析后的真实绝对路径），写入 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`（权限 `0644`，属主 `root:wheel`）。
+  5. **原子部署 root 管理的固定 daemon 二进制**：校验 `/Library/Application Support/lid-awake` 目录链不含符号链接且属 `root:wheel`、权限 `0755`（非组/全局可写），将当前经管理员显式执行的 `lid-awake` 二进制通过同目录临时文件 → `chmod 0755` → `chown root:wheel` → `fsync` → `os.Rename` 原子部署至 `/Library/Application Support/lid-awake/lid-awake`（并尽力对父目录 `fsync`）；随后写入 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`（权限 `0644`，属主 `root:wheel`），其 `ProgramArguments` 固定引用 `["/Library/Application Support/lid-awake/lid-awake", "daemon"]`（绝不引用 Homebrew `opt`/Cellar 或其他非 root 可写路径，详见 §13.3）。
   6. 若服务已加载，先 `launchctl bootout system/com.lid-awake.daemon`（忽略未加载错误），随后**短暂等待卸载完成**（实现层使用可注入等待函数以便单测）再执行 `launchctl bootstrap system /Library/LaunchDaemons/com.lid-awake.daemon.plist`。若 `bootstrap` 因旧服务尚未卸载干净返回 `EIO` / `exit status 5`（如 `Bootstrap failed: 5: Input/output error`），**重试一次**（先再执行 `bootout` 忽略未加载错误、短暂等待后再执行 `bootstrap`）；非 `EIO` / `exit status 5` 错误不重试直接失败；重试仍失败则返回明确错误（保留原 `launchctl` 输出与日志路径 `/var/log/lid-awake.log`），返回退出码 `1`。
   7. 轮询等待 `/var/run/lid-awake.sock` 就绪并通过 `ping` 健康检查（超时如 5s 失败则返回退出码 `1` 并提示查看日志）。
   8. **仅首次安装**默认处于 `enabled=false`（不自动开启防睡，默认配置为 `display_sleep=1`、`lock_on_lid_close=on`、`min_battery=20`）；重复执行 `install` 会保留既有 `~/.lid-awake/state.json` 的持久策略与 `enabled` 状态。安装成功提示必须根据实际 `state.json` 的 `enabled` 状态输出（覆盖五种语言变体；文件不存在、不可读或损坏时降级为默认关闭文案），不得无条件提示「当前处于关闭状态」：
@@ -739,7 +740,7 @@ lid-awake config <get|set> [key] [value]
      - 若恢复 `displaysleep` 的 `pmset` 调用失败：向 stderr 报错并给出可直接复制执行的手动恢复命令（如 `sudo pmset -c displaysleep <ac> && sudo pmset -b displaysleep <battery>`），返回退出码 `1`。
      - 若 `daemon.json` 不存在或缺少 `original_display_sleep`（例如从旧 MVP 升级未重装）：跳过盲目覆盖。该字段可能表示旧状态或未记录快照，不应断言当前 displaysleep 读取失败；应提示「无法自动确认原始值，卸载可能无法还原；如需调整请手动执行 `sudo pmset -a displaysleep <分钟>`」，继续执行后续卸载步骤。
   3. 执行 `launchctl bootout system/com.lid-awake.daemon` 停止并卸载后台服务（若未加载则继续）。
-  4. 删除 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`、`/var/run/lid-awake.sock`、`/var/db/lid-awake/daemon.json`（及空目录 `/var/db/lid-awake`），以及该管理员用户家目录下的 `~/.lid-awake/state.json`（及空目录 `~/.lid-awake`）。
+  4. 删除 `/Library/LaunchDaemons/com.lid-awake.daemon.plist`、`/Library/Application Support/lid-awake/lid-awake`（及空目录 `/Library/Application Support/lid-awake`）、`/var/run/lid-awake.sock`、`/var/db/lid-awake/daemon.json`（及空目录 `/var/db/lid-awake`），以及该管理员用户家目录下的 `~/.lid-awake/state.json`（及空目录 `~/.lid-awake`）。
   5. 输出卸载完成确认（明确说明已恢复默认合盖睡眠与原始 `displaysleep` 设置）。即使卸载前处于温度护栏锁定态，上述固定顺序与还原行为完全不变。
 
 #### 3.3.7 `lid-awake version` 与 `lid-awake upgrade [tag]`
@@ -778,7 +779,7 @@ lid-awake config <get|set> [key] [value]
     4. **用户数据保护**：整个升级流程**绝不删除或修改** `~/.lid-awake`（`state.json`、`logs/`）与 `/var/db/lid-awake/daemon.json`。
   - **Daemon 运行态提示与不自动 `install`**：
     - `upgrade` **绝不自动执行 `lid-awake install`**，也不自动重启 LaunchDaemon。
-    - 升级前通过 UDS `ping` 检测 daemon 是否正在运行：若检测到 daemon 正在运行，虽采用同目录 `rename` 原子替换（避免覆写正在执行的 inode），但后台进程仍运行旧版二进制；CLI 必须显式给出提示，建议升级完成后按需重启后台服务（如 `sudo launchctl kickstart -k system/com.lid-awake.daemon` 或 `sudo lid-awake install`）以生效新版本，并说明不会影响 `~/.lid-awake` 配置与状态。
+    - 升级前通过 UDS `ping` 检测 daemon 是否正在运行：若检测到 daemon 正在运行，虽采用同目录 `rename` 原子替换（避免覆写正在执行的 inode），但后台进程仍运行已部署在 `/Library/Application Support/lid-awake/lid-awake` 的旧版二进制；CLI 必须显式给出提示，建议升级完成后按需运行 `sudo lid-awake install` 将新版原子部署到 root 托管路径并重启后台服务（单靠 `launchctl kickstart` 不会替换已部署的 daemon 二进制），并说明不会影响 `~/.lid-awake` 配置与状态。
   - **macOS 签名与 Gatekeeper 提示**：
     - GitHub Release 产物当前仅做 ad-hoc 签名（未 Apple Developer ID 签名/未公证，见 QEST-249），替换后首次运行可能触发 macOS Gatekeeper 拦截。
     - 升级成功输出中必须明确包含：升级前后版本、目标二进制路径、旧版本备份路径及回滚命令，以及 Gatekeeper 解除提示（在 Finder 右键打开，或在终端执行 `xattr -d com.apple.quarantine <target>`）。
@@ -1351,10 +1352,10 @@ trigger_lock_on_lid_close   = want_awake
 
 | 退出码 | 含义 | 典型场景 |
 |---|---|---|
-| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效、`run --detach` 后台拉起成功立即返回、`config set` 生效、`lease list` 含空列表、`lease stop` 停止成功或进程已退出时的幂等释放、`upgrade` 升级/降级成功或已是最新无需下载、`completion <bash\|zsh\|fish>` 输出静态脚本、`install --idempotent` 检测到已加载时幂等跳过、`install --from-brew` 完成非阻断检查或引导） |
-| `1` | 运行时错误或目标不存在 | `pmset` 执行失败（含 `uninstall` 还原 `disablesleep` 或 `displaysleep` 失败）、文件 I/O 异常（含 `completion` 写入 `stdout` 失败）、daemon 内部错误、`run` 子进程启动或脱离失败、`lease stop` 指定的 `<lease_id>` 不存在（`not_found`）或终止进程遇系统错误、`upgrade` 网络不可达/GitHub API 失败（含 404/403/5xx）/无匹配产物/SHA256 校验失败/解包或替换 I/O 失败、`reset` 暂未开放 |
+| `0` | 成功 | 命令正常完成（含电池供电下 `enable` 成功记录策略但暂不生效、`run --detach` 后台拉起成功立即返回、`config set` 生效、`lease list` 含空列表、`lease stop` 停止成功或进程已退出时的幂等释放、`upgrade` 升级/降级成功或已是最新无需下载、`completion <bash\|zsh\|fish>` 输出静态脚本、`install --idempotent` 检测到服务已运行/已加载时幂等跳过、`install --from-brew` 完成非阻断检查、告警或引导） |
+| `1` | 运行时错误或目标不存在 | `pmset` 执行失败（含 `uninstall` 还原 `disablesleep` 或 `displaysleep` 失败）、文件 I/O 异常（含 `completion` 写入 `stdout` 失败）、daemon 内部错误、`install --idempotent` 只读探测出现超时或非权限类未知错误（未写入任何状态）、`run` 子进程启动或脱离失败、`lease stop` 指定的 `<lease_id>` 不存在（`not_found`）或终止进程遇系统错误、`upgrade` 网络不可达/GitHub API 失败（含 404/403/5xx）/无匹配产物/SHA256 校验失败/解包或替换 I/O 失败、`reset` 暂未开放 |
 | `2` | 参数或冲突错误 | 非法 `--on` 值、非法或 `<=0` 的 `--for`、`min-battery` 超出 `5..95`、`display-sleep` 非整数或超出 `0..180`、`lock-on-lid-close` 非 `on\|off`、`thermal-guardrail` 非 `on\|off`、`config set` 未知键、`run` 误带 `--for`/`--min-battery`/`--thermal-guardrail`、`run` 租约级 flag 值非法、`run` 缺少命令、`lease` 未知子命令、`lease list` 多余参数、`lease stop` 缺少或多余 `<lease_id>`、`upgrade` 非法 `tag`/多余参数/未知 flag、`completion` 未知 shell/多余参数/未知 flag、`install` 未知 flag、传入已废弃别名（如 `--duration`/`--on-battery`） |
-| `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`（或 `install --idempotent` 在未安装状态下非 root 执行）、daemon 未安装或未运行（UDS 不可达）、`LOCAL_PEERCRED` 凭证无效/无权限（`unauthorized`）、`lease stop` 尝试停止非本用户租约且非 `root`（`forbidden`）、`upgrade` 目标二进制目录无写权限或检测到 Homebrew 安装、菜单栏 GUI 运行在无图形会话（SSH/无头）环境、非 macOS/Apple Silicon 平台 |
+| `3` | 权限不足、daemon 未就绪或环境不支持 | 非 root 执行 `install`/`uninstall`（或 `install --idempotent` 确认未加载时非 root 执行、或只读探测因拒绝访问 `EACCES`/`EPERM`/`unauthorized` 处于未知态）、daemon 未安装或未运行（UDS 不可达）、`LOCAL_PEERCRED` 凭证无效/无权限（`unauthorized`）、`lease stop` 尝试停止非本用户租约且非 `root`（`forbidden`）、`upgrade` 目标二进制目录无写权限或检测到 Homebrew 安装、菜单栏 GUI 运行在无图形会话（SSH/无头）环境、非 macOS/Apple Silicon 平台 |
 | 子进程退出码 / `128+sig` | 前台 `run` 透传 | 前台 `lid-awake run -- <cmd>` 成功启动子进程后，严格透传子进程退出码；子进程被信号终止返回 `128 + signal`（`--detach` 模式不等待子进程，启动成功后直接返回 `0`） |
 
 ### 7.2 可执行错误信息规范
@@ -1391,14 +1392,21 @@ trigger_lock_on_lid_close   = want_awake
    - **升级/安装后非特权幂等 `post_install` 钩子（§13）**：
      - Formula 的 `def install` 与 `def post_install` **严禁调用 `sudo`（包括 `sudo -n`）、`pmset` 或直接调用 `launchctl bootstrap/bootout`**，符合最小化 `sudo` 暴露原则。
      - `def post_install` 在 `brew install` / `brew upgrade` / `brew reinstall` 后以非特权方式调用 `#{opt_bin}/lid-awake install --from-brew`（支持环境变量 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1` 禁用，带 `HOMEBREW_` 前缀以穿透 Homebrew 默认环境过滤），且必须用非抛异常执行与异常捕获包装为非阻断警告，**任何失败均不得阻断 Homebrew 安装或升级**。
-     - 幂等与权限语义详见 §13：plist 已存在且 LaunchDaemon 已加载时安全跳过 `bootstrap`（若运行中 daemon 版本落后或 plist 指向旧 Cellar 路径则输出非阻塞提醒）；首次未安装或已卸载且当前非 `root` 时不尝试提权、不写半成品文件，仅引导用户运行 `sudo lid-awake install`。
+     - 幂等与权限语义详见 §13：只要 `launchctl` 或 UDS `ping` 任一确认服务已运行即安全跳过 `bootstrap`（不写入任何文件；若运行中 daemon 版本落后、plist 缺失或 plist 仍指向旧 Cellar/非 root 路径则输出非阻塞提醒）；探测未知态（超时、拒绝访问等）安全跳过不写入；仅确认未加载且当前非 `root` 时不尝试提权、仅引导用户运行 `sudo lid-awake install`。
    - Formula 的 `caveats` 明确提示服务安装、升级与卸载边界：
-     - 首次安装服务：`sudo lid-awake install`（注册 root LaunchDaemon 并快照 `original_display_sleep`；Homebrew 安装的二进制满足 §13.3 校验时 plist 优先写入稳定 `opt_bin` 路径）；
-     - 升级与自动钩子：通过 `brew upgrade lid-awake` 更新二进制并自动触发非阻断幂等检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1` 禁用）；若已运行的 daemon 版本落后于新装二进制，按提示执行 `sudo lid-awake install`（重装保护会保留既有 `original_display_sleep` 与 `state.json`）或 `sudo launchctl kickstart -k system/com.lid-awake.daemon` 切换至新版；
-     - 卸载：卸载前必须先运行 `sudo lid-awake uninstall`（按固定顺序恢复 `disablesleep 0`、还原 `original_display_sleep` 并清理 LaunchDaemon 与状态文件），再运行 `brew uninstall lid-awake`。
+     - 首次安装服务：`sudo lid-awake install`（将 daemon 原子部署至 `/Library/Application Support/lid-awake/lid-awake` 并注册 root LaunchDaemon，同时快照 `original_display_sleep`）；
+     - 升级与自动钩子：通过 `brew upgrade lid-awake` 更新 CLI 二进制并自动触发非阻断幂等检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1` 禁用）；`brew` 不会替换已批准的 root daemon 二进制，若需让后台服务升级到新版本或迁移旧 plist，请显式运行 `sudo lid-awake install`（重装保护会保留既有 `original_display_sleep` 与 `state.json`；单靠 `launchctl kickstart` 不会替换 daemon 二进制或迁移旧 plist）；
+     - 卸载：卸载前必须先运行 `sudo lid-awake uninstall`（按固定顺序恢复 `disablesleep 0`、还原 `original_display_sleep` 并清理 LaunchDaemon、root 托管 daemon 二进制与状态文件），再运行 `brew uninstall lid-awake`。
    - 本仓库维护 `Formula/lid-awake.rb` 作为与 `fimreal/homebrew-tap` 同步的 Formula 定义：每次 GitHub Release 发布后，维护者将 `version` 更新为对应已发布 release tag 去掉 `v` 的版本，将 `url` 指向该 release 的 `lid-awake_<tag>_darwin_arm64.tar.gz` 资产，并将 `sha256` 更新为该 release `SHA256SUMS` 中对应的 64 位十六进制校验和（不得保留 `0.0.0` 或占位 checksum 作为可安装状态，也不得凭本地构建计算或猜测 checksum）。当前 tap 仓库未纳入本仓库，首次发布需先创建/配置 `fimreal/homebrew-tap` 并同步提交 `Formula/lid-awake.rb`。
 2. **GitHub Release 与 `upgrade` 自更新**：
-   - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。菜单栏 GUI 实现后（§14.6），`build-macos` 路径另行产出独立可选资产 `LidAwake_<tag>_darwin_arm64.zip` 并记入 `SHA256SUMS`，绝不改动 CLI 压缩包命名、结构与 `lid-awake upgrade` 契约；`build-ubuntu` fallback 路径自动跳过 GUI bundle 构建且不阻断 CLI Release 发布。
+   - GitHub 同步仓 `fimreal/lid-awake` 通过 `.github/workflows/release.yml` 在推送 `v*` tag 时自动构建并发布 `lid-awake_<tag>_darwin_arm64.tar.gz` 与 `SHA256SUMS`（当前为 ad-hoc 签名）。菜单栏 GUI 实现后（§14.6），`build-macos` 路径另行产出独立可选资产 `LidAwake_<tag>_darwin_arm64.zip` 并记入同一 `SHA256SUMS`，绝不改动 CLI 压缩包命名、结构与 `lid-awake upgrade` 契约；`build-ubuntu` fallback 路径自动跳过 GUI bundle 构建且不阻断 CLI Release 发布。
+   - **单资产精确校验约定（双资产共用 `SHA256SUMS` 时必守）**：当 `SHA256SUMS` 同时包含 CLI 与 GUI 两条校验记录时，仅下载单个资产的用户若直接执行全量 `shasum -a 256 -c SHA256SUMS` 会因缺少另一文件返回退出码 `1`。因此 `README.md` 与自动生成的 Release Notes 必须给出**按所选文件名精确匹配唯一条目**的校验命令（条目缺失、重复或哈希不匹配均必须失败并返回非零退出码）：
+     ```bash
+     ASSET="lid-awake_${TAG}_darwin_arm64.tar.gz"   # 下载 GUI 时改为 LidAwake_${TAG}_darwin_arm64.zip
+     ENTRY="$(awk -v f="${ASSET}" '$2 == f || $2 == "*" f { print }' SHA256SUMS)" && \
+       test "$(printf '%s\n' "${ENTRY}" | grep -c .)" -eq 1 && \
+       printf '%s\n' "${ENTRY}" | shasum -a 256 -c -
+     ```
    - **双路径构建策略（macOS 优先 + Ubuntu 自动 fallback，QEST-303）**：
      - **优先路径（`build-macos`）**：在 `macos-14`（Apple Silicon `arm64` 原生 runner，预装 Xcode CLT）上以 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=1` 原生构建，完整编入 `//go:build darwin && cgo` 实现（`internal/sys/lock_darwin.go`、`lid_watch_darwin.go`、`power_watch_darwin.go`）。该 job 设置超时上限（如 `timeout-minutes: 15`），避免因 GitHub hosted macOS runner 资源紧张、排队过久或无法分配导致 Release 卡死。
      - **降级路径（`build-ubuntu`）**：当且仅当 `build-macos` 未成功（包含 runner 不可用、构建失败 `failure` 或超时取消 `cancelled`）时自动触发，在 `ubuntu-24.04` 上以 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0` 交叉编译；当 `build-macos` 成功时跳过 `build-ubuntu`。
@@ -1409,7 +1417,7 @@ trigger_lock_on_lid_close   = want_awake
      - **Release Notes 构建来源标明**：每次发布自动生成的 Release Notes 必须明确标明本次产物由哪条路径构建（`macOS 原生` 或 `Ubuntu 交叉编译（fallback）`），并在 fallback 构建时提示用户在「系统设置 → 锁定屏幕」核对密码锁定策略。
    - **macOS Deployment Target 与签名约定**：
      - macOS 原生构建显式指定 `MACOSX_DEPLOYMENT_TARGET=12.0`：结合 `go.mod` 中 `go 1.24`（最低支持 macOS 11）与 `internal/sys/lid_watch_darwin.go` 使用的 macOS 12.0 常量 `kIOMainPortDefault`，将最低系统兼容目标锁定在 macOS 12（Monterey），避免 runner 上高版本 Xcode SDK 导致旧版 macOS 无法加载二进制。
-     - **ad-hoc 签名说明不变**：无论是 macOS 原生构建还是 Ubuntu 交叉编译，当前均不做 Apple Developer ID 正式签名与 Notarization 公证（`darwin/arm64` 二进制仅含 ad-hoc 签名），首次运行触发 Gatekeeper 拦截时仍沿用既有 `shasum -a 256 -c SHA256SUMS` 校验与 `xattr -d com.apple.quarantine` / 右键打开说明。
+     - **ad-hoc 签名说明不变**：无论是 macOS 原生构建还是 Ubuntu 交叉编译，当前均不做 Apple Developer ID 正式签名与 Notarization 公证（`darwin/arm64` 二进制仅含 ad-hoc 签名），首次运行触发 Gatekeeper 拦截时仍沿用上述按所选文件名精确匹配唯一条目的 `SHA256SUMS` 校验与 `xattr -d com.apple.quarantine` / 右键打开说明。
    - 非 Homebrew 安装的二进制可通过 `lid-awake upgrade [tag]` 查询 Release、校验 SHA256 并原子替换升级/回退，保留 `.bak` 副本，替换后提示 Gatekeeper 解除方式与按需重启 daemon（不自动执行 `install`）。Homebrew 托管路径仍由 CLI 检测并以退出码 `3` 拒绝自更新，提示 `brew upgrade lid-awake`；`update` 别名保持相同语义，不得覆写 Formula 管理的文件。
 
 3. **开发者构建**：支持 `go install` 与 `make build`，供开发与本地源码验证。
@@ -1645,28 +1653,42 @@ type MenuStatusClient interface {
      - `uninstall` 通过 mock 记录调用序列，断言顺序严格为：`SetSleepDisabled(false)` → `RestoreDisplaySleepProfile(original)` → `bootout` → 文件删除；测试 `SetSleepDisabled(false)` 失败时快速中止、测试 `RestoreDisplaySleepProfile` 失败返回退出码 `1` 并输出手动命令、测试缺少 `original_display_sleep` 时降级提示并完成卸载。
    - **Homebrew 分发约束与自动 `install` 钩子测试（§8、§13）**：
      - 验证 `Formula/lid-awake.rb` 的发布 URL 与 `version` 严格匹配（非 `0.0.0` 占位）、`sha256` 为合法 64 位十六进制真实校验和（非占位符）、声明 `depends_on :macos` 与 `depends_on arch: :arm64`、`def install` 仅安装二进制与静态补全脚本且不包含 `sudo` / `launchctl` / `pmset`、`def post_install` 仅以非特权与非阻断捕获方式调用 `lid-awake install --from-brew`（支持 `HOMEBREW_LID_AWAKE_SKIP_INSTALL` 禁用、严禁 `sudo` / `sudo -n` / `pmset` / 直接 `launchctl` 写入）、`caveats` 明确给出 `sudo lid-awake install`、`brew upgrade lid-awake` 与 `sudo lid-awake uninstall` 边界且包含 `test do` 校验块；可用环境执行 `ruby -c Formula/lid-awake.rb` 语法检查。
-     - 验证 `install --idempotent` / `install --from-brew` 全状态矩阵（注入 mock `Launchctl`、`PingDaemon`、`EUID` 与临时文件系统）：
-       - plist 存在且 `Launchctl.IsLoaded == true`：断言 `Bootout` 与 `Bootstrap` 调用次数均为 `0`（安全跳过），且不修改 `state.json` 与 `daemon.json`；当运行中 daemon `ping.version` 落后或 plist 仍指向旧 Cellar 路径时，输出非阻塞重载提醒并返回 `0`；版本一致时静默/简短确认跳过并返回 `0`。
-       - plist 不存在或服务未加载 + 非 `root`（`EUID != 0`）：`--from-brew` 不尝试提权、不写任何文件、输出 `sudo lid-awake install` 引导并返回 `0`（不阻断 `brew`）；`--idempotent` 不写任何文件并返回退出码 `3`。
-       - plist 不存在或服务未加载 + `root`（`EUID == 0`）：走标准 `install` 流程（含 `original_display_sleep` 重装保护与 `EIO` 一次重试）。
+     - 验证 `install --idempotent` / `install --from-brew` 全优先级与异常状态矩阵（注入 mock `Launchctl`、`PingDaemon`、`EUID` 与临时文件系统）：
+       - **任一确认运行即跳过（最高优先级）**：`launchd == active` 或 `ping == active`（包括 **plist 文件缺失但 daemon 仍在线**、以及 **`launchd` 与 `ping` 探测结果冲突** 的两种组合），无论 `EUID == 0` 还是 `EUID != 0`，断言 `Bootout` 与 `Bootstrap` 调用次数均为 `0`、不写入任何文件（plist / daemon 二进制 / `daemon.json` / `state.json` 零写入）、返回退出码 `0`；当版本落后、plist 缺失或 plist 指向非 `/Library/Application Support/lid-awake/lid-awake` 旧路径时输出非阻塞提醒（引导显式执行 `sudo lid-awake install`，不引导 `kickstart`）。
+       - **未知态 fail-safe（次高优先级）**：任一探针为 `unknown`（如超时、`EACCES`/`EPERM`、`unauthorized` 或异常错误）且另一探针不为 `active` 时，断言 `Bootout` / `Bootstrap` 与全部文件写入次数均为 `0`；`--from-brew` 输出警告并返回 `0`；`--idempotent` 按原因返回明确错误码（权限类拒绝返回 `3`，超时/其他运行时探测失败返回 `1`）。
+       - **双确认未加载（`launchd == inactive && ping == inactive`）**：非 `root`（`EUID != 0`）不尝试提权、不写任何文件，`--from-brew` 提示 `sudo lid-awake install` 并返回 `0`，`--idempotent` 返回退出码 `3`；`root`（`EUID == 0`）执行标准 `install` 流程（含原子部署至 root 托管固定路径、`original_display_sleep` 重装保护与 `EIO` 一次重试）。
+       - **root 托管固定路径与旧版本清理 / 旧 plist 迁移测试**：
+         - 验证 `sudo lid-awake install` 将 daemon 二进制原子部署至 `/Library/Application Support/lid-awake/lid-awake`（`0755`、`root:wheel`、拒绝符号链接与非 root 可写父目录），且 plist `ProgramArguments[0]` 严格只引用该固定路径；
+         - 模拟 `brew upgrade` 更新 Cellar / `opt` 指向并执行 `brew cleanup` 删除旧 Cellar 版本后重启 daemon：断言 daemon 仍使用此前已批准的 root 托管二进制正常运行，直到管理员显式运行 `sudo lid-awake install` 才原子更新为新版本；
+         - 模拟旧版 plist 指向 `/opt/homebrew/Cellar/...` 或 `/usr/local/bin/lid-awake`：`--from-brew` 检出旧路径并提示 `sudo lid-awake install`（验证迁移不能仅靠 `kickstart`），显式 `sudo lid-awake install` 后 plist 更新为固定 root 路径；
+         - 验证 `sudo lid-awake uninstall` 清理 `/Library/Application Support/lid-awake/lid-awake`（及空父目录）。
        - 已通过 `uninstall` 卸载后模拟 `brew upgrade` 触发 `--from-brew`：断言绝不误重装 LaunchDaemon；已 `disable`（`enabled=false`）且服务加载时触发 `--from-brew`：断言绝不修改 `enabled` 为 `true`。
-       - 稳定 Homebrew `opt_bin` 路径解析与安全校验：满足前缀、真实目标一致且非全局可写时 plist 写入 `opt_bin`；任一安全条件不满足时安全回退至解析后的真实二进制路径。
        - 隐私与禁用开关：`HOMEBREW_LID_AWAKE_SKIP_INSTALL=1`（及 CLI 直调时的 `LID_AWAKE_SKIP_BREW_INSTALL=1`）均立即跳过；断言不向 `state.json`、`daemon.json` 或日志写入任何环境变量或敏感信息。
      - 验证 Homebrew 管理路径下 `upgrade` 与 `update` 均拒绝覆写（`Replace` 调用次数为 `0`）、返回退出码 `3` 并提示 `brew upgrade lid-awake`。发布后应对 Formula checksum 与 Release 资产实际 SHA256 做一致性检查；首次 tap 尚未创建时记录为未完成的发布前置项，不伪称端到端验证通过。
    - **命令行补全测试（§12，Linux / macOS CI 必测）**：
-     - Go 单元测试：`completion bash` / `completion zsh` / `completion fish` 返回退出码 `0`、`stdout` 非空、`stderr == ""`；离线/无 daemon/非 root 可正常执行；跨 5 种 `LID_AWAKE_LANG` 输出脚本字节级一致（Locale 无关）；断言覆盖全部公开子命令、子子命令、flag 与枚举值，且不包含隐藏内部命令（`daemon`、`__lock-screen`、`__detach-stage1`、`__detach-wrapper`、`--from-brew`、`reset`）及任何系统探测/UDS 命令关键字（`pmset`、`ioreg`、`notifyutil`、`sysadminctl`、`lid-awake status`、`lid-awake lease list`）。
+     - Go 单元测试：`completion bash` / `completion zsh` / `completion fish` 返回退出码 `0`、`stdout` 非空、`stderr == ""`；离线/无 daemon/非 root 可正常执行；跨 5 种 `LID_AWAKE_LANG` 输出脚本字节级一致（Locale 无关）；断言覆盖全部公开子命令、子子命令、flag 与枚举值，且不包含隐藏内部命令（`daemon`、`__lock-screen`、`__detach-stage1`、`__detach-wrapper`、`--from-brew`、`reset`）及任何系统探测/UDS 命令关键字（`pmset`、`ioreg`、`notifyutil`、`sysadminctl`、`lid-awake status`、`lid-awake lease list`）；QEST-329 阶段 `install` 补全不推荐尚未开放的 `--idempotent`，待 QEST-330 开放后同步纳入并验证。
      - 错误与 help 契约：`completion` 无参数、`completion --help`、`help completion` 在五语下均返回 `0`；未知 shell（如 `csh`、`powershell`、`BASH`、`""`）、多余参数、未知 flag 返回退出码 `2` 且 `stderr` 列出 `bash`、`zsh`、`fish`；写入 `stdout` 失败返回退出码 `1`。
-     - 真实 shell 加载与补全验收：
-       - `bash`：`bash -n` 语法通过，并在子进程 `source` 生成脚本后构造 `COMP_WORDS` / `COMP_CWORD` 验证顶层子命令、`enable --on`、`config set` 键及枚举补全，以及 `run -- ` 后不误补全 `lid-awake` flag；
-       - `zsh`：`zsh -n` 语法通过，并在隔离 `fpath` 下执行 `autoload -Uz compinit && compinit -D` 验证 `_lid-awake` 无错加载注册（环境缺 `zsh` 时明确标出并在 CI 补装或说明）；
+     - 真实 shell 加载与候选生成验收（CI 必跑）：
+       - `bash`：`bash -n` 语法通过，并在子进程 `source` 生成脚本后构造 `COMP_WORDS` / `COMP_CWORD` 实际触发并断言候选结果：顶层子命令、`lid-awake enable --on=` 与 `--on `（含 `ac`、`battery`）、`lid-awake config set `（4 个配置键及枚举 `on`/`off`），以及 `lid-awake run -- ` 后不误补全 `lid-awake` flag；
+       - `zsh`：`zsh -n` 语法通过，在隔离 `fpath` 下加载 `_lid-awake` 并**实际触发补全函数断言候选输出**（如经 `zpty` 或可控补全测试桩捕获 `_lid-awake` 产出的候选），必测：`lid-awake enable --on=`（产出 `ac`/`battery`）、`lid-awake config set `（产出 4 个配置键及枚举值）与 `lid-awake run -- `（不产出 `lid-awake` 自身 flag，交回默认补全）；
        - `fish`：环境有 `fish` 时执行 `fish -n` 语法校验，无 `fish` 时由 Go 单测校验 `complete -c lid-awake` 静态规则。
-   - **菜单栏 GUI 状态映射、IPC 边界与降级测试（§14）**：
+   - **菜单栏 GUI 状态映射、IPC 边界、会话隔离与降级测试（§14）**：
      - 纯 Go 单元测试（Linux / macOS CI 必过）：
-       - 5 态视觉映射与严格优先级矩阵：`thermal-locked`（优先级 1）压过 `warning` / `enabled`；`degraded`（`daemon_running=false` / `state_loaded=false` / `unauthorized`）压过 `warning` / `enabled`；`warning`（`on-battery` / `low-battery` / `config-drift` / `display_sleep.state=error` / `display_sleep.drift_detected` / `lock.fallback_warning != nil` / `lock.last_outcome=failed`）压过 `enabled` / `disabled`；正常 `enabled`（含定时剩余与活跃租约展示）与 `disabled`（含 `expired`）准确映射；
-       - 菜单项状态机：`degraded` 时所有写操作置灰并展示 `sudo lid-awake install` 指引；`thermal-locked` 时开启项展示解锁提示并在重触锁定时如实反馈；活跃租约命令展示按 ≤ 40 字符截断且不含日志文件内容或环境变量；
-       - IPC 访问边界与同步：验证仅调用白名单接口（不触碰 `acquire_lease` / `update_lease` / `prepare_uninstall`）；断线时按退避间隔重试并在 daemon 恢复后自动退出 `degraded`；`lease_stop` 收到 `forbidden`（非本人租约）时温和提示且不崩溃；
-       - 无图形会话降级：注入无 WindowServer 检测结果时返回退出码 `3` 并输出 CLI 引导文案，不修改 daemon 状态。
-     - macOS 原生构建与验证边界：AppKit `NSStatusBar` / `NSMenu` 渲染与 `.app` bundle 打包依赖 macOS SDK，在 Linux CI 环境无法执行 GUI 渲染验证；对应 PR 须明确说明 Linux 环境已验证项（纯 Go 状态机/IPC 单测与 CLI `CGO_ENABLED=0` 交叉编译）与 macOS 真机/runner 验证项（`NSStatusItem` 5 态图标浅/深色模式、VoiceOver 无障碍标签、展开菜单刷新、点击 `enable`/`disable`/`lease stop` 与 CLI 双向同步、退出图标不影响 daemon）。
+       - **5 态视觉映射与合盖结论分离矩阵**：
+         - `thermal-locked`（优先级 1）压过 `warning` / `enabled`；当 `thermal-locked` 且 `will_sleep_on_lid_close == false`（`pmset -a disablesleep 0` 恢复系统睡眠失败，`actual.sleep_disabled == true`）时，断言顶部实际结论如实显示 `合盖后：不会睡眠` 并附恢复失败警告与手动命令 `sudo pmset -a disablesleep 0`，绝不误报 `合盖后：会睡眠`；
+         - `degraded`（`daemon_running=false` / `state_loaded=false` / `unauthorized`）压过 `warning` / `enabled`；`daemon_running == false` 时断言合盖结论显示 `未知`（绝不误判为会/不会睡眠）；
+         - `warning`（`on-battery` / `low-battery` / `config-drift` / `display_sleep.state=error` / `display_sleep.drift_detected` / `lock.fallback_warning != nil` / `lock.last_outcome=failed` / 策略要求睡眠但 `will_sleep_on_lid_close == false`）压过 `enabled` / `disabled`；
+         - 关闭持久策略后仍有活跃租约但受护栏暂停（`desired.enabled == false`、`len(active_leases) > 0`、`effective.awake == false`、`will_sleep_on_lid_close == true`、`effective.reason ∈ {"on-battery","low-battery","thermal"}`）：断言顶部结论显示 `合盖后：会睡眠`，说明行指出租约因对应护栏暂停，绝不误报「正在保活」；
+         - 正常 `enabled`（`!will_sleep_on_lid_close && effective.awake`）与 `disabled`（`will_sleep_on_lid_close && !effective.awake`，含 `expired`）准确映射。
+       - **租约隐私与双用户会话隔离测试**：
+         - 租约数据注入含敏感凭据/私密路径的 `command`（如 `curl -H "Authorization: Bearer secret-tok" https://internal`）与 `log_path`（如 `/Users/alice/.lid-awake/logs/run-lease-2.log`）：断言渲染后的全部菜单文本、子菜单、tooltip、VoiceOver `accessibilityDescription` 及诊断日志**仅包含租约数量、`lease_id` 与 `[前台]`/`[后台]` 标记，严禁出现任何命令、参数或路径片段**；
+         - 双用户切换（Fast User Switching）模拟：用户 A 会话变为非活动（`sessionDidResignActive`）→ 断言轮询立即停止、内存状态与租约缓存立即清空、非活动期间发起 `0` 次 IPC；切换至用户 B 活跃会话 → 仅展示数量/`lease_id`/前后台标记，且对用户 A 租约调用 `lease_stop` 返回 `forbidden` 时温和提示不崩溃；用户 A 恢复活跃（`sessionDidBecomeActive`）→ 立即恢复刷新。
+       - **刷新时限、慢响应与乱序响应防覆盖测试**：
+         - 模拟慢响应（如 `1.5s` 延迟及 `2s` 超时）验证不阻塞主线程且超时后切换降级/告警；
+         - 验证菜单展开、控制动作完成与系统唤醒在 `≤ 100ms` 内发起即时刷新（不等下一个 `3s` 轮询点）；
+         - 模拟乱序返回：旧定时轮询（`seq=1`）先发起后返回、新即时刷新（`seq=2`）后发起先返回 → 断言 `seq=1` 过期响应被丢弃，UI 保持 `seq=2` 最新状态。
+       - **IPC 访问边界与无图形会话降级**：验证仅调用白名单接口（不触碰 `acquire_lease` / `update_lease` / `prepare_uninstall`）；断线时按退避间隔重试并在 daemon 恢复后自动退出 `degraded`；注入无 WindowServer 检测结果时返回退出码 `3` 并输出 CLI 引导文案，不修改 daemon 状态。
+     - macOS 原生构建与验证边界：AppKit `NSStatusBar` / `NSMenu` 渲染、会话切换通知与 `.app` bundle 打包依赖 macOS SDK，在 Linux CI 环境无法执行 GUI 渲染验证；对应 PR 须明确说明 Linux 环境已验证项（纯 Go 状态机/隐私/会话隔离/乱序/IPC 单测与 CLI `CGO_ENABLED=0` 交叉编译）与 macOS 真机/runner 验证项（`NSStatusItem` 5 态图标浅/深色模式、VoiceOver 无障碍标签、展开菜单刷新、双用户切换、点击 `enable`/`disable`/`lease stop` 与 CLI 双向同步、退出图标不影响 daemon）。
    - **`upgrade` 自更新与 `internal/version` 版本对比测试（新增）**：
      - **`internal/version` 版本对比**：语义版本解析与比较（`v0.1.0 < v0.2.0`、`v0.2.0-dev < v0.2.0`、`v0.2.0 == 0.2.0`）、`-dirty` / 开发版始终触发升级、commit SHA 匹配判定、不带 `tag` 时高于 latest 不自动降级、带 `tag` 时允许降级回退。
      - **网络交互与端到端 mock / `httptest` 单测**：
@@ -1782,7 +1804,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 | Shell | 支持等级 | 验收级别 |
 |---|---|---|
 | `bash` | **一等必选** | 单测 + 真实 `bash -n` 语法校验 + 子进程 `source` 加载与 `COMP_WORDS`/`COMP_CWORD` 补全行为验证 |
-| `zsh` | **一等必选** | 单测 + 真实 `zsh -n` 语法校验 + 隔离 `fpath` 下 `compinit -D` 加载注册验证 |
+| `zsh` | **一等必选** | 单测 + 真实 `zsh -n` 语法校验 + 隔离 `fpath` 加载 `_lid-awake` 并实际触发 `--on=`、`config set`、`run --` 候选验证 |
 | `fish` | **同步静态支持** | 单测校验静态 `complete -c lid-awake` 规则覆盖；可用环境执行 `fish -n` 语法检查 |
 
 - 仅接受严格小写的 `bash`、`zsh`、`fish`；任何其他值（如 `csh`、`tcsh`、`powershell`、`sh`、`BASH`、空字符串）均按未知 shell 报错并退出码 `2`。
@@ -1842,7 +1864,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 | `lid-awake config` | `get`、`set`、`-h`、`--help` | — |
 | `lid-awake config get` | `-h`、`--help` | 无位置参数 |
 | `lid-awake config set` | `min-battery`、`display-sleep`、`lock-on-lid-close`、`thermal-guardrail`、`-h`、`--help` | `lock-on-lid-close` → `on` `off`；`thermal-guardrail` → `on` `off`；`min-battery` / `display-sleep` 仅静态提示（不查询当前 `state.json`） |
-| `lid-awake install` | `--idempotent`、`-h`、`--help` | 不补全 Formula 内部钩子参数 `--from-brew` |
+| `lid-awake install` | `-h`、`--help`（`--idempotent` 随 §13 / QEST-330 开放后再同步加入补全） | 避免 QEST-329 阶段推荐尚不可用的参数；始终不补全 Formula 内部钩子参数 `--from-brew` |
 | `lid-awake uninstall` | `-h`、`--help` | 无位置参数 |
 | `lid-awake completion` | `bash`、`zsh`、`fish`、`-h`、`--help` | 仅接受单个 shell 名称 |
 | `lid-awake version` | `-h`、`--help` | 无位置参数 |
@@ -1876,8 +1898,8 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 - 详细单元测试与真实 shell 加载/补全验证用例见 §9.2「命令行补全测试（§12）」。
 - 必过验收项：
   1. `go vet ./...`、`go test -count=1 -race ./...` 与 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/lid-awake` 全部通过；
-  2. 真实 `bash` 加载与补全行为测试通过（顶层子命令、`enable --on`、`config set` 键/值、`run --` 透传边界）；
-  3. 真实 `zsh` 语法与 `compinit` 加载校验通过；
+  2. 真实 `bash` 加载与补全行为测试通过（顶层子命令、`enable --on=` 与 `--on `、`config set` 键/值、`run --` 透传边界）；
+  3. 真实 `zsh` 语法、加载与实际候选触发校验通过（CI 必测 `enable --on=`、`config set` 键/值与 `run --` 不误补全 `lid-awake` flag）；
   4. 未知 shell（如 `lid-awake completion csh`）返回退出码 `2` 且 `stderr` 输出清晰可执行提示；
   5. `Formula/lid-awake.rb` 接入静态补全安装后通过公式语法与合约测试（可在 §12 或 §13 实现中同步接入并保持测试绿）。
 
@@ -1887,7 +1909,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 
 ### 13.1 目标与触发时机
 
-降低用户通过 Homebrew 安装或升级 `lid-awake` 后忘记检查/同步后台服务的维护心智，同时严格守住 macOS LaunchDaemon 权限边界与 Homebrew 非交互、非阻断、幂等安装契约。
+减少用户通过 Homebrew 安装或升级 `lid-awake` 后遗漏服务检查的情况，同时严格守住 macOS LaunchDaemon 权限边界与 Homebrew 非交互、非阻断、幂等安装契约。
 
 - **触发时机**：在 `Formula/lid-awake.rb` 中定义 `def post_install`，在以下 Homebrew 生命周期事件完成二进制链接后自动触发：
   - `brew install lid-awake`
@@ -1900,45 +1922,56 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 
 为使 `post_install` 与自动化脚本可复用且易于单测，扩展 `lid-awake install` 支持两个明确选项（原有无参 `sudo lid-awake install` 语义与 §3.3.6 完全不变）：
 
-- **`lid-awake install --idempotent`**（公开运维 flag）：幂等安装模式。先以只读方式检测 plist 与 launchd 加载态——已加载时安全跳过 `bootout` / `bootstrap` 并返回 `0`；未加载时按标准 `install` 流程执行（非 `root` 返回退出码 `3`）。
-- **`lid-awake install --from-brew`**（Formula `post_install` 专用内部入口，隐含 `--idempotent` 幂等语义 + 非阻断降级语义）：遵循以下确定性状态矩阵：
+- **`lid-awake install --idempotent`**（公开运维 flag，随 QEST-330 开放并同步加入 §12 补全）：幂等安装模式。
+- **`lid-awake install --from-brew`**（Formula `post_install` 专用内部入口，隐含 `--idempotent` 幂等语义 + 非阻断降级语义）。
 
-| 场景 | `/Library/LaunchDaemons/com.lid-awake.daemon.plist` | `launchctl print system/com.lid-awake.daemon` / UDS `ping` | 当前进程 `euid` | `lid-awake install --from-brew` 预期行为 | 退出码 |
+**三态只读探测与严格优先级判定规则（消除探测冲突与未知态歧义）**：
+
+执行 `--idempotent` 或 `--from-brew` 时，先以短超时（默认 `2s`）执行两项只读探测，各自归一化为三态（`active` / `inactive` / `unknown`）：
+- **`launchd` 探针**（`Launchctl.IsLoaded("system/com.lid-awake.daemon")`）：确认已加载 → `active`；确认未加载（`ErrServiceNotLoaded`）→ `inactive`；超时、拒绝访问（`EACCES`/`EPERM`）或其他执行/解析错误 → `unknown`。
+- **UDS `ping` 探针**（`/var/run/lid-awake.sock`）：返回 `ok`（含运行中版本）→ `active`；确认不可达（`ENOENT`/`ECONNREFUSED`）→ `inactive`；超时、`unauthorized` 或其他 I/O/协议异常 → `unknown`。
+
+按以下**自上而下唯一优先级**执行判定（与 plist 文件是否存在解耦，彻底避免「缺 plist 误重载正在运行服务」的矛盾）：
+
+| 优先级 | 判定条件 | 写入/重载动作 | 提示与处理行为 | `--from-brew` 退出码 | `--idempotent` 退出码 |
 |---|---|---|---|---|---|
-| **1. 禁用开关开启**（`HOMEBREW_LID_AWAKE_SKIP_INSTALL=1` 或直调时 `LID_AWAKE_SKIP_BREW_INSTALL=1`） | 任意 | 任意 | 任意 | 立即跳过，不读取/写入任何系统配置，输出简短跳过提示 | `0` |
-| **2. 已安装且 plist 已加载（版本一致）** | 存在 | 已加载且 `ping.version == 当前 CLI 版本`（且 plist 路径有效） | 非 `0` 或 `0` | **安全跳过 `bootout` / `bootstrap`**，不触碰 `state.json` 与 `daemon.json`，输出「后台服务已安装并运行，已跳过重复 bootstrap」 | `0` |
-| **3. 已安装且 plist 已加载（版本落后或旧 Cellar 路径）** | 存在 | 已加载，但 `ping.version != 当前 CLI 版本` 或 plist `ProgramArguments[0]` 指向旧 Cellar 路径 | 非 `0`（常规 `brew upgrade`） | **安全跳过 `bootout` / `bootstrap`**（不强行中止正在运行的后台服务或活跃 `run` 租约，不尝试提权），输出清晰非阻塞提醒：运行 `sudo lid-awake install` 切换至新版 daemon（保留既有 `original_display_sleep` 与 `state.json`） | `0` |
-| **4. 已安装且 plist 已加载（已 `disable`，`enabled=false`）** | 存在 | 已加载 | 任意 | 按场景 2/3 处理；**绝不修改 `enabled` 为 `true`**（遵守 §1.3「不自动开启防睡」） | `0` |
-| **5. 首次安装或已 `uninstall`（未安装/未加载）** | 不存在（或未加载） | 未加载 | 非 `0`（常规 `brew install`/`upgrade`） | **绝不调用 `sudo` / `sudo -n`**，不写入半成品文件，向终端输出一次性引导（`sudo lid-awake install`），安全结束 | `0` |
-| **6. 未加载且具备 `root`（`euid == 0`）** | 不存在或未加载 | 未加载 | `0` | 执行 §3.3.6 标准安装流程（平台校验、管理员解析、`original_display_sleep` 重装保护、写 plist、`bootstrap` + `EIO` 一次重试、`ping` 健康检查） | `0`（失败 `1`/`3`） |
-| **7. 平台不支持（非 `darwin/arm64`）** | 任意 | 任意 | 任意 | `--from-brew` 降级提示并安全退出，不阻断公式流程；`--idempotent` 返回退出码 `3` | `0` / `3` |
+| **P0（最高）** | `--from-brew` 且禁用开关开启（`HOMEBREW_LID_AWAKE_SKIP_INSTALL=1` 或直调时 `LID_AWAKE_SKIP_BREW_INSTALL=1`） | **零写入、零重载** | 立即跳过，输出简短跳过提示 | `0` | — |
+| **P1（确认运行）** | **`launchd == active \|\| ping == active`**（无论 plist 文件是否存在、另一探针是否为 `inactive`/`unknown`，以及无论 `euid == 0` 还是 `euid != 0`） | **零写入、严禁 `bootout`/`bootstrap`** | 安全跳过重载，不触碰 `state.json`、`daemon.json`、plist 或 daemon 二进制；若发现运行中版本落后于新 CLI、plist 缺失、plist 指向非 `/Library/Application Support/lid-awake/lid-awake` 旧路径或两探针冲突，输出非阻塞提醒引导显式运行 `sudo lid-awake install` 修复/升级/迁移；已 `disable`（`enabled=false`）时绝不改为 `true` | `0` | `0` |
+| **P2（未知态 fail-safe）** | 未命中 P1，且 **`launchd == unknown \|\| ping == unknown`**（如探测超时、拒绝访问、异常错误） | **零写入、严禁 `bootout`/`bootstrap`** | 无法确认服务状态，安全中止以避免误覆写；向 `stderr` 输出警告并提示必要时手动运行 `sudo lid-awake install` | `0`（不阻断 brew） | `3`（权限/拒绝访问 `EACCES`/`EPERM`/`unauthorized`）或 `1`（超时/其他运行时探测错误） |
+| **P3（确认未加载）** | **`launchd == inactive && ping == inactive`** | 仅当 `darwin/arm64` 且 `euid == 0` 时执行 §3.3.6 标准安装；否则**零写入、零重载** | • 非 `darwin/arm64`：提示平台不支持；<br>• `euid != 0`（含常规 `brew install`/`upgrade` 或已 `uninstall` 后升级）：**严禁调用 `sudo`/`sudo -n`**，输出一次性引导 `sudo lid-awake install`；<br>• `euid == 0` 且 `darwin/arm64`：执行标准安装（原子部署至 root 固定路径、写 plist、`original_display_sleep` 重装保护、`bootstrap` + `EIO` 一次重试、`ping` 校验） | `0`（失败亦降级提示不阻断 brew） | `0`（安装成功）/ `3`（非 root 或非 `darwin/arm64`）/ `1`（安装执行失败） |
 
 > **关键幂等不变量**：
-> 1. 只要 LaunchDaemon plist 已加载（`launchctl print system/com.lid-awake.daemon` 返回已加载，或 UDS `ping` 确认运行中），`--idempotent` 与 `--from-brew` **绝不重复执行 `launchctl bootout` / `bootstrap`**，避免无谓断开用户正在进行的 `lid-awake run` 活跃租约或引发 `EIO` 竞争。
-> 2. 任何情况下均严格沿用 §3.3.6 的 `original_display_sleep` 重装保护与 `state.json` 保留语义，绝不把覆写中的 `displaysleep` 误存为安装前原值，也绝不把关闭状态的 `enabled=false` 改为 `true`。
+> 1. 只要 `launchd` 或 UDS `ping` 任一确认服务运行（P1），即便 plist 文件被手动删除或当前以 `root` 运行，`--idempotent` 与 `--from-brew` **绝不**执行 `bootout`/`bootstrap` 或写入任何文件；需要强制修复/升级/迁移时由管理员显式运行无参 `sudo lid-awake install`。
+> 2. 任何未知探测态（P2）必须 fail-safe 零写入。
+> 3. 任何路径均严格沿用 §3.3.6 的 `original_display_sleep` 重装保护与 `state.json` 保留语义，绝不把覆写中的 `displaysleep` 误存为原值，也绝不把关闭状态的 `enabled=false` 改为 `true`。
 
-### 13.3 稳定可执行文件路径与 LaunchDaemon 契约对齐
+### 13.3 root 托管固定 daemon 执行路径与 LaunchDaemon 契约对齐
 
-- 现有 `install` 通过 `filepath.EvalSymlinks` 解析路径，在 Homebrew 下会写入带版本号的 Cellar 路径（如 `/opt/homebrew/Cellar/lid-awake/0.1.6/bin/lid-awake`），导致 `brew upgrade` + `brew cleanup` 后旧路径失效。
-- **稳定 `opt_bin` 路径规则（与 §2.2、§3.3.6 对齐）**：
-  - 执行 `sudo lid-awake install` 时，若解析后的当前二进制位于标准 Homebrew Cellar 路径（`/opt/homebrew/Cellar/lid-awake/<ver>/bin/lid-awake` 或 `/usr/local/Cellar/lid-awake/<ver>/bin/lid-awake`），检查对应的稳定 Homebrew `opt` 路径（`/opt/homebrew/opt/lid-awake/bin/lid-awake` 或 `/usr/local/opt/lid-awake/bin/lid-awake`）：
-    1. 该稳定路径存在且为符号链接链，经 `EvalSymlinks` 解析后的真实路径与当前正在执行的二进制完全一致；
-    2. 稳定路径指向的目标二进制为常规可执行文件，且目标文件及其所在 `bin` 目录均**非全局可写**（`mode & 0o002 == 0`）；
-    3. 满足上述全部安全条件时，写入 `/Library/LaunchDaemons/com.lid-awake.daemon.plist` 的 `ProgramArguments[0]` 采用该稳定 `opt` 路径；任一条件不满足则安全回退写入解析后的真实绝对路径。
-  - 收益：后续 `brew upgrade` 原子更新 `/opt/homebrew/opt/lid-awake` 软链后，plist 路径持续有效；重装或 `sudo launchctl kickstart -k system/com.lid-awake.daemon` 均可无缝加载新版本。
+- **安全根因**：LaunchDaemon 以 `root` 身份在系统域运行。即便安装瞬间校验了 Homebrew `opt` 软链或 Cellar 二进制非全局可写，Homebrew 前缀（如 `/opt/homebrew`）默认仍归非特权本地用户所有，`brew upgrade` 或同用户任意非特权进程均可替换该路径指向的文件；而若 plist 直接引用带版本号的 Cellar 路径，`brew cleanup` 删除旧版本后又会导致路径失效。因此 root LaunchDaemon **不得**直接指向任何 Homebrew 或非 root 可写路径。
+- **固定受控部署路径（与 §2.2、§3.3.6 对齐）**：
+  - 管理员显式执行 `sudo lid-awake install` 时，将当前经管理员批准执行的 `lid-awake` 二进制原子部署到 root 管理的固定路径：**`/Library/Application Support/lid-awake/lid-awake`**。
+  - **目录与文件安全约束**：
+    1. 部署前校验目标目录链（`/Library/Application Support/lid-awake`）不含符号链接，属主为 `root:wheel`，目录权限 `0755`（`mode & 0o022 == 0`，普通用户及非 root 组均不可写）；
+    2. 在同目录写入临时文件 → `chmod 0755` → `chown root:wheel` → `fsync` → `os.Rename` 原子替换目标二进制 → 尽力对父目录 `fsync`；
+    3. `/Library/LaunchDaemons/com.lid-awake.daemon.plist` 的 `ProgramArguments` 始终固定写入 `["/Library/Application Support/lid-awake/lid-awake", "daemon"]`。
+  - **与 Homebrew 升级/清理的协同语义**：
+    - `brew upgrade`、`brew reinstall` 与 `brew cleanup` 仅管理 Homebrew 自身的 CLI 二进制（Cellar 与 `opt`），**不触碰** `/Library/Application Support/lid-awake/lid-awake`；
+    - 即使 `brew cleanup` 删除了旧版 Cellar 目录且系统随后重启，LaunchDaemon 仍稳定运行此前经管理员批准部署的固定路径二进制；
+    - `brew` `post_install`（`lid-awake install --from-brew`）仅做只读检查与提示：当检测到运行中 daemon 版本落后于新装 CLI，或现有 plist 的 `ProgramArguments[0]` 仍指向旧路径（如 Cellar 或 `/usr/local/bin/lid-awake`）时，提示用户显式运行 **`sudo lid-awake install`** 完成新版原子部署与旧 plist 迁移（**不可仅靠 `launchctl kickstart`**，`kickstart` 既不会更新 root 托管二进制也不会改写旧 plist）。
+  - **卸载清理**：`sudo lid-awake uninstall` 在完成 `disablesleep 0`、`displaysleep` 还原与 `launchctl bootout` 后，一并删除 `/Library/Application Support/lid-awake/lid-awake`（及空父目录 `/Library/Application Support/lid-awake`）。
 - LaunchDaemon 的 plist 路径（`/Library/LaunchDaemons/com.lid-awake.daemon.plist`）、Label（`com.lid-awake.daemon`）、属主与权限（`root:wheel`、`0644`）、日志路径（`/var/log/lid-awake.log`）及 `/var/db/lid-awake/daemon.json` schema 保持 **100% 不变**。
 
 ### 13.4 失败非阻断保证与权限（`sudo`）边界
 
-1. **是否需要 `sudo`（明确权限红线）**：
+1. **是否需要 `sudo`（明确权限限制）**：
    - Homebrew 禁止以 `root` 运行，`def install` 与 `def post_install` 均运行在非特权用户上下文下。
    - **`Formula/lid-awake.rb` 严禁以任何形式调用 `sudo`（包括禁止 `sudo -n` 探测复用缓存凭据）**：
      - 禁止在公式中请求交互式密码（会导致 `brew upgrade` 卡死或失败）；
      - 禁止以 `sudo -n` 静默消费用户终端中残余的 sudo 时间戳完成未经显式确认的系统域提权（防止隐式提权与审计风险）；
-     - 禁止在公式 Ruby 代码中直接调用 `pmset`、`launchctl bootstrap`、`launchctl bootout` 或写入 `/Library/LaunchDaemons/`、`/var/db/lid-awake/`。
+     - 禁止在公式 Ruby 代码中直接调用 `pmset`、`launchctl bootstrap`、`launchctl bootout` 或写入 `/Library/LaunchDaemons/`、`/Library/Application Support/lid-awake/`、`/var/db/lid-awake/`。
    - **明确分工**：
-     - 非特权检查、版本差异提示、已加载安全跳过 → 由 `brew` 的 `post_install` 自动完成（免 `sudo`）；
-     - 首次注册 LaunchDaemon、首次快照 `original_display_sleep`、升级后将运行中 daemon 重载至新版、以及卸载服务 → 仍由用户在终端显式执行 `sudo lid-awake install` / `sudo launchctl kickstart -k system/com.lid-awake.daemon` / `sudo lid-awake uninstall` 完成（最小化 `sudo` 暴露，符合 §2.3）。
+     - 非特权只读检查、版本/旧 plist 迁移提醒、已运行安全跳过 → 由 `brew` 的 `post_install` 自动完成（免 `sudo`）；
+     - 首次注册 LaunchDaemon、首次快照 `original_display_sleep`、升级后部署新版 daemon 二进制、迁移旧 plist、以及卸载服务 → 均由用户在终端显式执行 `sudo lid-awake install` 或 `sudo lid-awake uninstall` 完成（最小化 `sudo` 暴露，符合 §2.3）。
 2. **失败绝不阻断 `brew install` / `brew upgrade`**：
    - `Formula/lid-awake.rb` 的 `def post_install` 必须将调用包裹在非致命错误处理块中（先检查 `HOMEBREW_LID_AWAKE_SKIP_INSTALL`，再以不抛异常且保留终端提示输出的 `Kernel.system` 调用 `opt_bin/"lid-awake", "install", "--from-brew"`；若返回非零退出码、可执行文件异常或发生 Ruby 异常，仅通过 Homebrew `opoo` 输出一行简短警告与手动恢复提示，**绝不** `raise` 或以非零状态中止 `brew`）：
      ```ruby
@@ -1953,7 +1986,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
        opoo "lid-awake post-install check skipped (#{e.class}); run `sudo lid-awake install` manually if needed."
      end
      ```
-   - `lid-awake install --from-brew` 本身在遇到非预期只读探针超时（探测超时上限 `2s`）或权限不足时，同样降级输出警告并返回 `0`（双重兜底）。
+   - `lid-awake install --from-brew` 本身在遇到只读探针超时（超时上限 `2s`）、权限拒绝或未知错误时，按 §13.2 P2 规则降级输出警告、零写入并返回 `0`（双重兜底）。
 
 ### 13.5 禁用开关与卸载行为
 
@@ -1987,27 +2020,32 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 1. **独立非特权客户端（零侵入单二进制 CLI 与 LaunchDaemon）**：
    - 菜单栏 GUI 作为**独立的 macOS 非特权客户端应用**（`Lid Awake.app`，`LSUIElement = true`，仅驻留系统右上角菜单栏，不在 Dock 与 `Cmd+Tab` 出现），以当前登录控制台用户的普通权限运行在 Aqua/WindowServer 图形会话中。
    - **严禁破坏既有单二进制 CLI 与 LaunchDaemon 契约**：
-     - `cmd/lid-awake` 保持纯 Go 单二进制双角色架构（CLI + root LaunchDaemon），绝不引入 AppKit/GUI 框架依赖，确保 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/lid-awake` 与 Linux CI 全量单测持续绿灯；
+     - `cmd/lid-awake` 保持纯 Go 单二进制双角色架构（CLI + root LaunchDaemon），绝不引入 AppKit/GUI 框架依赖，确保 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/lid-awake` 与 Linux CI 全量单测的构建和测试持续通过；
      - root LaunchDaemon（`com.lid-awake.daemon`）、`/var/run/lid-awake.sock` UDS 协议（§6）、`state.json` schema（§5.3）与 `status --json` / `lease list --json` 契约（§3.3.5、§3.3.8）**零破坏、完全向后兼容**。
 2. **可测试分层边界**：
-   - 状态优先级映射、图标态推导、菜单项启用/禁用逻辑、租约摘要截断、UDS 客户端与断线退避策略应置于纯 Go（或与 AppKit 渲染层解耦的可单测模块，如 `internal/menubar`），确保核心逻辑在 Linux CI 上通过 `go test -race ./...` 全量覆盖；
-   - macOS AppKit `NSStatusBar` / `NSStatusItem` / `NSMenu` 渲染壳（独立 macOS 入口如 Swift 原生菜单栏壳或独立 `//go:build darwin && cgo` 菜单栏目标）仅负责原生菜单栏渲染、事件派发与系统唤醒监听。
+   - 状态优先级映射、图标态推导、合盖结论生成、菜单项启用/禁用逻辑、租约隐私脱敏展示、会话非活动缓存清理、UDS 客户端、请求序号防乱序与断线退避策略应置于纯 Go（或与 AppKit 渲染层解耦的可单测模块，如 `internal/menubar`），确保核心逻辑在 Linux CI 上通过 `go test -race ./...` 全量覆盖；
+   - macOS AppKit `NSStatusBar` / `NSStatusItem` / `NSMenu` 渲染壳（独立 macOS 入口如 Swift 原生菜单栏壳或独立 `//go:build darwin && cgo` 菜单栏目标）仅负责原生菜单栏渲染、事件派发、会话活跃态通知与系统唤醒监听。
 
 ### 14.2 菜单栏图标形态与状态映射
 
 - **图标设计规范**：
   - 采用 macOS 原生菜单栏单色 Template Image（`isTemplate = true`，18×18pt `@2x` 矢量或 SF Symbols），自动适配浅色/深色菜单栏与壁纸透明度；
   - 图形语义以「笔记本盒盖」为主轮廓并叠加清晰形态差异（实心/空心/徽章），**不单靠颜色传递状态**（兼顾色觉障碍用户与单色菜单栏）；
-  - 每个视觉状态必须同步更新 `accessibilityDescription`（VoiceOver 无障碍文本）与 `toolTip`（悬停简述），遵循 §11 五语本地化。
+  - 每个视觉状态必须同步更新 `accessibilityDescription`（VoiceOver 无障碍文本）与 `toolTip`（悬停简述），遵循 §11 五语本地化且**绝不包含**任何租约命令、路径或参数。
+- **合盖结论与策略解释的严格分离规则（避免误报）**：
+  - **在线时（`actual.daemon_running == true`）**：
+    - 菜单首行的实际合盖结论**必须严格依据 `will_sleep_on_lid_close`**（即系统实际 `SleepDisabled` 状态，与 §3.3.5 一致）：`will_sleep_on_lid_close == false` 显示「合盖后：不会睡眠」，`will_sleep_on_lid_close == true` 显示「合盖后：会睡眠」；
+    - **`effective.awake` 与 `effective.reason`** 仅用于解释策略与护栏状态，不得覆盖 `will_sleep_on_lid_close` 的实际系统结论。例如：当 `thermal-locked` 但 `pmset -a disablesleep 0` 失败导致 `will_sleep_on_lid_close == false` 时，首行必须如实显示「合盖后：不会睡眠」，并在紧随的告警行明确提示「温度护栏已锁定，但恢复系统睡眠失败，请手动执行 `sudo pmset -a disablesleep 0`」；
+  - **离线时（`actual.daemon_running == false`）**：因 GUI 不在本地调用 `pmset`，首行**必须显示「合盖后：未知（后台服务未运行，无法确认当前睡眠状态）」**，不得猜测会或不会睡眠。
 - **5 类状态映射与严格优先级（由 `StatusReport` 纯函数确定性推导，自上而下命中首个即止）**：
 
-| 优先级 | 视觉状态 (`MenuBarVisualState`) | 判定条件（映射自 §3.3.5 `StatusReport`） | 图标形态 | 菜单首行摘要语义 |
+| 优先级 | 视觉状态 (`MenuBarVisualState`) | 判定条件（映射自 §3.3.5 `StatusReport`） | 图标形态 | 菜单首行结论与策略摘要语义 |
 |---|---|---|---|---|
-| **1（最高）** | `thermal-locked`（温度护栏锁定） | `actual.daemon_running == true` 且（`guardrails.thermal.active == true` 或 `effective.reason == "thermal"`） | 笔记本轮廓 + 温度/锁止警示徽章 | 合盖后：会睡眠 · 温度护栏已触发并锁定（需降温后重新开启） |
-| **2** | `degraded`（服务不可用 / 降级） | `actual.daemon_running == false`（UDS 不可达 / `daemon-stopped`），或 `actual.state_loaded == false`（FileVault 登录前），或 `LOCAL_PEERCRED` 鉴权失败 | 断开/虚线笔记本轮廓 + 离线斜杠徽章（低对比度） | 后台服务未运行（降级） / 用户配置未就绪（按安全默认运行） |
-| **3** | `warning`（告警 / 护栏暂挂 / 漂移或回退异常） | `actual.daemon_running == true` 且满足以下任一条件：<br>① 存在防睡需求（`desired.enabled \|\| len(desired.active_leases) > 0`）但被供电或电量护栏暂挂（`effective.reason ∈ {"on-battery", "low-battery"}`）；<br>② 系统睡眠漂移（`effective.drift_detected == true` 或 `effective.reason == "config-drift"`）；<br>③ 显示睡眠异常/漂移（`effective.display_sleep.state == "error"` 或 `effective.display_sleep.drift_detected == true`）；<br>④ 合盖锁屏失败或安全降级告警（`effective.lock_on_lid_close.fallback_warning != null` 或 `last_outcome == "failed"`） | 笔记本轮廓（`effective.awake == true` 保持实心，`false` 为空心）+ 感叹号警示徽章 | 明确列出最高优先级告警原因（如「电池低于下限已暂停」「仅插电生效，当前电池供电」「锁屏回退未设立即密码」「检测到配置漂移」） |
-| **4** | `enabled`（保活生效中） | `actual.daemon_running == true` 且 `effective.awake == true`（且未命中优先级 1–3） | 实心点亮笔记本轮廓（常亮唤醒态）；有活跃 `run` 租约时不拉宽菜单栏文字，仅在悬停 tooltip 与展开菜单展示数量 | 合盖后：不会睡眠（显示持久策略/到期剩余时长，或活跃租约数量） |
-| **5（默认）** | `disabled`（已关闭 / 默认合盖睡眠） | `actual.daemon_running == true` 且 `effective.awake == false`（且未命中优先级 1–3，含正常关闭或定时已过期 `expired`） | 空心休眠笔记本轮廓 | 合盖后：会睡眠（持久策略未开启 / 定时已过期） |
+| **1（最高）** | `thermal-locked`（温度护栏锁定） | `actual.daemon_running == true` 且（`guardrails.thermal.active == true` 或 `effective.reason == "thermal"`） | 笔记本轮廓 + 温度/锁止警示徽章 | 首行按 `will_sleep_on_lid_close` 显示（通常为「合盖后：会睡眠」，若系统恢复失败则为「合盖后：不会睡眠」）；说明行提示「温度护栏已触发并锁定（需降温后重新开启）」，若 `will_sleep_on_lid_close == false` 额外高亮恢复失败告警与手动 `sudo pmset -a disablesleep 0` 命令 |
+| **2** | `degraded`（服务不可用 / 降级） | `actual.daemon_running == false`（UDS 不可达 / `daemon-stopped`），或 `actual.state_loaded == false`（FileVault 登录前），或 `LOCAL_PEERCRED` 鉴权失败 | 断开/虚线笔记本轮廓 + 离线斜杠徽章（低对比度） | `daemon_running == false` 时首行显示「合盖后：未知（后台服务未运行）」；`state_loaded == false` 时首行按 `will_sleep_on_lid_close` 显示并说明「用户配置未就绪（按安全默认运行）」 |
+| **3** | `warning`（告警 / 护栏暂挂 / 漂移或回退异常） | `actual.daemon_running == true` 且满足以下任一条件：<br>① 存在防睡需求（`desired.enabled \|\| len(desired.active_leases) > 0`）但被供电或电量护栏暂挂（`effective.reason ∈ {"on-battery", "low-battery"}`）；<br>② 系统睡眠漂移或状态不一致（`effective.drift_detected == true`、`effective.reason == "config-drift"`，或策略期望睡眠 `effective.awake == false` 但 `will_sleep_on_lid_close == false`）；<br>③ 显示睡眠异常/漂移（`effective.display_sleep.state == "error"` 或 `effective.display_sleep.drift_detected == true`）；<br>④ 合盖锁屏失败或安全降级告警（`effective.lock_on_lid_close.fallback_warning != null` 或 `last_outcome == "failed"`） | 笔记本轮廓（`!will_sleep_on_lid_close` 保持实心，`will_sleep_on_lid_close` 为空心）+ 感叹号警示徽章 | 首行按 `will_sleep_on_lid_close` 显示实际结论；说明行明确列出最高优先级原因（如「电池低于下限已暂停」「仅插电生效，当前电池供电」「锁屏回退未设立即密码」「检测到配置漂移 / 系统睡眠未恢复」） |
+| **4** | `enabled`（保活生效中） | `actual.daemon_running == true` 且 `!will_sleep_on_lid_close` 且 `effective.awake == true`（且未命中优先级 1–3） | 实心点亮笔记本轮廓（常亮唤醒态）；有活跃 `run` 租约时不拉宽菜单栏文字，仅在悬停 tooltip 与展开菜单展示数量 | 首行「合盖后：不会睡眠」；摘要展示持久策略/到期剩余时长或活跃租约数量 |
+| **5（默认）** | `disabled`（已关闭 / 默认合盖睡眠） | `actual.daemon_running == true` 且 `will_sleep_on_lid_close` 且 `effective.awake == false`（且未命中优先级 1–3，含正常关闭或定时已过期 `expired`） | 空心休眠笔记本轮廓 | 首行「合盖后：会睡眠」；摘要展示「持久策略未开启」或「定时已过期」 |
 
 - **辅助状态呈现（不新增额外顶层图标态）**：
   - 外接显示器已连接（`actual.external_display == true`）：菜单详情区展示「外接屏：已连接（已跳过合盖熄屏与锁屏）」；
@@ -2015,14 +2053,14 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 
 ### 14.3 点击菜单交互设计（MVP）
 
-点击菜单栏图标展开原生 `NSMenu`（展开瞬间触发一次即时 `status` 刷新）：
+点击菜单栏图标展开原生 `NSMenu`（展开时在 `≤ 100ms` 内发起一次即时 `status` 刷新）：
 
 ```text
 ┌─────────────────────────────────────────────────────────┐
-│ ● 合盖后：不会睡眠（剩余 1 小时 47 分）                     │  [只读状态头]
+│ ● 合盖后：不会睡眠（剩余 1 小时 47 分）                     │  [只读实际结论，来自 will_sleep_on_lid_close]
 │   电源：AC 87% · 盒盖：打开 · 外接屏：无 · 热压力：nominal  │  [只读环境摘要]
 │   熄屏：1 分钟（就绪） · 锁屏：开启（就绪）                  │  [只读策略摘要]
-│   (! 告警/锁定原因行 —— 仅在异常态显示)                     │
+│   (! 告警/锁定/护栏原因行 —— 按 effective/reason 显示)     │
 ├─────────────────────────────────────────────────────────┤
 │ ✓ 开启持久防睡（仅接电源）                                 │  [IPC: enable --on ac]
 │   开启持久防睡（插电及电池）                               │  [IPC: enable --on battery]
@@ -2030,7 +2068,7 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 │   关闭持久防睡                                           │  [IPC: disable]
 ├─────────────────────────────────────────────────────────┤
 │ 活跃保活任务（1）                                         │  [只读分组标题]
-│   lease-2 [后台] rsync -av ./data remote:/ba…         ▸ │  [子菜单: 停止该租约 (lease_stop)]
+│   lease-2 [后台]                                      ▸ │  [子菜单: 停止该租约 (lease_stop)]
 ├─────────────────────────────────────────────────────────┤
 │ 立即刷新状态                                             │  [IPC: status]
 │ 退出菜单栏图标（不影响后台保活）                            │  [仅退出 GUI 进程]
@@ -2038,13 +2076,15 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 ```
 
 **交互规则**：
-1. **`degraded` 态（daemon 未运行）**：禁用全部写操作菜单项（开启/定时/关闭/停止租约），在状态头下方展示可点击项「复制安装命令：`sudo lid-awake install`」（点击仅写入剪贴板，绝不自动提权执行）。
-2. **`thermal-locked` 态**：开启项文案明确提示「解除温度锁定并重新开启」；点击后调用 IPC `enable`，若实时热压力仍 `>= trapping` 导致立即重新锁定，菜单状态头如实保持 `thermal-locked` 并展示需降温提示。
-3. **`disable` 与活跃租约并存**：点击「关闭持久防睡」后，若响应显示仍有活跃 `run` 租约，菜单状态头立即更新为「持久策略已关闭，仍有 N 个 `run` 任务正在保活」。
-4. **活跃租约展示与停止**：
-   - 无活跃租约时显示禁用只读项「活跃保活任务：无」；
-   - 有活跃租约时逐条列出 `lease_id`、前/后台标记及截断后的简短命令摘要（最大显示 `40` 字符，超长尾部以 `…` 截断，且不展示日志内容与环境变量）；
-   - 点击子项「停止该租约」调用 IPC `lease_stop`；若因非本用户租约返回 `forbidden`，不崩溃、在状态提示区显示「权限不足：该租约不属于当前用户」并提示必要时在终端使用 `sudo lid-awake lease stop <id>`。
+1. **`degraded` 态（daemon 未运行）**：首行显示「合盖后：未知（后台服务未运行）」，禁用全部写操作菜单项（开启/定时/关闭/停止租约），在状态头下方展示可点击项「复制安装命令：`sudo lid-awake install`」（点击仅写入剪贴板，绝不自动提权执行）。
+2. **`thermal-locked` 态**：开启项文案明确提示「解除温度锁定并重新开启」；点击后调用 IPC `enable`，若实时热压力仍 `>= trapping` 导致立即重新锁定，菜单状态头按最新 `will_sleep_on_lid_close` 与 `guardrails.thermal.active` 如实展示。
+3. **`disable` 与活跃租约并存**：点击「关闭持久防睡」后，若响应中仍有活跃 `run` 租约，首行继续按 `will_sleep_on_lid_close` 展示实际结论，说明行区分两种情况：
+   - 若 `effective.awake == true && !will_sleep_on_lid_close`：提示「持久策略已关闭，仍有 N 个 `run` 租约正在保活」；
+   - 若 `effective.awake == false`（如租约正被 `on-battery`、`low-battery` 或 `thermal` 护栏暂停）：提示「持久策略已关闭；当前有 N 个 `run` 租约，但因 `<reason>` 已暂停保活」（绝不误报「正在保活」）。
+4. **活跃租约隐私展示与停止**：
+   - 因现有 `status` / `lease_list` 协议为保持向后兼容返回全部活跃租约且不序列化 `owner_uid`，菜单、悬停 tooltip、VoiceOver 无障碍文本与诊断日志中**严禁展示任何租约的 `command`、命令行参数、文件路径或 `log_path`**（不做截断展示，直接不展示）；
+   - 无活跃租约时显示禁用只读项「活跃保活任务：无」；有活跃租约时**仅展示租约总数、各租约 `lease_id` 及前/后台标记**（如 `lease-2 [后台]`、`lease-1 [前台]`）；
+   - 点击子项「停止该租约」调用 IPC `lease_stop`，服务端继续严格执行 `LOCAL_PEERCRED` 归属授权（`cred.UID == lease.owner_uid || cred.UID == 0`）；若因非本用户租约返回 `forbidden`，不崩溃、在状态提示区显示「权限不足：该租约不属于当前用户」并提示必要时在终端使用 `sudo lid-awake lease stop <id>`。
 5. **退出菜单栏图标**：仅退出 GUI 客户端进程本身，**绝不**停止 root LaunchDaemon、**绝不**调用 `disable`、**绝不**终止任何活跃 `run` 租约。
 
 ### 14.4 与 CLI / Daemon 的状态同步与 IPC 访问边界
@@ -2055,21 +2095,24 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
    - **允许只读操作**：`ping`、`status`、`lease_list`、`config_get`；
    - **允许受控写操作**：`enable`、`disable`、`lease_stop`；
    - **严禁调用操作**：`acquire_lease`、`update_lease`、`prepare_uninstall`（GUI 不作为 `run` 租约发起方，也绝不干预卸载流程）。
-3. **同步策略与主线程非阻塞**：
-   - **常规轮询**：默认每 `3s` 在后台线程/队列通过短连接执行一次 IPC `status`（单次 I/O 超时 `2s`），确保终端 CLI 执行 `enable` / `disable` / `run` / `config set` 或系统电源/盒盖/热压力变化后，图标在 `≤ 3s` 内自动同步；
-   - **即时触发**：点击展开菜单、GUI 发起控制动作完成后、以及收到 macOS 系统唤醒通知（`NSWorkspace.didWakeNotification`）时立即补刷一次 `status`；
-   - **断线退避与自动恢复**：UDS 连接失败时立即切换至 `degraded` 态，按指数/阶梯退避（`3s → 5s → 10s` 封顶）静默探测 `ping`/`status`，daemon 恢复后立即切回正常轮询，全程不弹窗打扰、不阻塞 AppKit 主线程。
+3. **同步时限、非阻塞与乱序防护**：
+   - **定时刷新发起周期与完成时限**：在当前图形会话处于活动态时，后台默认每 `3s` 发起一次短连接 IPC `status`（单次 I/O 超时上限 `2s`）；正常低延迟响应下端到端收敛约 `≤ 3s`，最坏含超时场景的端到端完成显示时限为 **`5s`**（发起周期 `3s` + I/O 超时 `2s`）；
+   - **即时刷新发起与完成时限**：点击展开菜单、GUI 控制动作完成后、系统唤醒（`NSWorkspace.didWakeNotification`）或会话切回活动态（`NSWorkspace.sessionDidBecomeActiveNotification`）时，须在 **`≤ 100ms`** 内立即发起一次新的 `status` 刷新（不等待下一个 `3s` 周期），并在单次 I/O 超时（`2s`）内完成状态更新；
+   - **单调请求序号防乱序覆盖**：每次发起刷新递增单调序号 `reqSeq`（并可取消在途旧请求上下文）；响应返回时若 `resp.reqSeq < lastAppliedSeq`，直接丢弃过期响应，杜绝慢轮询返回后覆盖更新的即时刷新或控制操作结果；
+   - **断线退避与自动恢复**：UDS 连接失败时立即切换至 `degraded` 态（首行显示「合盖后：未知」），按阶梯退避（`3s → 5s → 10s` 封顶）静默探测 `ping`/`status`，daemon 恢复后立即切回正常轮询，全程不弹窗打扰、不阻塞 AppKit 主线程。
 
 ### 14.5 权限、安全与隐私模型
 
 1. **严格非特权运行**：
    - 仅以当前控制台登录用户身份运行；**绝不**请求 `sudo`、**绝不**弹出管理员授权对话框（如 `AuthorizationExecuteWithPrivileges`）、**绝不**申请辅助功能（Accessibility）或屏幕录制权限。
-2. **`LOCAL_PEERCRED` 鉴权与跨用户隔离**：
+2. **`LOCAL_PEERCRED` 鉴权、租约隐私脱敏与会话隔离**：
    - 每次 UDS 连接均由 daemon 通过内核级 `LOCAL_PEERCRED` 校验真实 `UID`/`GID`/`PID`；
    - `lease_stop` 严格受服务端 `cred.UID == lease.owner_uid || cred.UID == 0` 约束，多用户 Fast User Switching 环境下普通用户的 GUI 客户端无法越权停止其他用户的 `run` 租约；
-   - **既有单机模型边界声明**：当前 `lid-awake` 为单管理员主机工具，持久化 `state.json` 归安装时记录的管理员用户所有；菜单栏 GUI 仅消费既有 UDS 协议，不新增跨用户文件读取通道，**严禁** GUI 进程直接打开或读取任何用户的 `~/.lid-awake/logs/run-*.log` 文件。
+   - **无敏感字段展示原则**：在不修改现有 `status --json` / `lease list --json` 协议（`OwnerUID` 不序列化）的前提下，菜单、tooltip、VoiceOver 无障碍文本与诊断日志一律**仅展示租约数量、`lease_id` 与前/后台标记**，彻底不展示 `command`、参数或 `log_path`，避免多用户共享主机或截屏/旁窥场景泄露命令行中的令牌与路径；
+   - **非活动会话隔离（Fast User Switching）**：监听 `NSWorkspace.sessionDidResignActiveNotification` / `sessionDidBecomeActiveNotification`（及启动时的活跃控制台会话检查）；当当前用户 GUI 会话切为非活动态时，**立即停止定时轮询并清空内存中缓存的 `StatusReport`、租约列表与菜单展示状态**，直至该用户会话重新变为活动态才恢复刷新；
+   - **严禁跨用户文件访问**：GUI 进程绝不打开或读取任何用户的 `~/.lid-awake/logs/run-*.log`、~/.lid-awake/state.json 或 `/var/db/lid-awake/daemon.json`。
 3. **无敏感数据持久化与日志约束**：
-   - GUI 进程不持久化凭据、令牌、命令历史或环境变量；可选的本地诊断输出仅记录 IPC 错误码与视觉状态切换摘要，严禁记录完整 `run` 命令参数或环境变量。
+   - GUI 进程不持久化凭据、令牌、命令历史或环境变量；可选的本地诊断输出仅记录 IPC 错误码与视觉状态切换摘要，严禁记录任何租约 `command`、`log_path` 或环境变量。
 4. **多语言与隐私对齐（§11）**：
    - 菜单文案、状态头与无障碍描述按 §11 五语规则（`zh-Hans`、`zh-Hant`、`en`、`ja`、`ko`，回退 `en`）本地化，语言偏好仅按进程检测、不落盘。
 
@@ -2077,23 +2120,24 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 
 - **分发方式**：
   1. **GitHub Release 独立资产（MVP 主分发）**：在 `.github/workflows/release.yml` 的 macOS 原生构建路径（`build-macos`，`macos-14` arm64）中，构建并打包独立可选资产 `LidAwake_<tag>_darwin_arm64.zip`（内含 `Lid Awake.app`，`Info.plist` 声明 `LSUIElement=true`、`CFBundleIdentifier=com.lid-awake.menubar`、`LSMinimumSystemVersion=12.0`），将其校验和追加至同一 Release 的 `SHA256SUMS`。**既有纯 CLI 产物 `lid-awake_<tag>_darwin_arm64.tar.gz` 命名与内容保持 100% 不变**，确保 `lid-awake upgrade` 与 Homebrew CLI Formula 零受影响。
-  2. **签名与 Gatekeeper 说明**：在获得 Apple Developer ID 前，`Lid Awake.app` 与 CLI 一致采用 ad-hoc 签名；Release Notes 明确给出 `shasum -a 256 -c SHA256SUMS` 校验及首次打开方式（Finder 右键打开或 `xattr -dr com.apple.quarantine "Lid Awake.app"`）。
+  2. **签名、校验与 Gatekeeper 说明**：在获得 Apple Developer ID 前，`Lid Awake.app` 与 CLI 一致采用 ad-hoc 签名；Release Notes 与 `README.md` 必须提供**按所选文件名精确匹配唯一条目**的 SHA-256 校验命令（避免仅下载 CLI 或仅下载 GUI 时执行全量 `shasum -a 256 -c SHA256SUMS` 因缺另一文件失败；所选条目缺失、重复或哈希不匹配均必须返回非零退出码，详见 §8.2），并说明首次打开方式（Finder 右键打开或 `xattr -dr com.apple.quarantine "Lid Awake.app"`）。
   3. **Homebrew 解耦原则**：现有 `Formula/lid-awake.rb` 保持纯 CLI Formula；后续如需支持 Homebrew 安装菜单栏应用，应在 `fimreal/homebrew-tap` 单独提供 `Casks/lid-awake-menubar.rb`，不与 CLI Formula 耦合。
 - **不可用时的降级行为**：
-  1. **Release 回退至 Ubuntu 交叉编译（`build-ubuntu`，`CGO_ENABLED=0`）**：因缺少 macOS AppKit SDK，**自动跳过构建菜单栏 GUI app bundle**，继续正常发布纯 CLI 资产与 `SHA256SUMS`，并在 Release Notes 中明确标注「本次为 Ubuntu fallback 构建，不含菜单栏 GUI 产物，CLI 全部功能不受影响」。
+  1. **Release 回退至 Ubuntu 交叉编译（`build-ubuntu`，`CGO_ENABLED=0`）**：因缺少 macOS AppKit SDK，**自动跳过构建菜单栏 GUI app bundle**，继续正常发布纯 CLI 资产与 `SHA256SUMS`，并在 Release Notes 中如实标注「本次为 Ubuntu fallback 构建，不含菜单栏 GUI 产物」，同时完整保留 §8.2 既有的无 cgo 降级说明（`SACLockScreenImmediate` 回退至 `pmset displaysleepnow` 并依赖系统锁屏密码策略，IOKit 合盖与电源实时事件监听退化为定时轮询兜底；核心 `pmset -a disablesleep 1/0` 防睡保活、租约管理、低电量护栏、纯命令 `notifyutil` 温度护栏与 `displaysleep` 控屏能力保持可用）。
   2. **无头 / SSH / 无 WindowServer 会话**：若菜单栏可执行文件在纯 SSH 会话或无图形桌面环境中被启动，检测到图形会话不可用后立即向 `stderr` 输出清晰提示（引导使用 `lid-awake status` 等 CLI 命令）并以退出码 `3` 优雅退出，不崩溃、不影响后台 daemon。
-  3. **LaunchDaemon 未安装或停止**：GUI 正常驻留显示 `degraded` 图标并退避重连，禁用控制操作并提示 `sudo lid-awake install`，daemon 恢复后自动恢复同步。
+  3. **LaunchDaemon 未安装或停止**：GUI 正常驻留显示 `degraded` 图标（首行「合盖后：未知」）并退避重连，禁用控制操作并提示 `sudo lid-awake install`，daemon 恢复后自动恢复同步。
   4. **CLI 与 Daemon 零强依赖**：未安装、未启动、崩溃或退出菜单栏 GUI 时，所有 CLI 命令与 LaunchDaemon 保活/护栏/合盖熄屏锁屏功能完全不受影响。
 
 ### 14.7 MVP 范围与明确不做项
 
 - **MVP 包含**：
-  - 5 态单色 Template 菜单栏图标与 VoiceOver 无障碍描述（`thermal-locked` / `degraded` / `warning` / `enabled` / `disabled`）；
-  - 展开菜单核心只读摘要（合盖结论、告警/锁定原因、电源电量、盒盖/外接屏、热压力、定时剩余、熄屏/锁屏状态、活跃租约列表）；
+  - 5 态单色 Template 菜单栏图标与无私密泄露的 VoiceOver 无障碍描述（`thermal-locked` / `degraded` / `warning` / `enabled` / `disabled`）；
+  - 展开菜单核心只读摘要（在线按 `will_sleep_on_lid_close` 展示实际合盖结论、离线显示未知；策略/告警/锁定原因、电源电量、盒盖/外接屏、热压力、定时剩余、熄屏/锁屏状态、仅含数量/`lease_id`/前后台标记的活跃租约列表）；
   - 快捷控制：`enable`（默认仅插电 / 插电及电池 / 常用定时 `30m`、`1h`、`2h`、`4h`）、`disable`、本人租约 `lease stop`、手动刷新、复制 `sudo lid-awake install`（仅离线态）、退出菜单栏图标；
-  - `3s` 后台轻轮询 + 菜单展开/操作/唤醒即时刷新 + 断线退避自恢复；
-  - macOS 原生 Release 独立 `LidAwake_<tag>_darwin_arm64.zip` 打包与 `SHA256SUMS` 集成，Ubuntu fallback 优雅跳过。
+  - 活动会话下 `3s` 后台轮询发起周期（单次 I/O 超时 `2s`，最坏完成显示 `5s`）+ 展开/操作/唤醒 `≤ 100ms` 即时刷新 + 单调请求序号防乱序 + 非活动会话停刷清缓存 + 断线退避自恢复；
+  - macOS 原生 Release 独立 `LidAwake_<tag>_darwin_arm64.zip` 打包与单资产精确 `SHA256SUMS` 校验指引，Ubuntu fallback 优雅跳过。
 - **明确不做（Out of Scope）**：
+  - 不在菜单、tooltip、VoiceOver 或日志中展示租约 `command`、命令行参数或文件路径；
   - 不提供独立设置/偏好窗口（`min-battery`、`display-sleep`、`lock-on-lid-close`、`thermal-guardrail` 等配置项保留在 CLI `config set`）；
   - 不在 GUI 中拉起任意 `run -- <cmd>` 子进程或提供命令启动器；
   - 不在 GUI 中执行 `sudo` 提权安装/卸载/自更新；
@@ -2104,6 +2148,6 @@ CLI 支持中、英、日、韩四种语言，共五个显示变体：
 
 ### 14.8 测试与构建验证边界
 
-- 核心状态映射、优先级矩阵、菜单交互状态机、租约脱敏截断、IPC 白名单与断线退避逻辑必须在纯 Go 单元测试中覆盖（Linux CI `go test -count=1 -race ./...` 全量通过），详见 §9.2「菜单栏 GUI 状态映射、IPC 边界与降级测试（§14）」。
+- 核心状态映射、合盖结论与策略分离、租约隐私脱敏、双用户会话隔离与停刷清缓存、慢响应与乱序响应防覆盖、IPC 白名单与断线退避逻辑必须在纯 Go 单元测试中覆盖（Linux CI `go test -count=1 -race ./...` 全量通过），详见 §9.2「菜单栏 GUI 状态映射、IPC 边界、会话隔离与降级测试（§14）」。
 - 每次改动仍须验证 `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/lid-awake` 通过，证明未破坏现有单二进制 CLI 构建契约。
-- macOS AppKit 渲染与 `.app` bundle 交互在 Linux 环境下无法运行，实现 PR 须在交付说明中显式区分「Linux CI 已验证范围」与「macOS 原生环境待/已验证清单」。
+- macOS AppKit 渲染、会话切换通知与 `.app` bundle 交互在 Linux 环境下无法运行，实现 PR 须在交付说明中显式区分「Linux CI 已验证范围」与「macOS 原生环境待/已验证清单」。

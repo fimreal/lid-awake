@@ -24,13 +24,16 @@ sudo lid-awake install
 
 ```bash
 TAG="v0.1.5"
-curl -fLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/lid-awake_${TAG}_darwin_arm64.tar.gz"
+ASSET="lid-awake_${TAG}_darwin_arm64.tar.gz"
+curl -fLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/${ASSET}"
 curl -fLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/SHA256SUMS"
 
-# 务必先校验 SHA-256，确认输出 OK 再继续
-shasum -a 256 -c SHA256SUMS
+# 务必先按所选文件名精确校验唯一 SHA-256 条目（缺项、重复或不匹配都会失败），确认输出 OK 再继续
+ENTRY="$(awk -v f="${ASSET}" '$2 == f || $2 == "*" f { print }' SHA256SUMS)" && \
+  test "$(printf '%s\n' "${ENTRY}" | grep -c .)" -eq 1 && \
+  printf '%s\n' "${ENTRY}" | shasum -a 256 -c -
 
-mkdir -p lid-awake-release && tar -xzf "lid-awake_${TAG}_darwin_arm64.tar.gz" -C lid-awake-release
+mkdir -p lid-awake-release && tar -xzf "${ASSET}" -C lid-awake-release
 chmod +x ./lid-awake-release/lid-awake
 
 # 若从浏览器下载被 Gatekeeper 加上了隔离属性，先解除隔离
@@ -43,7 +46,7 @@ sudo lid-awake install
 lid-awake version
 ```
 
-说明：Release 产物未做 Apple Developer ID 签名与公证，仅为 ad-hoc 签名，首次运行可能被 Gatekeeper 拦截。请仅从官方 Release 页面下载，并在 `xattr` 解除隔离**之前**完成 `shasum -a 256 -c SHA256SUMS` 校验。也可在 Finder 中右键该二进制选择「打开」，或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
+说明：Release 产物未做 Apple Developer ID 签名与公证，仅为 ad-hoc 签名，首次运行可能被 Gatekeeper 拦截。请仅从官方 Release 页面下载，并在 `xattr` 解除隔离**之前**完成上方按所选文件名精确匹配唯一条目的 SHA-256 校验。也可在 Finder 中右键该二进制选择「打开」，或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
 
 </details>
 
