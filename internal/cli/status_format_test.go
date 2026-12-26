@@ -296,6 +296,70 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 		assertNoParens(t, "e2e_disabled_policy_battery_lease", stDisabled)
 	})
 
+	t.Run("daemon_e2e_low_battery_hysteresis_18_22_25_and_unknown_power", func(t *testing.T) {
+		t.Setenv("LID_AWAKE_LANG", "zh-Hans")
+		sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
+			PowerSource:     core.PowerBattery,
+			BatteryPercent:  18,
+			LidState:        core.LidOpen,
+			ThermalPressure: core.ThermalNominal,
+		})
+		app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
+
+		if code, _, stderr := runCLI(app, "enable", "--on", "battery"); code != ExitOK {
+			t.Fatalf("enable --on battery: code=%d stderr=%q", code, stderr)
+		}
+
+		// 18% (< 20% min): below threshold.
+		code, st18, _ := runCLI(app, "status")
+		if code != ExitOK || !strings.Contains(st18, "合盖后：会睡眠\n") || !strings.Contains(st18, "原因：电量 18%，低于下限 20%\n") {
+			t.Fatalf("status at 18%% unexpected:\n%s", st18)
+		}
+		assertNoParens(t, "hysteresis_18", st18)
+
+		// 22% (>= 20% min, < 25% resume): paused waiting for recovery, MUST NOT claim below 20%.
+		prb.set(core.SystemSnapshot{
+			PowerSource:     core.PowerBattery,
+			BatteryPercent:  22,
+			LidState:        core.LidOpen,
+			ThermalPressure: core.ThermalNominal,
+		})
+		code, st22, _ := runCLI(app, "status")
+		if code != ExitOK || !strings.Contains(st22, "合盖后：会睡眠\n") || !strings.Contains(st22, "原因：低电量保护暂停，等待充电恢复\n") || strings.Contains(st22, "低于下限") {
+			t.Fatalf("status at 22%% must report hysteresis pause without claiming below min:\n%s", st22)
+		}
+		assertNoParens(t, "hysteresis_22", st22)
+
+		// 25% (>= 25% resume): recovered and awake (3 lines, zero parens).
+		prb.set(core.SystemSnapshot{
+			PowerSource:     core.PowerBattery,
+			BatteryPercent:  25,
+			LidState:        core.LidOpen,
+			ThermalPressure: core.ThermalNominal,
+		})
+		code, st25, st25Err := runCLI(app, "status")
+		if code != ExitOK || st25Err != "" || st25 != "合盖后：不会睡眠\n电源：电池供电 · 电量 25% · 盒盖：打开\n生效条件：插电及电池供电\n" {
+			t.Fatalf("status at 25%% unexpected (code=%d err=%q):\n%s", code, st25Err, st25)
+		}
+		assertNoParens(t, "hysteresis_25", st25)
+
+		// PowerSource == unknown under --on battery: must report unknown power source & check-power next step.
+		prb.set(core.SystemSnapshot{
+			PowerSource:     core.PowerUnknown,
+			BatteryPercent:  80,
+			LidState:        core.LidOpen,
+			ThermalPressure: core.ThermalNominal,
+		})
+		code, stUnk, _ := runCLI(app, "status")
+		if code != ExitOK || !strings.Contains(stUnk, "合盖后：会睡眠\n") || !strings.Contains(stUnk, "原因：无法确认供电状态，暂时停止防睡\n") || !strings.Contains(stUnk, "下一步：检查电源状态或重新插拔电源后重试\n") {
+			t.Fatalf("status with unknown power unexpected:\n%s", stUnk)
+		}
+		if strings.Contains(stUnk, "当前电池供电") || strings.Contains(stUnk, "lid-awake enable --on battery") {
+			t.Fatalf("status with unknown power must not contradict power source or suggest --on battery:\n%s", stUnk)
+		}
+		assertNoParens(t, "unknown_power_battery_policy", stUnk)
+	})
+
 	t.Run("all_abnormal_reasons_and_filevault_have_zero_parens_in_full_default_stdout_across_5_languages", func(t *testing.T) {
 		reasonCases := []struct {
 			name        string
@@ -315,6 +379,18 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 				verboseCode: "on-battery",
 			},
 			{
+				name: "power_unknown",
+				mutate: func(r *core.StatusReport) {
+					r.WillSleepOnLidClose = true
+					r.Effective.Awake = false
+					r.Effective.Reason = &reasonOnBattery
+					r.Actual.PowerSource = core.PowerUnknown
+					r.Actual.BatteryPercent = 80
+					r.Desired.On = core.OnBattery
+				},
+				verboseCode: "on-battery",
+			},
+			{
 				name: "low_battery",
 				mutate: func(r *core.StatusReport) {
 					r.WillSleepOnLidClose = true
@@ -322,6 +398,18 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 					r.Effective.Reason = &reasonLowBattery
 					r.Actual.PowerSource = core.PowerBattery
 					r.Actual.BatteryPercent = 18
+					r.Guardrails.LowBatteryPaused = true
+				},
+				verboseCode: "low-battery",
+			},
+			{
+				name: "low_battery_hysteresis_waiting",
+				mutate: func(r *core.StatusReport) {
+					r.WillSleepOnLidClose = true
+					r.Effective.Awake = false
+					r.Effective.Reason = &reasonLowBattery
+					r.Actual.PowerSource = core.PowerBattery
+					r.Actual.BatteryPercent = 22
 					r.Guardrails.LowBatteryPaused = true
 				},
 				verboseCode: "low-battery",
@@ -461,7 +549,7 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 					r.Effective.DisplaySleep.State = core.DisplaySleepError
 					r.Effective.DisplaySleep.LastError = &dispErr
 				},
-				wantLines: []string{"合盖熄屏：异常 · pmset displaysleep failed"},
+				wantLines: []string{"合盖熄屏：异常 · 显示睡眠设置失败"},
 			},
 			{
 				name: "display_active_with_drift_recovered",
@@ -473,12 +561,31 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 				wantLines: []string{"合盖熄屏：检测到外部漂移，已自动自愈"},
 			},
 			{
-				name: "lock_fallback_warning",
+				name: "lock_fallback_warning_off",
 				mutate: func(r *core.StatusReport) {
+					r.Actual.ScreenLockPolicy = core.ScreenLockPolicy{Mode: core.ScreenLockOff}
 					r.Effective.LockOnLidClose.FallbackWarning = &fbWarn
 					r.Effective.LockOnLidClose.LastOutcome = &outcomeDisplayOnly
 				},
-				wantLines: []string{"合盖锁屏：警告 · 系统锁屏策略为关闭，仅熄屏未锁屏"},
+				wantLines: []string{"合盖锁屏：警告 · 系统锁屏已关闭，仅熄屏未锁屏"},
+			},
+			{
+				name: "lock_fallback_warning_delay",
+				mutate: func(r *core.StatusReport) {
+					r.Actual.ScreenLockPolicy = core.ScreenLockPolicy{Mode: core.ScreenLockDelay, DelaySeconds: 60}
+					r.Effective.LockOnLidClose.FallbackWarning = &fbWarn
+					r.Effective.LockOnLidClose.LastOutcome = &outcomeFallbackLocked
+				},
+				wantLines: []string{"合盖锁屏：警告 · 已回退熄屏锁屏，系统锁屏存在延迟"},
+			},
+			{
+				name: "lock_fallback_warning_unknown_policy",
+				mutate: func(r *core.StatusReport) {
+					r.Actual.ScreenLockPolicy = core.ScreenLockPolicy{Mode: core.ScreenLockUnknown}
+					r.Effective.LockOnLidClose.FallbackWarning = &fbWarn
+					r.Effective.LockOnLidClose.LastOutcome = &outcomeDisplayOnly
+				},
+				wantLines: []string{"合盖锁屏：警告 · 已回退熄屏，无法确认系统锁屏策略"},
 			},
 			{
 				name: "lock_failed",
@@ -486,7 +593,7 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 					r.Effective.LockOnLidClose.LastOutcome = &outcomeFailed
 					r.Effective.LockOnLidClose.LastError = &lockErr
 				},
-				wantLines: []string{"合盖锁屏：失败 · SACLockScreenImmediate failed"},
+				wantLines: []string{"合盖锁屏：失败 · 合盖锁屏触发失败"},
 			},
 		}
 
@@ -502,6 +609,93 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("real_multiline_parenthesized_display_and_lock_errors_stay_sanitized_single_line_across_5_languages", func(t *testing.T) {
+		realDispErr := "pmset -a displaysleep 1 failed: exit status 1 (output: Error: permission denied\nsecond diagnostic line)"
+		realLockErr := "SACLockScreenImmediate 失败 (screen locker unavailable); 回退 pmset displaysleepnow 失败 (exit status 1\nstderr detail)"
+		realDelayWarn := "主锁屏失败已回退 pmset displaysleepnow；系统锁屏存在 60 秒延迟，建议在「系统设置 → 锁定屏幕」改为立即"
+		realOffWarn := "主锁屏失败已回退 pmset displaysleepnow，但系统锁屏策略为关闭，当前仅熄屏未锁屏；请在「系统设置 → 锁定屏幕」开启密码锁定"
+		realUnknownWarn := "主锁屏失败已回退 pmset displaysleepnow，但无法读取系统锁屏策略，请确认已开启屏幕锁定密码"
+
+		errCases := []struct {
+			name      string
+			mutate    func(*core.StatusReport)
+			wantLines int
+			rawMarker string
+		}{
+			{
+				name: "double_failure_display_and_lock",
+				mutate: func(r *core.StatusReport) {
+					r.Effective.DisplaySleep.State = core.DisplaySleepError
+					r.Effective.DisplaySleep.LastError = &realDispErr
+					r.Effective.LockOnLidClose.LastOutcome = &outcomeFailed
+					r.Effective.LockOnLidClose.LastError = &realLockErr
+				},
+				wantLines: 5, // 3 core + 1 display error + 1 lock failed
+				rawMarker: "screen locker unavailable",
+			},
+			{
+				name: "fallback_delay_warning",
+				mutate: func(r *core.StatusReport) {
+					r.Actual.ScreenLockPolicy = core.ScreenLockPolicy{Mode: core.ScreenLockDelay, DelaySeconds: 60}
+					r.Effective.LockOnLidClose.LastOutcome = &outcomeFallbackLocked
+					r.Effective.LockOnLidClose.FallbackWarning = &realDelayWarn
+				},
+				wantLines: 4,
+				rawMarker: "系统锁屏存在 60 秒延迟",
+			},
+			{
+				name: "fallback_off_warning",
+				mutate: func(r *core.StatusReport) {
+					r.Actual.ScreenLockPolicy = core.ScreenLockPolicy{Mode: core.ScreenLockOff}
+					r.Effective.LockOnLidClose.LastOutcome = &outcomeDisplayOnly
+					r.Effective.LockOnLidClose.FallbackWarning = &realOffWarn
+				},
+				wantLines: 4,
+				rawMarker: "开启密码锁定",
+			},
+			{
+				name: "fallback_unknown_policy_warning",
+				mutate: func(r *core.StatusReport) {
+					r.Actual.ScreenLockPolicy = core.ScreenLockPolicy{Mode: core.ScreenLockUnknown}
+					r.Effective.LockOnLidClose.LastOutcome = &outcomeDisplayOnly
+					r.Effective.LockOnLidClose.FallbackWarning = &realUnknownWarn
+				},
+				wantLines: 4,
+				rawMarker: "请确认已开启屏幕锁定密码",
+			},
+		}
+
+		for _, lang := range SupportedLanguages {
+			for _, tc := range errCases {
+				rep := baseReadyOff()
+				tc.mutate(&rep)
+				concise := FormatStatusTextFor(rep, now, lang)
+				verbose := FormatStatusTextVerboseFor(rep, now, lang)
+				assertNoParens(t, string(lang)+"/"+tc.name, concise)
+				lines := strings.Split(strings.TrimSpace(concise), "\n")
+				if len(lines) != tc.wantLines {
+					t.Errorf("[%s/%s] expected %d single-line entries, got %d:\n%s", lang, tc.name, tc.wantLines, len(lines), concise)
+				}
+				for _, leaked := range []string{"SACLockScreenImmediate", "pmset", "exit status", "output:", "second diagnostic line", "stderr detail", "screen locker unavailable"} {
+					if strings.Contains(concise, leaked) {
+						t.Errorf("[%s/%s] concise stdout leaked raw diagnostic %q:\n%s", lang, tc.name, leaked, concise)
+					}
+				}
+				if !strings.Contains(verbose, tc.rawMarker) {
+					t.Errorf("[%s/%s] verbose stdout should preserve raw diagnostic %q:\n%s", lang, tc.name, tc.rawMarker, verbose)
+				}
+				warnings := StatusWarningsFor(rep, lang)
+				if len(warnings) == 0 {
+					t.Errorf("[%s/%s] expected stderr operational warnings to remain populated", lang, tc.name)
+				}
+				jsonOut, err := FormatStatusJSON(rep)
+				if err != nil || !strings.Contains(jsonOut, tc.rawMarker) {
+					t.Errorf("[%s/%s] JSON must preserve raw diagnostic %q (err=%v)", lang, tc.name, tc.rawMarker, err)
+				}
+			}
 		}
 	})
 

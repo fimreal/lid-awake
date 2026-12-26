@@ -221,14 +221,20 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 		case core.ReasonOnBattery:
 			if verbose {
 				b.WriteString(m.StatusReasonOnBattery)
+				b.WriteString(m.StatusNextOnBattery)
+			} else if report.Actual.PowerSource == core.PowerUnknown {
+				b.WriteString(m.StatusReasonConcisePowerUnknown)
+				b.WriteString(m.StatusNextConcisePowerUnknown)
 			} else {
 				b.WriteString(m.StatusReasonConciseOnBattery)
+				b.WriteString(m.StatusNextOnBattery)
 			}
-			b.WriteString(m.StatusNextOnBattery)
 		case core.ReasonLowBattery:
 			if verbose {
 				b.WriteString(fmt.Sprintf(m.StatusReasonLowBatteryFmt,
 					report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery))
+			} else if report.Actual.BatteryPercent >= report.Desired.MinBattery {
+				b.WriteString(m.StatusReasonConciseLowBatteryPaused)
 			} else {
 				b.WriteString(fmt.Sprintf(m.StatusReasonConciseLowBatteryFmt,
 					report.Actual.BatteryPercent, report.Desired.MinBattery))
@@ -405,11 +411,7 @@ func formatPolicyConciseLineFor(d core.DesiredStatus, now time.Time, m *cliCatal
 func formatDisplaySleepConciseLineFor(report core.StatusReport, m *cliCatalog) string {
 	ds := report.Effective.DisplaySleep
 	if ds.State == core.DisplaySleepError || (ds.LastError != nil && *ds.LastError != "") {
-		errMsg := m.DisplaySleepUnknownErr
-		if ds.LastError != nil && *ds.LastError != "" {
-			errMsg = *ds.LastError
-		}
-		return fmt.Sprintf(m.DisplaySleepConciseErrorFmt, errMsg)
+		return m.DisplaySleepConciseError
 	}
 	switch ds.State {
 	case core.DisplaySleepDisabled:
@@ -427,17 +429,23 @@ func formatDisplaySleepConciseLineFor(report core.StatusReport, m *cliCatalog) s
 func formatLockOnLidCloseConciseLineFor(report core.StatusReport, m *cliCatalog) string {
 	lk := report.Effective.LockOnLidClose
 	if lk.FallbackWarning != nil && *lk.FallbackWarning != "" {
-		return fmt.Sprintf(m.LockConciseFallbackFmt, *lk.FallbackWarning)
+		switch report.Actual.ScreenLockPolicy.Mode {
+		case core.ScreenLockDelay:
+			return m.LockConciseFallbackDelay
+		case core.ScreenLockOff:
+			return m.LockConciseFallbackDisplayOnly
+		default:
+			return m.LockConciseFallbackUnknownPolicy
+		}
 	}
 	if (lk.LastOutcome != nil && *lk.LastOutcome == core.LockOutcomeFailed) || (lk.LastError != nil && *lk.LastError != "") {
-		errMsg := m.DisplaySleepUnknownErr
-		if lk.LastError != nil && *lk.LastError != "" {
-			errMsg = *lk.LastError
-		}
-		return fmt.Sprintf(m.LockConciseFailedFmt, errMsg)
+		return m.LockConciseFailed
 	}
 	if lk.LastOutcome != nil && *lk.LastOutcome == core.LockOutcomeFallbackDisplayOnly {
-		return m.LockConciseFallbackDisplayOnly
+		if report.Actual.ScreenLockPolicy.Mode == core.ScreenLockOff {
+			return m.LockConciseFallbackDisplayOnly
+		}
+		return m.LockConciseFallbackUnknownPolicy
 	}
 	switch lk.State {
 	case core.LockStateDisabled:
