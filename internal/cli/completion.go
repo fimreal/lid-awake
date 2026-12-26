@@ -267,7 +267,7 @@ _lid_awake() {
       ;;
 
     status)
-      COMPREPLY=( $(compgen -W "--json -h --help" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--verbose --json -h --help" -- "$cur") )
       return 0
       ;;
 
@@ -527,6 +527,7 @@ _lid-awake() {
           ;;
         status)
           _arguments \
+            '--verbose[Show full status details]' \
             '--json[Output status in stable JSON format]' \
             '(-h --help)'{-h,--help}'[Show help information]'
           ;;
@@ -691,6 +692,7 @@ complete -c lid-awake -n '__lid_awake_using_subcommand2 lease list' -s h -l help
 complete -c lid-awake -n '__lid_awake_using_subcommand2 lease stop' -s h -l help -d 'Show help information'
 
 # status
+complete -c lid-awake -n '__lid_awake_using_subcommand status' -l verbose -d 'Show full status details'
 complete -c lid-awake -n '__lid_awake_using_subcommand status' -l json -d 'Output status in stable JSON format'
 complete -c lid-awake -n '__lid_awake_using_subcommand status' -s h -l help -d 'Show help information'
 
