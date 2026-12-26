@@ -187,7 +187,7 @@ func TestCatalogCompletenessAndFormatVerbParity(t *testing.T) {
 }
 
 func TestAllCommandsHelpAcrossAllLanguages(t *testing.T) {
-	cmds := []string{"enable", "disable", "run", "lease", "status", "config", "install", "uninstall", "version", "upgrade", "update", "daemon", "reset"}
+	cmds := []string{"enable", "disable", "run", "lease", "status", "config", "install", "uninstall", "completion", "version", "upgrade", "update", "daemon", "reset"}
 	langMarkers := map[Language]struct {
 		rootMust    []string
 		enableMust  []string
