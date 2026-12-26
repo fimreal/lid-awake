@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -864,4 +865,66 @@ func TestStatusConciseVsVerboseBranches(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPowerGuardConclusionsAcrossModesAndLanguages(t *testing.T) {
+	for _, lang := range SupportedLanguages {
+		t.Run(string(lang), func(t *testing.T) {
+			t.Setenv("LID_AWAKE_LANG", string(lang))
+			m := catalogFor(lang)
+			sock, pwr, prb, _ := startTestDaemon(t, core.SystemSnapshot{
+				PowerSource: core.PowerBattery, BatteryPercent: 18,
+				LidState: core.LidOpen, ThermalPressure: core.ThermalNominal,
+			})
+			app := &App{SocketPath: sock, Power: pwr, Probe: prb, Clock: realClock{}}
+			if code, _, stderr := runCLI(app, "enable", "--on", "battery"); code != ExitOK {
+				t.Fatalf("enable: code=%d stderr=%q", code, stderr)
+			}
+			for _, tc := range []struct {
+				name                     string
+				power                    core.PowerSource
+				battery                  int
+				reason, next, diagnostic string
+			}{
+				{"low", core.PowerBattery, 18, fmt.Sprintf(m.StatusReasonConciseLowBatteryFmt, 18, 20), m.StatusNextLowBattery, "low-battery"},
+				{"at_minimum", core.PowerBattery, 20, m.StatusReasonConciseLowBatteryPaused, m.StatusNextLowBattery, "low-battery"},
+				{"waiting", core.PowerBattery, 22, m.StatusReasonConciseLowBatteryPaused, m.StatusNextLowBattery, "low-battery"},
+				{"recovered", core.PowerBattery, 25, "", "", ""},
+				{"ac", core.PowerAC, 80, "", "", ""},
+				{"unknown", core.PowerUnknown, 80, m.StatusReasonConcisePowerUnknown, m.StatusNextConcisePowerUnknown, "on-battery"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					prb.set(core.SystemSnapshot{PowerSource: tc.power, BatteryPercent: tc.battery, LidState: core.LidOpen, ThermalPressure: core.ThermalNominal})
+					code, concise, _ := runCLI(app, "status")
+					vcode, verbose, _ := runCLI(app, "status", "--verbose")
+					if code != ExitOK || vcode != code {
+						t.Fatalf("exit codes %d, %d", code, vcode)
+					}
+					if tc.reason != "" {
+						if !strings.Contains(concise, tc.reason) || !strings.Contains(verbose, strings.TrimSuffix(tc.reason, "\n")+" (") || !strings.Contains(verbose, tc.diagnostic) || !strings.Contains(verbose, tc.next) {
+							t.Fatalf("conclusions differ:\n%s\n%s", concise, verbose)
+						}
+					} else if !strings.HasPrefix(concise, m.StatusLidWillNotSleep+"\n") || !strings.HasPrefix(verbose, m.StatusLidWillNotSleep) {
+						t.Fatalf("expected awake:\n%s\n%s", concise, verbose)
+					}
+					if tc.name == "waiting" || tc.name == "at_minimum" {
+						if strings.Contains(verbose, fmt.Sprintf(m.StatusReasonLowBatteryFmt, tc.battery, 20, 25)) {
+							t.Fatal("old below-threshold claim in verbose")
+						}
+						if !strings.Contains(verbose, fmt.Sprintf(m.StatusLowBatteryDetailFmt, tc.battery, 20, 25)) {
+							t.Fatal("missing battery diagnostics")
+						}
+					}
+					if tc.power == core.PowerUnknown && (strings.Contains(verbose, m.StatusReasonOnBattery) || strings.Contains(verbose, m.StatusNextOnBattery)) {
+						t.Fatal("unknown power uses battery-only explanation")
+					}
+					jcode, plain, jerr := runCLI(app, "status", "--json")
+					jvcode, detailed, jverr := runCLI(app, "status", "--json", "--verbose")
+					if jcode != jvcode || plain != detailed || jerr != jverr {
+						t.Fatal("JSON or exit contract changed with verbose")
+					}
+				})
+			}
+		})
+	}
 }

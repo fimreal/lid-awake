@@ -219,26 +219,21 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 				b.WriteString(m.StatusNextThermalLocked)
 			}
 		case core.ReasonOnBattery:
-			if verbose {
-				b.WriteString(m.StatusReasonOnBattery)
-				b.WriteString(m.StatusNextOnBattery)
-			} else if report.Actual.PowerSource == core.PowerUnknown {
-				b.WriteString(m.StatusReasonConcisePowerUnknown)
-				b.WriteString(m.StatusNextConcisePowerUnknown)
-			} else {
-				b.WriteString(m.StatusReasonConciseOnBattery)
-				b.WriteString(m.StatusNextOnBattery)
+			reason, next := m.StatusReasonConciseOnBattery, m.StatusNextOnBattery
+			if report.Actual.PowerSource == core.PowerUnknown {
+				reason, next = m.StatusReasonConcisePowerUnknown, m.StatusNextConcisePowerUnknown
 			}
+			b.WriteString(formatPowerGuardReason(reason, "on-battery", verbose))
+			b.WriteString(next)
 		case core.ReasonLowBattery:
-			if verbose {
-				b.WriteString(fmt.Sprintf(m.StatusReasonLowBatteryFmt,
-					report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery))
-			} else if report.Actual.BatteryPercent >= report.Desired.MinBattery {
-				b.WriteString(m.StatusReasonConciseLowBatteryPaused)
-			} else {
-				b.WriteString(fmt.Sprintf(m.StatusReasonConciseLowBatteryFmt,
-					report.Actual.BatteryPercent, report.Desired.MinBattery))
+			reason := m.StatusReasonConciseLowBatteryPaused
+			if report.Actual.BatteryPercent < report.Desired.MinBattery {
+				reason = fmt.Sprintf(m.StatusReasonConciseLowBatteryFmt,
+					report.Actual.BatteryPercent, report.Desired.MinBattery)
 			}
+			detail := fmt.Sprintf(m.StatusLowBatteryDetailFmt,
+				report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery)
+			b.WriteString(formatPowerGuardReason(reason, detail, verbose))
 			b.WriteString(m.StatusNextLowBattery)
 		case core.ReasonExpired:
 			if verbose {
@@ -479,6 +474,14 @@ func formatThermalConciseLineFor(report core.StatusReport, m *cliCatalog) string
 		return m.ThermalConciseOffHigh
 	}
 	return m.ThermalConciseHigh
+}
+
+// formatPowerGuardReason preserves the shared conclusion and adds diagnostics in verbose mode.
+func formatPowerGuardReason(reason, detail string, verbose bool) string {
+	if verbose {
+		return strings.TrimSuffix(reason, "\n") + " (" + detail + ")\n"
+	}
+	return reason
 }
 
 func formatThermalLineFor(report core.StatusReport, m *cliCatalog) string {

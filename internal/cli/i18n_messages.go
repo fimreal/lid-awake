@@ -99,6 +99,7 @@ type cliCatalog struct {
 	StatusReasonOnBattery        string
 	StatusNextOnBattery          string
 	StatusReasonLowBatteryFmt    string
+	StatusLowBatteryDetailFmt    string
 	StatusNextLowBattery         string
 	StatusReasonExpired          string
 	StatusNextExpired            string
@@ -451,6 +452,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusReasonOnBattery:        "原因：当前电池供电，策略为「仅接电源」（on-battery）\n",
 		StatusNextOnBattery:        "下一步：接上电源后自动生效，或运行 lid-awake enable --on battery\n",
 		StatusReasonLowBatteryFmt:  "原因：电量 %d%%，低于下限 %d%%（充回 %d%% 自动恢复）（low-battery）\n",
+		StatusLowBatteryDetailFmt:    "电量 %d%%，下限 %d%%，充回 %d%% 自动恢复，low-battery",
 		StatusNextLowBattery:       "下一步：接通电源充电后自动恢复\n",
 		StatusReasonExpired:        "原因：定时防睡已到期并自动失效（expired）\n",
 		StatusNextExpired:          "下一步：如需继续防睡，请运行 lid-awake enable\n",
@@ -796,6 +798,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusReasonOnBattery:        "原因：目前電池供電，策略為「僅接電源」（on-battery）\n",
 		StatusNextOnBattery:        "下一步：接上電源後自動生效，或執行 lid-awake enable --on battery\n",
 		StatusReasonLowBatteryFmt:  "原因：電量 %d%%，低於下限 %d%%（充回 %d%% 自動恢復）（low-battery）\n",
+		StatusLowBatteryDetailFmt:    "電量 %d%%，下限 %d%%，充回 %d%% 自動恢復，low-battery",
 		StatusNextLowBattery:       "下一步：接通電源充電後自動恢復\n",
 		StatusReasonExpired:        "原因：定時防睡已到期並自動失效（expired）\n",
 		StatusNextExpired:          "下一步：如需繼續防睡，請執行 lid-awake enable\n",
@@ -1141,6 +1144,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusReasonOnBattery:        "Reason: currently on battery power with AC-only policy (on-battery)\n",
 		StatusNextOnBattery:        "Next step: connect AC power to activate automatically, or run \"lid-awake enable --on battery\"\n",
 		StatusReasonLowBatteryFmt:  "Reason: battery at %d%%, below threshold %d%% (resumes automatically at %d%%) (low-battery)\n",
+		StatusLowBatteryDetailFmt:    "battery %d%%, threshold %d%%, resumes automatically at %d%%, low-battery",
 		StatusNextLowBattery:       "Next step: connect power to charge and resume automatically\n",
 		StatusReasonExpired:        "Reason: timed keep-awake policy expired (expired)\n",
 		StatusNextExpired:          "Next step: run \"lid-awake enable\" to keep awake again\n",
@@ -1486,6 +1490,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusReasonOnBattery:        "理由: 現在バッテリー駆動で、ポリシーは「AC 電源のみ」です（on-battery）\n",
 		StatusNextOnBattery:        "次の手順: AC 電源を接続すると自動有効化されます。または lid-awake enable --on battery を実行してください\n",
 		StatusReasonLowBatteryFmt:  "理由: バッテリー残量 %d%% が下限 %d%% を下回っています（%d%% まで充電で自動再開）（low-battery）\n",
+		StatusLowBatteryDetailFmt:    "残量 %d%%、下限 %d%%、%d%% まで充電で自動再開、low-battery",
 		StatusNextLowBattery:       "次の手順: 電源を接続して充電すると自動で再開します\n",
 		StatusReasonExpired:        "理由: 期限付きスリープ防止の有効期限が切れました（expired）\n",
 		StatusNextExpired:          "次の手順: 再び有効にするには lid-awake enable を実行してください\n",
@@ -1831,6 +1836,7 @@ var cliCatalogs = map[Language]*cliCatalog{
 		StatusReasonOnBattery:        "원인: 현재 배터리 구동 중이며 정책이 'AC 전원 전용'입니다 (on-battery)\n",
 		StatusNextOnBattery:        "다음 단계: AC 전원을 연결하면 자동 적용되거나 lid-awake enable --on battery 를 실행하세요\n",
 		StatusReasonLowBatteryFmt:  "원인: 배터리 잔량 %d%% 가 하한 %d%% 미만입니다 (%d%% 충전 시 자동 재개) (low-battery)\n",
+		StatusLowBatteryDetailFmt:    "잔량 %d%%, 하한 %d%%, %d%% 충전 시 자동 재개, low-battery",
 		StatusNextLowBattery:       "다음 단계: 전원을 연결해 충전하면 자동으로 재개됩니다\n",
 		StatusReasonExpired:        "원인: 시간 제한 잠자기 방지 정책이 만료되었습니다 (expired)\n",
 		StatusNextExpired:          "다음 단계: 계속 유지하려면 lid-awake enable 을 실행하세요\n",
