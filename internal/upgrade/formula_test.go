@@ -100,28 +100,44 @@ func TestHomebrewFormulaContract(t *testing.T) {
 		}
 	}
 
-	// def post_install: non-privileged, non-blocking, version-gated, skip-env-aware hook calling `install --from-brew` (spec §8 & §13).
-	postInstallBlockRe := regexp.MustCompile(`(?s)def post_install\b(.*?)\n  end`)
+	// Deprecated `def post_install` must not be present; Formula must use declarative `post_install_steps`.
+	if regexp.MustCompile(`(?m)^\s*def\s+post_install\b`).MatchString(content) {
+		t.Fatalf("Formula must not define deprecated `def post_install`; use `post_install_steps` instead")
+	}
+
+	// post_install_steps: non-privileged, non-blocking, declarative hook calling `install --from-brew` (spec §8 & §13).
+	postInstallBlockRe := regexp.MustCompile(`(?s)\n  post_install_steps do\b(.*?)\n  end`)
 	postInstallMatch := postInstallBlockRe.FindStringSubmatch(content)
 	if len(postInstallMatch) != 2 {
-		t.Fatalf("Formula missing def post_install block")
+		t.Fatalf("Formula missing post_install_steps block")
 	}
 	postInstallBody := postInstallMatch[1]
 	for _, req := range []string{
-		`ENV["HOMEBREW_LID_AWAKE_SKIP_INSTALL"]`,
-		`supports_brew_hooks?`,
-		`Kernel.system((opt_bin/"lid-awake").to_s, "install", "--from-brew")`,
-		`rescue StandardError`,
-		`opoo `,
+		`if_path_exists "lid-awake", base: :opt_bin do`,
+		`run "lid-awake",`,
+		`args:`,
+		`["install", "--from-brew"]`,
+		`must_succeed: false`,
+		`print_stdout: true`,
 	} {
 		if !strings.Contains(postInstallBody, req) {
-			t.Fatalf("Formula post_install block missing %q, got:\n%s", req, postInstallBody)
+			t.Fatalf("Formula post_install_steps block missing %q, got:\n%s", req, postInstallBody)
 		}
+	}
+	if !regexp.MustCompile(`(?s)run\s+"lid-awake",.*?base:\s*:opt_bin`).MatchString(postInstallBody) {
+		t.Fatalf("Formula post_install_steps run step missing `base: :opt_bin`, got:\n%s", postInstallBody)
+	}
+	installIdx := strings.Index(content, "\n  def install\n")
+	postStepsIdx := strings.Index(content, "\n  post_install_steps do")
+	caveatsIdx := strings.Index(content, "\n  def caveats\n")
+	if installIdx < 0 || postStepsIdx < 0 || caveatsIdx < 0 || !(installIdx < postStepsIdx && postStepsIdx < caveatsIdx) {
+		t.Fatalf("Formula component order invalid: expected def install (%d) < post_install_steps (%d) < def caveats (%d)",
+			installIdx, postStepsIdx, caveatsIdx)
 	}
 	var execLines []string
 	for _, line := range strings.Split(postInstallBody, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "opoo ") || strings.HasPrefix(trimmed, "#") {
+		if strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		execLines = append(execLines, trimmed)
@@ -135,9 +151,17 @@ func TestHomebrewFormulaContract(t *testing.T) {
 		"bootout",
 		"raise",
 		"odie",
+		"opoo",
+		"Kernel.",
+		"ENV[",
 		"File.write",
 		"IO.write",
 		"FileUtils",
+		"write_file",
+		"remove",
+		"set_permissions",
+		"set_ownership",
+		"terminate_process",
 		"/Library/LaunchDaemons",
 		"/Library/Application Support",
 		"/var/db/lid-awake",
@@ -148,12 +172,12 @@ func TestHomebrewFormulaContract(t *testing.T) {
 		"exec(",
 	} {
 		if strings.Contains(execBody, forbidden) {
-			t.Fatalf("Formula post_install executable code must not contain %q, got:\n%s", forbidden, execBody)
+			t.Fatalf("Formula post_install_steps must not contain %q, got:\n%s", forbidden, execBody)
 		}
 	}
 	bareSystemRe := regexp.MustCompile(`(^|[^.])\bsystem\s*[\("']`)
 	if bareSystemRe.MatchString(execBody) {
-		t.Fatalf("Formula post_install must use non-throwing Kernel.system instead of Formula#system:\n%s", execBody)
+		t.Fatalf("Formula post_install_steps must use declarative `run` instead of `system`:\n%s", execBody)
 	}
 
 	// def caveats: must distinguish < MIN_HOOK_VERSION vs >= MIN_HOOK_VERSION and include core install/upgrade/uninstall boundaries.
@@ -247,6 +271,39 @@ func TestHomebrewFormulaContract(t *testing.T) {
 		rubyHarness := `
 require "pathname"
 require "fileutils"
+require "open3"
+
+class InstallStepsDSL < BasicObject
+  def initialize
+    @steps = []
+    @guards = []
+  end
+
+  attr_reader :steps
+
+  def if_path_exists(path, base:, &block)
+    prev = @guards
+    @guards = prev + [{ condition: "if_exists", path: path.to_s, base: base.to_sym }]
+    instance_eval(&block)
+  ensure
+    @guards = prev
+  end
+
+  def run(command, args: [], base: nil, env: {}, sudo: false, must_succeed: true, print_stdout: false, print_stderr: true)
+    @steps << {
+      type: "run",
+      command: command.to_s,
+      base: base ? base.to_sym : nil,
+      args: args.map(&:to_s),
+      env: env,
+      sudo: sudo,
+      must_succeed: must_succeed,
+      print_stdout: print_stdout,
+      print_stderr: print_stderr,
+      guards: @guards.dup,
+    }
+  end
+end
 
 class Formula
   class << self
@@ -261,16 +318,25 @@ class Formula
     def sha256(*); end
     def depends_on(*); end
     def test(&_block); end
+
+    def post_install_steps(&block)
+      @post_install_steps ||= []
+      return @post_install_steps unless block
+
+      dsl = InstallStepsDSL.new
+      dsl.instance_eval(&block)
+      @post_install_steps.concat(dsl.steps)
+    end
   end
 
-  attr_reader :warnings, :completion_calls, :version
+  attr_reader :completion_calls, :version, :step_runs
 
   def initialize(bin_dir, opt_bin_dir, ver_override = nil)
     @bin = Pathname.new(bin_dir)
     @opt_bin = Pathname.new(opt_bin_dir)
     @version = ver_override || self.class.declared_version
-    @warnings = []
     @completion_calls = []
+    @step_runs = []
   end
 
   def bin
@@ -281,6 +347,10 @@ class Formula
     @opt_bin
   end
 
+  def post_install_steps
+    self.class.post_install_steps
+  end
+
   def generate_completions_from_executable(exe, *args)
     @completion_calls << [exe.to_s, *args]
     unless Kernel.system(exe.to_s, *args, "bash", out: File::NULL, err: File::NULL)
@@ -288,8 +358,26 @@ class Formula
     end
   end
 
-  def opoo(msg)
-    @warnings << msg
+  def run_post_install_steps
+    @step_runs.clear
+    post_install_steps.each do |step|
+      guards_ok = step[:guards].all? do |g|
+        raise "unsupported guard: #{g.inspect}" unless g[:condition] == "if_exists"
+        target = public_send(g[:base]) / g[:path]
+        target.exist?
+      end
+      next unless guards_ok
+
+      raise "unexpected step type: #{step[:type]}" unless step[:type] == "run"
+      raise "post_install_steps must never use sudo" if step[:sudo]
+
+      exe = step[:base] ? (public_send(step[:base]) / step[:command]).to_s : step[:command]
+      stdout, stderr, status = Open3.capture3(step[:env], exe, *step[:args])
+      @step_runs << { exe: exe, args: step[:args], stdout: stdout, stderr: stderr, exitstatus: status.exitstatus }
+      if !status.success? && step[:must_succeed]
+        raise "step failed with exit #{status.exitstatus}: #{exe} #{step[:args].join(' ')}"
+      end
+    end
   end
 end
 
@@ -318,23 +406,38 @@ def setup_bin_dir(base, name, src)
   BinProxy.new(dir)
 end
 
-ENV["LID_AWAKE_SOCKET"] = File.join(work_dir, "nonexistent.sock")
-ENV.delete("HOMEBREW_LID_AWAKE_SKIP_INSTALL")
+# 0. Verify Formula uses declarative post_install_steps and does NOT define deprecated post_install.
+assert_eq(LidAwake.instance_methods(false).include?(:post_install), false, "deprecated def post_install must be absent")
+steps = LidAwake.post_install_steps
+assert_eq(steps.length, 1, "post_install_steps count")
+step = steps[0]
+assert_eq(step[:type], "run", "step type")
+assert_eq(step[:command], "lid-awake", "step command")
+assert_eq(step[:base], :opt_bin, "step base")
+assert_eq(step[:args], ["install", "--from-brew"], "step args")
+assert_eq(step[:sudo], false, "step sudo must be false")
+assert_eq(step[:must_succeed], false, "step must_succeed must be false")
+assert_eq(step[:print_stdout], true, "step print_stdout must be true")
+assert_eq(step[:print_stderr], true, "step print_stderr must be true")
+assert_eq(step[:guards], [{ condition: "if_exists", path: "lid-awake", base: :opt_bin }], "step guards")
 
-# 1. Real declared-version CLI (e.g. v0.1.6): install & post_install must succeed without calling unsupported commands.
+ENV["LID_AWAKE_SOCKET"] = File.join(work_dir, "nonexistent.sock")
+ENV["LID_AWAKE_LANG"] = "en"
+ENV.delete("HOMEBREW_LID_AWAKE_SKIP_INSTALL")
+ENV.delete("LID_AWAKE_SKIP_BREW_INSTALL")
+
+# 1. Version < MIN_HOOK_VERSION gating for completions and caveats.
+hdir = setup_bin_dir(work_dir, "head-bin", head_bin)
+f_old_ver = LidAwake.new(hdir, hdir, "0.1.6")
+f_old_ver.instance_variable_set(:@bin, hdir)
+f_old_ver.install
+assert_eq(f_old_ver.completion_calls.length, 0, "version < MIN_HOOK_VERSION must skip completions")
+cav_old = f_old_ver.caveats
+raise "< MIN_HOOK_VERSION caveats must mention min version" unless cav_old.include?("v#{min_hook_ver}")
+raise "< MIN_HOOK_VERSION caveats must not claim /Library/Application Support deploy yet" if cav_old.include?("/Library/Application Support/lid-awake/lid-awake")
+
 if !tag_bin.empty? && Gem::Version.new(LidAwake.declared_version) < Gem::Version.new(min_hook_ver)
   bdir = setup_bin_dir(work_dir, "tag-bin", tag_bin)
-  f = LidAwake.new(bdir, bdir)
-  f.instance_variable_set(:@bin, bdir)
-  f.install
-  assert_eq(f.completion_calls.length, 0, "v0.1.6 install must skip completions")
-  f.post_install
-  assert_eq(f.warnings.length, 0, "v0.1.6 post_install must skip cleanly with zero warnings")
-  cav = f.caveats
-  raise "v0.1.6 caveats must mention min version" unless cav.include?("v#{min_hook_ver}")
-  raise "v0.1.6 caveats must not claim /Library/Application Support deploy yet" if cav.include?("/Library/Application Support/lid-awake/lid-awake")
-
-  # Defensive check: even if version >= min_hook_ver, binary_supports_completion? prevents install crash on an old binary.
   f_def = LidAwake.new(bdir, bdir, min_hook_ver)
   f_def.instance_variable_set(:@bin, bdir)
   f_def.install
@@ -342,75 +445,53 @@ if !tag_bin.empty? && Gem::Version.new(LidAwake.declared_version) < Gem::Version
 end
 
 # 2. Real HEAD CLI with version >= MIN_HOOK_VERSION: install generates completions;
-#    post_install executes the real CLI ONLY when non-root so running tests as root on darwin/arm64
-#    can NEVER reach an unisolated P3 system install (root P3 is covered by isolated Go unit tests).
-hdir = setup_bin_dir(work_dir, "head-bin", head_bin)
+#    post_install_steps invokes the real CLI with skip env (safe under any user) and without skip env (non-root only).
 f_head = LidAwake.new(hdir, hdir, min_hook_ver)
 f_head.instance_variable_set(:@bin, hdir)
 f_head.install
 assert_eq(f_head.completion_calls.length, 1, "HEAD install must generate completions")
 assert_eq(f_head.completion_calls[0][1], "completion", "HEAD completion subcommand")
-if Process.euid == 0
-  ENV["HOMEBREW_LID_AWAKE_SKIP_INSTALL"] = "1"
-  f_head.post_install
-  assert_eq(f_head.warnings.length, 0, "HEAD post_install with skip env under root must exit 0 with zero warnings")
-  ENV.delete("HOMEBREW_LID_AWAKE_SKIP_INSTALL")
-else
-  f_head.post_install
-  assert_eq(f_head.warnings.length, 0, "HEAD post_install with real non-root CLI must exit 0 with zero warnings")
+
+["1", "true", "YES", " true "].each do |val|
+  ENV["HOMEBREW_LID_AWAKE_SKIP_INSTALL"] = val
+  f_head.run_post_install_steps
+  assert_eq(f_head.step_runs.length, 1, "skip(#{val}) step run count")
+  assert_eq(f_head.step_runs[0][:exitstatus], 0, "skip(#{val}) exit status")
+  raise "skip(#{val}) stdout missing skipped notice: #{f_head.step_runs[0][:stdout].inspect}" unless f_head.step_runs[0][:stdout].include?("Skipped background service check")
 end
+ENV.delete("HOMEBREW_LID_AWAKE_SKIP_INSTALL")
+
+if Process.euid != 0
+  f_head.run_post_install_steps
+  assert_eq(f_head.step_runs.length, 1, "non-root HEAD post_install_steps run count")
+  assert_eq(f_head.step_runs[0][:exitstatus], 0, "non-root HEAD post_install_steps must exit 0")
+end
+
 cav_head = f_head.caveats
 raise "HEAD caveats missing root fixed path" unless cav_head.include?("/Library/Application Support/lid-awake/lid-awake")
 raise "HEAD caveats missing skip env" unless cav_head.include?("HOMEBREW_LID_AWAKE_SKIP_INSTALL=1")
 
-# 3. Stubbed Kernel.system verification for skip env and non-blocking error handling on >= MIN_HOOK_VERSION.
-$calls = []
-$mode = :ok
+# 3. Missing binary at opt_bin: if_path_exists guard skips execution cleanly.
+empty_dir = File.join(work_dir, "empty-opt-bin")
+FileUtils.mkdir_p(empty_dir)
+f_missing = LidAwake.new(hdir, empty_dir, min_hook_ver)
+f_missing.run_post_install_steps
+assert_eq(f_missing.step_runs.length, 0, "missing binary must be skipped by if_path_exists")
 
-module Kernel
-  alias_method :orig_system, :system
-  def system(*args)
-    $calls << args
-    case $mode
-    when :ok
-      true
-    when :false
-      false
-    when :nil
-      nil
-    when :raise
-      raise Errno::ENOENT, "simulated missing binary"
-    end
-  end
-  module_function :system
-end
-
-["1", "true", "YES", " true "].each do |val|
-  ENV["HOMEBREW_LID_AWAKE_SKIP_INSTALL"] = val
-  $calls.clear
-  f = LidAwake.new("/opt/homebrew/bin", "/opt/homebrew/opt/lid-awake/bin", min_hook_ver)
-  f.post_install
-  assert_eq($calls.length, 0, "skip(#{val}) calls")
-  assert_eq(f.warnings.length, 0, "skip(#{val}) warnings")
-end
-ENV.delete("HOMEBREW_LID_AWAKE_SKIP_INSTALL")
-
-$mode = :false
-f = LidAwake.new("/opt/homebrew/bin", "/opt/homebrew/opt/lid-awake/bin", min_hook_ver)
-f.post_install
-assert_eq(f.warnings.length, 1, "false warnings")
-raise "missing sudo hint" unless f.warnings[0].include?("sudo lid-awake install")
-
-$mode = :nil
-f = LidAwake.new("/opt/homebrew/bin", "/opt/homebrew/opt/lid-awake/bin", min_hook_ver)
-f.post_install
-assert_eq(f.warnings.length, 1, "nil warnings")
-
-$mode = :raise
-f = LidAwake.new("/opt/homebrew/bin", "/opt/homebrew/opt/lid-awake/bin", min_hook_ver)
-f.post_install
-assert_eq(f.warnings.length, 1, "raise warnings")
-raise "missing error class" unless f.warnings[0].include?("Errno::ENOENT")
+# 4. Non-zero exit from binary: must_succeed: false keeps post_install_steps non-blocking,
+#    and binary_supports_completion? skips completion generation cleanly.
+fail_dir = File.join(work_dir, "fail-opt-bin")
+FileUtils.mkdir_p(fail_dir)
+fail_bin = File.join(fail_dir, "lid-awake")
+File.write(fail_bin, "#!/bin/sh\necho simulated-failure >&2\nexit 42\n")
+File.chmod(0755, fail_bin)
+f_fail = LidAwake.new(fail_dir, fail_dir, min_hook_ver)
+f_fail.instance_variable_set(:@bin, BinProxy.new(fail_dir))
+f_fail.install
+assert_eq(f_fail.completion_calls.length, 0, "failing binary must skip completions via capability probe")
+f_fail.run_post_install_steps
+assert_eq(f_fail.step_runs.length, 1, "failing binary step run count")
+assert_eq(f_fail.step_runs[0][:exitstatus], 42, "failing binary exit status observed without raising")
 
 puts "RUBY_FORMULA_REAL_CLI_OK"
 `

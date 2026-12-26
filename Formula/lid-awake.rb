@@ -18,16 +18,14 @@ class LidAwake < Formula
     end
   end
 
-  def post_install
-    return if %w[1 true yes].include?(ENV["HOMEBREW_LID_AWAKE_SKIP_INSTALL"].to_s.strip.downcase)
-    return unless supports_brew_hooks?
-
-    ok = Kernel.system((opt_bin/"lid-awake").to_s, "install", "--from-brew")
-    unless ok
-      opoo "lid-awake post-install check skipped; run `sudo lid-awake install` manually if needed."
+  post_install_steps do
+    if_path_exists "lid-awake", base: :opt_bin do
+      run "lid-awake",
+          base:         :opt_bin,
+          args:         ["install", "--from-brew"],
+          must_succeed: false,
+          print_stdout: true
     end
-  rescue StandardError => e
-    opoo "lid-awake post-install check skipped (#{e.class}); run `sudo lid-awake install` manually if needed."
   end
 
   def caveats
