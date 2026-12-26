@@ -491,7 +491,9 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					}
 					if tc.name == "active_with_policy_leases_drift_and_display" {
 						if modeName == "concise" {
-							for _, must := range []string{"lease-2", "config-drift"} {
+							assertNoParens(t, string(lang)+"/"+tc.name+"/concise", out)
+							m := catalogFor(lang)
+							for _, must := range []string{"lease-2", m.LeasePowerBattery} {
 								if !strings.Contains(out, must) {
 									t.Errorf("[%s/%s/%s] missing %q in:\n%s", lang, tc.name, modeName, must, out)
 								}
@@ -505,7 +507,12 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 						}
 					}
 					if tc.name == "low_battery_and_warnings" {
-						if !strings.Contains(out, "low-battery") || !strings.Contains(out, "18%") {
+						if modeName == "concise" {
+							if !strings.Contains(out, "18%") {
+								t.Errorf("[%s/%s/%s] missing low-battery percent in:\n%s", lang, tc.name, modeName, out)
+							}
+							assertNoParens(t, string(lang)+"/"+tc.name+"/concise", out)
+						} else if !strings.Contains(out, "low-battery") || !strings.Contains(out, "18%") {
 							t.Errorf("[%s/%s/%s] missing low-battery details:\n%s", lang, tc.name, modeName, out)
 						}
 					}
@@ -526,10 +533,14 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 			for _, r := range extraReasons {
 				rep := reports[1].report
 				rep.Effective.Reason = r
-				for _, out := range []string{FormatStatusTextFor(rep, now, lang), FormatStatusTextVerboseFor(rep, now, lang)} {
-					if strings.Contains(out, "%!") || strings.Contains(out, `\n`) || !strings.Contains(out, string(*r)) {
-						t.Errorf("[%s] reason %s formatting issue:\n%s", lang, *r, out)
-					}
+				concise := FormatStatusTextFor(rep, now, lang)
+				verbose := FormatStatusTextVerboseFor(rep, now, lang)
+				if strings.Contains(concise, "%!") || strings.Contains(concise, `\n`) {
+					t.Errorf("[%s] reason %s concise formatting issue:\n%s", lang, *r, concise)
+				}
+				assertNoParens(t, string(lang)+"/reason_"+string(*r), concise)
+				if strings.Contains(verbose, "%!") || strings.Contains(verbose, `\n`) || !strings.Contains(verbose, string(*r)) {
+					t.Errorf("[%s] reason %s verbose formatting issue:\n%s", lang, *r, verbose)
 				}
 			}
 			for _, o := range extraOutcomes {
@@ -563,7 +574,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					active:                true,
 					wantInConcise:         true,
 					wantVerboseSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
-					wantConciseSubstrings: []string{"thermal", "trapping", "lid-awake enable"},
+					wantConciseSubstrings: []string{"lid-awake enable"},
 					wantWarnCount:         1,
 				},
 				{
@@ -574,7 +585,7 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					active:                true,
 					wantInConcise:         true,
 					wantVerboseSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
-					wantConciseSubstrings: []string{"thermal", "nominal", "lid-awake enable"},
+					wantConciseSubstrings: []string{"lid-awake enable"},
 					wantWarnCount:         1,
 				},
 				{
@@ -635,7 +646,6 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 					active:                false,
 					wantInConcise:         true,
 					wantVerboseSubstrings: []string{"trapping"},
-					wantConciseSubstrings: []string{"trapping"},
 					wantWarnCount:         0,
 				},
 				{
@@ -699,12 +709,12 @@ func TestLocalizedStatusFullParityAcrossAllLanguages(t *testing.T) {
 						t.Errorf("[%s/%s/concise] missing %q in:\n%s", lang, tc.name, sub, concise)
 					}
 				}
+				assertNoParens(t, string(lang)+"/"+tc.name+"/concise_full", concise)
 				if tc.wantInConcise {
 					conciseLine := formatThermalConciseLineFor(rep, catalogFor(lang))
 					if !strings.Contains(concise, conciseLine) {
 						t.Errorf("[%s/%s/concise] missing concise thermal line %q in:\n%s", lang, tc.name, conciseLine, concise)
 					}
-					assertNoParens(t, string(lang)+"/"+tc.name+"/thermal_line", conciseLine)
 				}
 				warns := StatusWarningsFor(rep, lang)
 				if len(warns) != tc.wantWarnCount {

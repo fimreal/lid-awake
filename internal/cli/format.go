@@ -189,7 +189,11 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 	if report.Effective.Reason != nil {
 		switch *report.Effective.Reason {
 		case core.ReasonDaemonStopped:
-			b.WriteString(m.StatusReasonDaemonStopped)
+			if verbose {
+				b.WriteString(m.StatusReasonDaemonStopped)
+			} else {
+				b.WriteString(m.StatusReasonConciseDaemonStopped)
+			}
 			b.WriteString(m.StatusNextDaemonStopped)
 		case core.ReasonThermal:
 			pressure := report.Actual.ThermalPressure
@@ -200,37 +204,74 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 				pressure = core.ThermalUnknown
 			}
 			if pressure.TriggersThermalShutdown() {
-				b.WriteString(fmt.Sprintf(m.StatusReasonThermalHighFmt, pressure))
+				if verbose {
+					b.WriteString(fmt.Sprintf(m.StatusReasonThermalHighFmt, pressure))
+				} else {
+					b.WriteString(m.StatusReasonConciseThermalHigh)
+				}
 				b.WriteString(m.StatusNextThermalHigh)
 			} else {
-				b.WriteString(fmt.Sprintf(m.StatusReasonThermalLockedFmt, pressure))
+				if verbose {
+					b.WriteString(fmt.Sprintf(m.StatusReasonThermalLockedFmt, pressure))
+				} else {
+					b.WriteString(m.StatusReasonConciseThermalLocked)
+				}
 				b.WriteString(m.StatusNextThermalLocked)
 			}
 		case core.ReasonOnBattery:
-			b.WriteString(m.StatusReasonOnBattery)
+			if verbose {
+				b.WriteString(m.StatusReasonOnBattery)
+			} else {
+				b.WriteString(m.StatusReasonConciseOnBattery)
+			}
 			b.WriteString(m.StatusNextOnBattery)
 		case core.ReasonLowBattery:
-			b.WriteString(fmt.Sprintf(m.StatusReasonLowBatteryFmt,
-				report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery))
+			if verbose {
+				b.WriteString(fmt.Sprintf(m.StatusReasonLowBatteryFmt,
+					report.Actual.BatteryPercent, report.Desired.MinBattery, report.Desired.ResumeBattery))
+			} else {
+				b.WriteString(fmt.Sprintf(m.StatusReasonConciseLowBatteryFmt,
+					report.Actual.BatteryPercent, report.Desired.MinBattery))
+			}
 			b.WriteString(m.StatusNextLowBattery)
 		case core.ReasonExpired:
-			b.WriteString(m.StatusReasonExpired)
+			if verbose {
+				b.WriteString(m.StatusReasonExpired)
+			} else {
+				b.WriteString(m.StatusReasonConciseExpired)
+			}
 			b.WriteString(m.StatusNextExpired)
 		case core.ReasonConfigDrift:
 			if report.Effective.Awake {
-				b.WriteString(m.StatusReasonDriftRecovered)
+				if verbose {
+					b.WriteString(m.StatusReasonDriftRecovered)
+				} else {
+					b.WriteString(m.StatusReasonConciseDriftRecovered)
+				}
 			} else {
-				b.WriteString(m.StatusReasonDriftFailed)
+				if verbose {
+					b.WriteString(m.StatusReasonDriftFailed)
+				} else {
+					b.WriteString(m.StatusReasonConciseDriftFailed)
+				}
 				b.WriteString(m.StatusNextDriftFailed)
 			}
 		}
 	} else if report.Effective.DriftDetected {
-		b.WriteString(m.StatusReasonDriftRecovered)
+		if verbose {
+			b.WriteString(m.StatusReasonDriftRecovered)
+		} else {
+			b.WriteString(m.StatusReasonConciseDriftRecovered)
+		}
 	}
 
 	// FileVault pre-login state_loaded notice (spec section 5.1).
 	if report.Actual.DaemonRunning && !report.Actual.StateLoaded {
-		b.WriteString(m.StatusStateNotLoaded)
+		if verbose {
+			b.WriteString(m.StatusStateNotLoaded)
+		} else {
+			b.WriteString(m.StatusStateNotLoadedConcise)
+		}
 	}
 
 	// Power, battery, lid (& external display when verbose or connected).
@@ -274,7 +315,11 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 			for _, lease := range report.Desired.ActiveLeases {
 				ids = append(ids, lease.ID)
 			}
-			b.WriteString(fmt.Sprintf(m.StatusLeasesConciseFmt, len(report.Desired.ActiveLeases), strings.Join(ids, ", ")))
+			leasePower := m.LeasePowerAC
+			if mergedLeasePowerPolicy(report.Desired) == core.OnBattery {
+				leasePower = m.LeasePowerBattery
+			}
+			b.WriteString(fmt.Sprintf(m.StatusLeasesConciseFmt, len(report.Desired.ActiveLeases), strings.Join(ids, ", "), leasePower))
 		} else {
 			b.WriteString(fmt.Sprintf(m.StatusLeasesHeaderFmt, len(report.Desired.ActiveLeases)))
 			for _, lease := range report.Desired.ActiveLeases {
@@ -316,8 +361,27 @@ func formatStatusTextFor(report core.StatusReport, now time.Time, lang Language,
 	return b.String()
 }
 
+// mergedLeasePowerPolicy computes the merged effective power policy across active leases
+// matching core/engine.go (each lease inherits Desired.On unless overridden; battery takes precedence).
+func mergedLeasePowerPolicy(d core.DesiredStatus) core.OnPolicy {
+	for _, l := range d.ActiveLeases {
+		on := d.On
+		if l.Policy.On != nil {
+			on = *l.Policy.On
+		}
+		if on == core.OnBattery {
+			return core.OnBattery
+		}
+	}
+	return core.OnAC
+}
+
 func formatPolicyConciseLineFor(d core.DesiredStatus, now time.Time, m *cliCatalog) string {
+	hasLeases := len(d.ActiveLeases) > 0
 	if !d.Enabled {
+		if hasLeases {
+			return m.PersistentPolicyConciseDisabled
+		}
 		return m.PolicyConciseDisabled
 	}
 	cond := m.PolicyConciseAC
@@ -325,10 +389,16 @@ func formatPolicyConciseLineFor(d core.DesiredStatus, now time.Time, m *cliCatal
 		cond = m.PolicyConciseBatt
 	}
 	if d.ExpiresAt == nil {
+		if hasLeases {
+			return fmt.Sprintf(m.PersistentPolicyConciseEnabledFmt, cond)
+		}
 		return fmt.Sprintf(m.PolicyConciseEnabledFmt, cond)
 	}
 	rem := d.ExpiresAt.Sub(now)
 	expLocal := d.ExpiresAt.Local().Format("2006-01-02 15:04")
+	if hasLeases {
+		return fmt.Sprintf(m.PersistentPolicyConciseTimedFmt, cond, expLocal, formatRemainingFor(rem, m))
+	}
 	return fmt.Sprintf(m.PolicyConciseTimedFmt, cond, expLocal, formatRemainingFor(rem, m))
 }
 
@@ -389,7 +459,7 @@ func formatThermalConciseLineFor(report core.StatusReport, m *cliCatalog) string
 		pressure = core.ThermalUnknown
 	}
 	if th.Active {
-		return fmt.Sprintf(m.ThermalConciseLockedFmt, pressure)
+		return m.ThermalConciseLocked
 	}
 	if pressure == core.ThermalUnknown {
 		if report.Actual.DaemonRunning && isThermalGuardrailOff(report) {
@@ -398,9 +468,9 @@ func formatThermalConciseLineFor(report core.StatusReport, m *cliCatalog) string
 		return m.ThermalConciseUnknown
 	}
 	if report.Actual.DaemonRunning && isThermalGuardrailOff(report) {
-		return fmt.Sprintf(m.ThermalConciseOffHighFmt, pressure)
+		return m.ThermalConciseOffHigh
 	}
-	return fmt.Sprintf(m.ThermalConciseHighFmt, pressure)
+	return m.ThermalConciseHigh
 }
 
 func formatThermalLineFor(report core.StatusReport, m *cliCatalog) string {

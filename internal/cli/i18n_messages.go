@@ -181,12 +181,26 @@ type cliCatalog struct {
 	ThermalOffFmt            string
 
 	// Concise default status text (zero parenthetical explanatory/diagnostic details)
+	StatusReasonConciseDaemonStopped   string
+	StatusReasonConciseThermalHigh     string
+	StatusReasonConciseThermalLocked   string
+	StatusReasonConciseOnBattery       string
+	StatusReasonConciseLowBatteryFmt   string
+	StatusReasonConciseExpired         string
+	StatusReasonConciseDriftRecovered  string
+	StatusReasonConciseDriftFailed     string
+	StatusStateNotLoadedConcise        string
 	StatusSummaryConciseFmt            string
 	PolicyConciseAC                    string
 	PolicyConciseBatt                  string
 	PolicyConciseEnabledFmt            string
 	PolicyConciseDisabled              string
 	PolicyConciseTimedFmt              string
+	PersistentPolicyConciseEnabledFmt  string
+	PersistentPolicyConciseDisabled    string
+	PersistentPolicyConciseTimedFmt    string
+	LeasePowerAC                       string
+	LeasePowerBattery                  string
 	DisplaySleepConciseDisabled        string
 	DisplaySleepConciseSkippedExternal string
 	DisplaySleepConciseErrorFmt        string
@@ -197,11 +211,11 @@ type cliCatalog struct {
 	LockConciseFallbackDisplayOnly     string
 	LockConciseFailedFmt               string
 	StatusLeasesConciseFmt             string
-	ThermalConciseLockedFmt            string
+	ThermalConciseLocked               string
 	ThermalConciseUnknown              string
 	ThermalConciseOffUnknown           string
-	ThermalConciseOffHighFmt           string
-	ThermalConciseHighFmt              string
+	ThermalConciseOffHigh              string
+	ThermalConciseHigh                 string
 
 	// Lease list / stop
 	ErrLeaseUnknownSubcmdFmt    string
@@ -514,12 +528,26 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "温度保护：已关闭（当前热压力：unknown，读取失败已安全降级；护栏已关闭）",
 		ThermalOffFmt:            "温度保护：已关闭（当前热压力：%s；护栏已关闭，不告警不阻断）",
 
+		StatusReasonConciseDaemonStopped:   "原因：后台服务未运行\n",
+		StatusReasonConciseThermalHigh:     "原因：热压力过高，已触发温度保护并锁定关闭\n",
+		StatusReasonConciseThermalLocked:   "原因：已触发温度保护并锁定关闭，不自动恢复\n",
+		StatusReasonConciseOnBattery:       "原因：当前电池供电，策略为仅接电源\n",
+		StatusReasonConciseLowBatteryFmt:   "原因：电量 %d%%，低于下限 %d%%\n",
+		StatusReasonConciseExpired:         "原因：定时防睡已到期\n",
+		StatusReasonConciseDriftRecovered:  "原因：检测到系统睡眠设置发生外部漂移，已自动重新施加\n",
+		StatusReasonConciseDriftFailed:     "原因：检测到系统睡眠设置发生外部漂移且重施加失败\n",
+		StatusStateNotLoadedConcise:        "状态文件：用户目录尚未就绪，暂按安全默认运行，登录后自动加载对齐\n",
 		StatusSummaryConciseFmt:            "电源：%s · 电量 %d%% · 盒盖：%s\n",
 		PolicyConciseAC:                    "仅接电源",
 		PolicyConciseBatt:                  "插电及电池供电",
 		PolicyConciseEnabledFmt:            "生效条件：%s",
 		PolicyConciseDisabled:              "生效条件：未开启",
 		PolicyConciseTimedFmt:              "生效条件：%s · 到期：%s · 剩余 %s",
+		PersistentPolicyConciseEnabledFmt:  "持久策略：%s",
+		PersistentPolicyConciseDisabled:    "持久策略：未开启",
+		PersistentPolicyConciseTimedFmt:    "持久策略：%s · 到期：%s · 剩余 %s",
+		LeasePowerAC:                       "仅接电源",
+		LeasePowerBattery:                  "允许电池供电",
 		DisplaySleepConciseDisabled:        "合盖熄屏：不主动熄灭",
 		DisplaySleepConciseSkippedExternal: "合盖熄屏：已跳过 · 检测到外接显示器",
 		DisplaySleepConciseErrorFmt:        "合盖熄屏：异常 · %s",
@@ -529,12 +557,12 @@ var cliCatalogs = map[Language]*cliCatalog{
 		LockConciseFallbackFmt:             "合盖锁屏：警告 · %s",
 		LockConciseFallbackDisplayOnly:     "合盖锁屏：警告 · 仅熄屏未锁屏",
 		LockConciseFailedFmt:               "合盖锁屏：失败 · %s",
-		StatusLeasesConciseFmt:             "保活任务：%d 个 · %s\n",
-		ThermalConciseLockedFmt:            "温度保护：已触发并锁定 · 当前热压力 %s",
+		StatusLeasesConciseFmt:             "保活任务：%d 个 · %s · %s\n",
+		ThermalConciseLocked:               "温度保护：已触发并锁定",
 		ThermalConciseUnknown:              "温度保护：热压力读取失败，已安全降级",
 		ThermalConciseOffUnknown:           "温度保护：已关闭 · 热压力读取失败",
-		ThermalConciseOffHighFmt:           "温度保护：已关闭 · 当前热压力 %s",
-		ThermalConciseHighFmt:              "温度保护：当前热压力 %s",
+		ThermalConciseOffHigh:              "温度保护：已关闭 · 当前热压力过高",
+		ThermalConciseHigh:                 "温度保护：当前热压力过高",
 
 		ErrLeaseUnknownSubcmdFmt:   "参数错误：未知 lease 子命令 %q（仅支持 list / stop）。运行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "参数错误：lease list 不支持参数 %q。\n",
@@ -841,12 +869,26 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "溫度保護：已關閉（目前熱壓力：unknown，讀取失敗已安全降級；護欄已關閉）",
 		ThermalOffFmt:            "溫度保護：已關閉（目前熱壓力：%s；護欄已關閉，不告警不阻斷）",
 
+		StatusReasonConciseDaemonStopped:   "原因：背景服務未執行\n",
+		StatusReasonConciseThermalHigh:     "原因：熱壓力過高，已觸發溫度保護並鎖定關閉\n",
+		StatusReasonConciseThermalLocked:   "原因：已觸發溫度保護並鎖定關閉，不自動恢復\n",
+		StatusReasonConciseOnBattery:       "原因：目前電池供電，策略為僅接電源\n",
+		StatusReasonConciseLowBatteryFmt:   "原因：電量 %d%%，低於下限 %d%%\n",
+		StatusReasonConciseExpired:         "原因：定時防睡已到期\n",
+		StatusReasonConciseDriftRecovered:  "原因：偵測到系統睡眠設定發生外部漂移，已自動重新套用\n",
+		StatusReasonConciseDriftFailed:     "原因：偵測到系統睡眠設定發生外部漂移且重新套用失敗\n",
+		StatusStateNotLoadedConcise:        "狀態檔：使用者家目錄尚未就緒，暫按安全預設執行，登入後自動載入對齊\n",
 		StatusSummaryConciseFmt:            "電源：%s · 電量 %d%% · 盒蓋：%s\n",
 		PolicyConciseAC:                    "僅接電源",
 		PolicyConciseBatt:                  "插電及電池供電",
 		PolicyConciseEnabledFmt:            "生效條件：%s",
 		PolicyConciseDisabled:              "生效條件：未開啟",
 		PolicyConciseTimedFmt:              "生效條件：%s · 到期：%s · 剩餘 %s",
+		PersistentPolicyConciseEnabledFmt:  "持久策略：%s",
+		PersistentPolicyConciseDisabled:    "持久策略：未開啟",
+		PersistentPolicyConciseTimedFmt:    "持久策略：%s · 到期：%s · 剩餘 %s",
+		LeasePowerAC:                       "僅接電源",
+		LeasePowerBattery:                  "允許電池供電",
 		DisplaySleepConciseDisabled:        "合蓋熄屏：不主動熄滅",
 		DisplaySleepConciseSkippedExternal: "合蓋熄屏：已略過 · 偵測到外接顯示器",
 		DisplaySleepConciseErrorFmt:        "合蓋熄屏：異常 · %s",
@@ -856,12 +898,12 @@ var cliCatalogs = map[Language]*cliCatalog{
 		LockConciseFallbackFmt:             "合蓋鎖屏：警告 · %s",
 		LockConciseFallbackDisplayOnly:     "合蓋鎖屏：警告 · 僅熄屏未鎖屏",
 		LockConciseFailedFmt:               "合蓋鎖屏：失敗 · %s",
-		StatusLeasesConciseFmt:             "保活任務：%d 個 · %s\n",
-		ThermalConciseLockedFmt:            "溫度保護：已觸發並鎖定 · 目前熱壓力 %s",
+		StatusLeasesConciseFmt:             "保活任務：%d 個 · %s · %s\n",
+		ThermalConciseLocked:               "溫度保護：已觸發並鎖定",
 		ThermalConciseUnknown:              "溫度保護：熱壓力讀取失敗，已安全降級",
 		ThermalConciseOffUnknown:           "溫度保護：已關閉 · 熱壓力讀取失敗",
-		ThermalConciseOffHighFmt:           "溫度保護：已關閉 · 目前熱壓力 %s",
-		ThermalConciseHighFmt:              "溫度保護：目前熱壓力 %s",
+		ThermalConciseOffHigh:              "溫度保護：已關閉 · 目前熱壓力過高",
+		ThermalConciseHigh:                 "溫度保護：目前熱壓力過高",
 
 		ErrLeaseUnknownSubcmdFmt:   "參數錯誤：未知 lease 子命令 %q（僅支援 list / stop）。執行 lid-awake lease --help 查看用法。\n",
 		ErrLeaseListUnsupportedArg: "參數錯誤：lease list 不支援參數 %q。\n",
@@ -1168,12 +1210,26 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "Thermal protection: off (current thermal pressure: unknown, read failed and safely degraded; guardrail disabled)",
 		ThermalOffFmt:            "Thermal protection: off (current thermal pressure: %s; guardrail disabled, no warnings or blocking)",
 
+		StatusReasonConciseDaemonStopped:   "Reason: background daemon is not running\n",
+		StatusReasonConciseThermalHigh:     "Reason: thermal pressure is too high; thermal protection triggered and locked off\n",
+		StatusReasonConciseThermalLocked:   "Reason: thermal protection triggered and remains locked off with no auto-recovery\n",
+		StatusReasonConciseOnBattery:       "Reason: currently on battery power with AC-only policy\n",
+		StatusReasonConciseLowBatteryFmt:   "Reason: battery at %d%%, below threshold %d%%\n",
+		StatusReasonConciseExpired:         "Reason: timed keep-awake policy expired\n",
+		StatusReasonConciseDriftRecovered:  "Reason: detected external sleep setting drift and reapplied automatically\n",
+		StatusReasonConciseDriftFailed:     "Reason: detected external sleep setting drift and failed to reapply\n",
+		StatusStateNotLoadedConcise:        "State file: user home directory not yet ready; running with safe defaults until login\n",
 		StatusSummaryConciseFmt:            "Power: %s · Battery: %d%% · Lid: %s\n",
 		PolicyConciseAC:                    "AC power only",
 		PolicyConciseBatt:                  "AC and battery power",
 		PolicyConciseEnabledFmt:            "Policy: %s",
 		PolicyConciseDisabled:              "Policy: disabled",
 		PolicyConciseTimedFmt:              "Policy: %s · Expires: %s · %s remaining",
+		PersistentPolicyConciseEnabledFmt:  "Persistent policy: %s",
+		PersistentPolicyConciseDisabled:    "Persistent policy: disabled",
+		PersistentPolicyConciseTimedFmt:    "Persistent policy: %s · Expires: %s · %s remaining",
+		LeasePowerAC:                       "AC power only",
+		LeasePowerBattery:                  "battery allowed",
 		DisplaySleepConciseDisabled:        "Lid display sleep: disabled",
 		DisplaySleepConciseSkippedExternal: "Lid display sleep: skipped · external display connected",
 		DisplaySleepConciseErrorFmt:        "Lid display sleep: error · %s",
@@ -1183,12 +1239,12 @@ var cliCatalogs = map[Language]*cliCatalog{
 		LockConciseFallbackFmt:             "Lid screen lock: warning · %s",
 		LockConciseFallbackDisplayOnly:     "Lid screen lock: warning · display dimmed without lock",
 		LockConciseFailedFmt:               "Lid screen lock: failed · %s",
-		StatusLeasesConciseFmt:             "Active leases: %d · %s\n",
-		ThermalConciseLockedFmt:            "Thermal protection: triggered and locked · pressure %s",
+		StatusLeasesConciseFmt:             "Active leases: %d · %s · %s\n",
+		ThermalConciseLocked:               "Thermal protection: triggered and locked",
 		ThermalConciseUnknown:              "Thermal protection: thermal pressure read failed, degraded",
 		ThermalConciseOffUnknown:           "Thermal protection: off · thermal pressure read failed",
-		ThermalConciseOffHighFmt:           "Thermal protection: off · pressure %s",
-		ThermalConciseHighFmt:              "Thermal protection: pressure %s",
+		ThermalConciseOffHigh:              "Thermal protection: off · high thermal pressure",
+		ThermalConciseHigh:                 "Thermal protection: high thermal pressure",
 
 		ErrLeaseUnknownSubcmdFmt:   "Invalid argument: unknown lease subcommand %q (only list / stop supported). Run \"lid-awake lease --help\" for usage.\n",
 		ErrLeaseListUnsupportedArg: "Invalid argument: lease list does not support %q.\n",
@@ -1495,12 +1551,26 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "温度保護: 無効（現在の熱負荷: unknown、読み取り失敗により安全フォールバック中、ガードレール無効）",
 		ThermalOffFmt:            "温度保護: 無効（現在の熱負荷: %s、ガードレール無効、警告・強制停止なし）",
 
+		StatusReasonConciseDaemonStopped:   "理由: バックグラウンドサービスが停止中です\n",
+		StatusReasonConciseThermalHigh:     "理由: 熱負荷が高すぎるため温度保護が作動してロック無効化されました\n",
+		StatusReasonConciseThermalLocked:   "理由: 温度保護が作動しロック無効化が継続しています、自動再開しません\n",
+		StatusReasonConciseOnBattery:       "理由: 現在バッテリー駆動で、ポリシーは AC 電源のみです\n",
+		StatusReasonConciseLowBatteryFmt:   "理由: バッテリー残量 %d%% が下限 %d%% を下回っています\n",
+		StatusReasonConciseExpired:         "理由: 期限付きスリープ防止の有効期限が切れました\n",
+		StatusReasonConciseDriftRecovered:  "理由: 外部からのスリープ設定変更を検知し自動再適用しました\n",
+		StatusReasonConciseDriftFailed:     "理由: 外部からのスリープ設定変更を検知しましたが再適用に失敗しました\n",
+		StatusStateNotLoadedConcise:        "状態ファイル: ユーザーホームが未準備のため安全既定値で稼働中、ログイン後に自動同期\n",
 		StatusSummaryConciseFmt:            "電源: %s · バッテリー: %d%% · 蓋: %s\n",
 		PolicyConciseAC:                    "AC 電源のみ",
 		PolicyConciseBatt:                  "AC 電源・バッテリー駆動の両方",
 		PolicyConciseEnabledFmt:            "適用条件: %s",
 		PolicyConciseDisabled:              "適用条件: 無効",
 		PolicyConciseTimedFmt:              "適用条件: %s · 期限: %s · 残り %s",
+		PersistentPolicyConciseEnabledFmt:  "永続ポリシー: %s",
+		PersistentPolicyConciseDisabled:    "永続ポリシー: 無効",
+		PersistentPolicyConciseTimedFmt:    "永続ポリシー: %s · 期限: %s · 残り %s",
+		LeasePowerAC:                       "AC 電源のみ",
+		LeasePowerBattery:                  "バッテリー駆動可",
 		DisplaySleepConciseDisabled:        "蓋閉じ画面消灯: 制御しない",
 		DisplaySleepConciseSkippedExternal: "蓋閉じ画面消灯: スキップ · 外部ディスプレイ接続中",
 		DisplaySleepConciseErrorFmt:        "蓋閉じ画面消灯: 異常 · %s",
@@ -1510,12 +1580,12 @@ var cliCatalogs = map[Language]*cliCatalog{
 		LockConciseFallbackFmt:             "蓋閉じ画面ロック: 警告 · %s",
 		LockConciseFallbackDisplayOnly:     "蓋閉じ画面ロック: 警告 · 画面消灯のみで未ロック",
 		LockConciseFailedFmt:               "蓋閉じ画面ロック: 失敗 · %s",
-		StatusLeasesConciseFmt:             "実行中リース: %d 件 · %s\n",
-		ThermalConciseLockedFmt:            "温度保護: 作動・ロック中 · 現在の熱負荷 %s",
+		StatusLeasesConciseFmt:             "実行中リース: %d 件 · %s · %s\n",
+		ThermalConciseLocked:               "温度保護: 作動・ロック中",
 		ThermalConciseUnknown:              "温度保護: 熱負荷の読み取り失敗、安全フォールバック中",
 		ThermalConciseOffUnknown:           "温度保護: 無効 · 熱負荷の読み取り失敗",
-		ThermalConciseOffHighFmt:           "温度保護: 無効 · 現在の熱負荷 %s",
-		ThermalConciseHighFmt:              "温度保護: 現在の熱負荷 %s",
+		ThermalConciseOffHigh:              "温度保護: 無効 · 熱負荷が高すぎます",
+		ThermalConciseHigh:                 "温度保護: 熱負荷が高すぎます",
 
 		ErrLeaseUnknownSubcmdFmt:   "引数エラー: 不明な lease サブコマンド %q（list / stop のみ対応）。lid-awake lease --help を確認してください。\n",
 		ErrLeaseListUnsupportedArg: "引数エラー: lease list は %q に対応していません。\n",
@@ -1822,12 +1892,26 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ThermalOffUnknown:        "온도 보호: 꺼짐 (현재 발열 압력: unknown, 읽기 실패로 안전 폴백됨; 가드레일 꺼짐)",
 		ThermalOffFmt:            "온도 보호: 꺼짐 (현재 발열 압력: %s; 가드레일 꺼짐, 경고·차단 없음)",
 
+		StatusReasonConciseDaemonStopped:   "원인: 백그라운드 서비스가 실행 중이 아닙니다\n",
+		StatusReasonConciseThermalHigh:     "원인: 발열 압력이 너무 높아 온도 보호가 작동해 잠금 비활성화되었습니다\n",
+		StatusReasonConciseThermalLocked:   "원인: 온도 보호가 작동해 잠금 비활성화 상태이며 자동 복구되지 않습니다\n",
+		StatusReasonConciseOnBattery:       "원인: 현재 배터리 구동 중이며 정책이 AC 전원 전용입니다\n",
+		StatusReasonConciseLowBatteryFmt:   "원인: 배터리 잔량 %d%% 가 하한 %d%% 미만입니다\n",
+		StatusReasonConciseExpired:         "원인: 시간 제한 잠자기 방지 정책이 만료되었습니다\n",
+		StatusReasonConciseDriftRecovered:  "원인: 외부 잠자기 설정 변경을 감지해 자동 재적용했습니다\n",
+		StatusReasonConciseDriftFailed:     "원인: 외부 잠자기 설정 변경을 감지했으나 재적용에 실패했습니다\n",
+		StatusStateNotLoadedConcise:        "상태 파일: 사용자 홈 디렉터리가 아직 준비되지 않아 안전 기본값으로 실행 중, 로그인 후 자동 동기화\n",
 		StatusSummaryConciseFmt:            "전원: %s · 배터리: %d%% · 덮개: %s\n",
 		PolicyConciseAC:                    "AC 전원 전용",
 		PolicyConciseBatt:                  "AC 전원 및 배터리 구동 모두",
 		PolicyConciseEnabledFmt:            "적용 조건: %s",
 		PolicyConciseDisabled:              "적용 조건: 비활성",
 		PolicyConciseTimedFmt:              "적용 조건: %s · 만료: %s · 남은 시간 %s",
+		PersistentPolicyConciseEnabledFmt:  "영구 정책: %s",
+		PersistentPolicyConciseDisabled:    "영구 정책: 비활성",
+		PersistentPolicyConciseTimedFmt:    "영구 정책: %s · 만료: %s · 남은 시간 %s",
+		LeasePowerAC:                       "AC 전원 전용",
+		LeasePowerBattery:                  "배터리 허용",
 		DisplaySleepConciseDisabled:        "덮개 화면 끄기: 제어 안 함",
 		DisplaySleepConciseSkippedExternal: "덮개 화면 끄기: 건너뜀 · 외부 디스플레이 연결됨",
 		DisplaySleepConciseErrorFmt:        "덮개 화면 끄기: 오류 · %s",
@@ -1837,12 +1921,12 @@ var cliCatalogs = map[Language]*cliCatalog{
 		LockConciseFallbackFmt:             "덮개 화면 잠금: 경고 · %s",
 		LockConciseFallbackDisplayOnly:     "덮개 화면 잠금: 경고 · 화면만 꺼지고 잠금되지 않음",
 		LockConciseFailedFmt:               "덮개 화면 잠금: 실패 · %s",
-		StatusLeasesConciseFmt:             "활성 리스: %d개 · %s\n",
-		ThermalConciseLockedFmt:            "온도 보호: 작동 및 잠금됨 · 현재 발열 압력 %s",
+		StatusLeasesConciseFmt:             "활성 리스: %d개 · %s · %s\n",
+		ThermalConciseLocked:               "온도 보호: 작동 및 잠금됨",
 		ThermalConciseUnknown:              "온도 보호: 발열 압력 읽기 실패, 안전 폴백 중",
 		ThermalConciseOffUnknown:           "온도 보호: 꺼짐 · 발열 압력 읽기 실패",
-		ThermalConciseOffHighFmt:           "온도 보호: 꺼짐 · 현재 발열 압력 %s",
-		ThermalConciseHighFmt:              "온도 보호: 현재 발열 압력 %s",
+		ThermalConciseOffHigh:              "온도 보호: 꺼짐 · 발열 압력 과다",
+		ThermalConciseHigh:                 "온도 보호: 발열 압력 과다",
 
 		ErrLeaseUnknownSubcmdFmt:   "인수 오류: 알 수 없는 lease 하위 명령 %q (list / stop 만 지원). lid-awake lease --help 를 확인하세요.\n",
 		ErrLeaseListUnsupportedArg: "인수 오류: lease list 는 %q 을(를) 지원하지 않습니다.\n",

@@ -421,16 +421,17 @@ func TestCLIEnableOnBatteryAndStatusJSONSchema(t *testing.T) {
 		t.Fatalf("unexpected enable-on-battery output: %q", out)
 	}
 
-	// status text should match Sample F (concise default omits normal thermal line; --verbose shows it).
+	// status text should match Sample F (concise default has no parens/diagnostic code and omits normal thermal line; --verbose keeps full details).
 	code, stText, _ := runCLI(app, "status")
 	if code != ExitOK {
 		t.Fatalf("status code=%d", code)
 	}
-	if !strings.HasPrefix(stText, "合盖后：会睡眠") || !strings.Contains(stText, "on-battery") || !strings.Contains(stText, "生效条件：仅接电源\n") || strings.Contains(stText, "温度保护：") {
+	if !strings.HasPrefix(stText, "合盖后：会睡眠\n") || !strings.Contains(stText, "原因：当前电池供电，策略为仅接电源\n") || !strings.Contains(stText, "生效条件：仅接电源\n") || strings.Contains(stText, "温度保护：") {
 		t.Fatalf("unexpected concise status text:\n%s", stText)
 	}
+	assertNoParens(t, "sample_f_concise", stText)
 	code, stVerboseF, _ := runCLI(app, "status", "--verbose")
-	if code != ExitOK || !strings.Contains(stVerboseF, "温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）") {
+	if code != ExitOK || !strings.Contains(stVerboseF, "on-battery") || !strings.Contains(stVerboseF, "温度保护：已启用（当前热压力：nominal；trapping 及以上自动关闭并锁定）") {
 		t.Fatalf("unexpected verbose status text:\n%s", stVerboseF)
 	}
 
@@ -610,13 +611,18 @@ func TestCLIStatusWhenDaemonStopped(t *testing.T) {
 	}}
 	app := &App{SocketPath: missingSock, Power: pwr, Probe: prb, Clock: realClock{}}
 
-	// Text mode returns exit 3 and daemon-stopped explanation.
+	// Text mode returns exit 3 and concise parenthesis-free explanation; --verbose includes diagnostic code.
 	code, out, _ := runCLI(app, "status")
 	if code != ExitEnvOrPerm {
 		t.Fatalf("status when daemon stopped: code=%d, want 3", code)
 	}
-	if !strings.Contains(out, "合盖后：会睡眠") || !strings.Contains(out, "daemon-stopped") {
-		t.Fatalf("unexpected offline status text:\n%s", out)
+	if !strings.Contains(out, "合盖后：会睡眠\n") || !strings.Contains(out, "原因：后台服务未运行\n") {
+		t.Fatalf("unexpected offline concise status text:\n%s", out)
+	}
+	assertNoParens(t, "offline_concise", out)
+	code, outVerbose, _ := runCLI(app, "status", "--verbose")
+	if code != ExitEnvOrPerm || !strings.Contains(outVerbose, "daemon-stopped") {
+		t.Fatalf("unexpected offline verbose status text: code=%d\n%s", code, outVerbose)
 	}
 
 	// JSON mode returns valid JSON AND exit 3 (spec section 3.3.5).
@@ -952,14 +958,16 @@ func TestCLILeaseCommandsAndRunPolicyOverrides(t *testing.T) {
 		}
 	}
 
-	// Concise `status` shows 1-line active lease summary without parens; `status --verbose` displays policy overrides and `lid-awake lease stop <id>`.
+	// Concise `status` shows persistent policy + 1-line active lease summary with merged power policy and no parens;
+	// `status --verbose` displays policy overrides and `lid-awake lease stop <id>`.
 	code, stText, _ := runCLI(app, "status")
 	if code != ExitOK {
 		t.Fatalf("status text: code=%d", code)
 	}
 	for _, want := range []string{
 		"合盖后：不会睡眠\n",
-		"保活任务：1 个 · " + lConn.Result.LeaseID,
+		"持久策略：未开启\n",
+		"保活任务：1 个 · " + lConn.Result.LeaseID + " · 允许电池供电\n",
 	} {
 		if !strings.Contains(stText, want) {
 			t.Fatalf("concise status text missing %q:\n%s", want, stText)
@@ -1358,6 +1366,7 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 	}
 
 	// 3. Thermal pressure hits trapping -> triggers & locks, disables keep-awake.
+	// Concise default has no parens/diagnostic code/raw pressure; --verbose keeps full details; stderr keeps warning.
 	prb.set(core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  92,
@@ -1365,8 +1374,13 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 		ThermalPressure: core.ThermalTrapping,
 	})
 	code, stTxt, stErr = runCLI(app, "status")
-	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：会睡眠") || !strings.Contains(stTxt, "（thermal）") || !strings.Contains(stTxt, "温度保护：已触发并锁定") || !strings.Contains(stErr, "温度护栏已触发并锁定") {
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：会睡眠\n") || !strings.Contains(stTxt, "原因：热压力过高，已触发温度保护并锁定关闭\n") || !strings.Contains(stTxt, "温度保护：已触发并锁定\n") || !strings.Contains(stErr, "温度护栏已触发并锁定") {
 		t.Fatalf("status text at trapping: code=%d out=%q stderr=%q", code, stTxt, stErr)
+	}
+	assertNoParens(t, "status_trapping_concise", stTxt)
+	code, stVerboseTrapOn, stVerboseTrapOnErr := runCLI(app, "status", "--verbose")
+	if code != ExitOK || !strings.Contains(stVerboseTrapOn, "（thermal）") || !strings.Contains(stVerboseTrapOn, "温度保护：已触发并锁定（当前热压力：trapping") || !strings.Contains(stVerboseTrapOnErr, "温度护栏已触发并锁定") {
+		t.Fatalf("status --verbose at trapping: code=%d out=%q stderr=%q", code, stVerboseTrapOn, stVerboseTrapOnErr)
 	}
 
 	// status --json at trapping MUST have empty stderr and exact 6 top-level keys!
@@ -1444,13 +1458,14 @@ func TestCLIThermalGuardrailEndToEndAndJSONPurity(t *testing.T) {
 	if !offRep.Guardrails.Thermal.Supported || offRep.Guardrails.Thermal.Active || offRep.Actual.ThermalPressure != core.ThermalModerate || offRep.Guardrails.Thermal.Pressure != core.ThermalModerate {
 		t.Fatalf("unexpected offline thermal state: %+v", offRep)
 	}
-	// Offline concise status omits normal thermal pressure line; --verbose displays it.
+	// Offline concise status omits normal thermal pressure line and diagnostic code parens; --verbose displays both.
 	code, offText, _ := runCLI(offlineApp, "status")
-	if code != ExitEnvOrPerm || !strings.Contains(offText, "daemon-stopped") || strings.Contains(offText, "温度保护：") {
+	if code != ExitEnvOrPerm || !strings.Contains(offText, "原因：后台服务未运行\n") || strings.Contains(offText, "温度保护：") {
 		t.Fatalf("unexpected offline concise status text: code=%d\n%s", code, offText)
 	}
+	assertNoParens(t, "offline_moderate_concise", offText)
 	code, offVerboseText, _ := runCLI(offlineApp, "status", "--verbose")
-	if code != ExitEnvOrPerm || !strings.Contains(offVerboseText, "温度保护：已启用（后台服务未运行；当前热压力：moderate）") {
+	if code != ExitEnvOrPerm || !strings.Contains(offVerboseText, "daemon-stopped") || !strings.Contains(offVerboseText, "温度保护：已启用（后台服务未运行；当前热压力：moderate）") {
 		t.Fatalf("unexpected offline verbose status text: code=%d\n%s", code, offVerboseText)
 	}
 	// Offline status with unknown or trapping thermal pressure surfaces the thermal line even without --verbose.
@@ -1642,7 +1657,7 @@ func TestCLIThermalGuardrailOffEndToEndAndJSONPurity(t *testing.T) {
 		t.Fatalf("status --verbose off+nominal: code=%d out=%q stderr=%q", code, stVerboseTxt, stVerboseErr)
 	}
 
-	// 3. Trapping pressure with guardrail off -> still keeps awake, concise shows 1-line high pressure, NO stderr warning, --json stays pure.
+	// 3. Trapping pressure with guardrail off -> still keeps awake, concise shows 1-line high pressure without raw value/parens, NO stderr warning, --json stays pure.
 	prb.set(core.SystemSnapshot{
 		PowerSource:     core.PowerAC,
 		BatteryPercent:  95,
@@ -1650,7 +1665,7 @@ func TestCLIThermalGuardrailOffEndToEndAndJSONPurity(t *testing.T) {
 		ThermalPressure: core.ThermalTrapping,
 	})
 	code, stTxt, stErr = runCLI(app, "status")
-	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠\n") || !strings.Contains(stTxt, "温度保护：已关闭 · 当前热压力 trapping") || stErr != "" {
+	if code != ExitOK || !strings.HasPrefix(stTxt, "合盖后：不会睡眠\n") || !strings.Contains(stTxt, "温度保护：已关闭 · 当前热压力过高\n") || stErr != "" {
 		t.Fatalf("status off+trapping: code=%d out=%q stderr=%q", code, stTxt, stErr)
 	}
 	assertNoParens(t, "status_off_trapping", stTxt)
