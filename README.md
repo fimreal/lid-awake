@@ -17,33 +17,29 @@ brew install lid-awake
 sudo lid-awake install
 ```
 
+说明：`brew install` / `brew upgrade` 会自动安装 shell 补全并执行非特权、非阻断的幂等服务检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1 brew upgrade lid-awake` 跳过）；首次注册后台服务或升级后将新版二进制原子部署到 root 托管固定路径 `/Library/Application Support/lid-awake/lid-awake`（及迁移旧 plist）仍需显式运行 `sudo lid-awake install`。
+
 <details>
 <summary>或从 GitHub Releases 手动下载安装（含 SHA-256 校验）</summary>
 
-从 [GitHub Releases](https://github.com/fimreal/lid-awake/releases) 下载同一版本的压缩包与 `SHA256SUMS`（示例 `v0.1.5`，替换为最新 Release tag）：
+从 [GitHub Releases](https://github.com/fimreal/lid-awake/releases) 下载同一版本的压缩包与 `SHA256SUMS`（示例 `v0.1.6`，替换为最新 Release tag；以下已串为失败即停的命令组，校验失败会自动中止）：
 
 ```bash
-TAG="v0.1.5"
+TAG="v0.1.6"
 ASSET="lid-awake_${TAG}_darwin_arm64.tar.gz"
-curl -fLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/${ASSET}"
-curl -fLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/SHA256SUMS"
-
-# 务必先按所选文件名精确校验唯一 SHA-256 条目（缺项、重复或不匹配都会失败），确认输出 OK 再继续
-ENTRY="$(awk -v f="${ASSET}" '$2 == f || $2 == "*" f { print }' SHA256SUMS)" && \
+curl -fsSLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/${ASSET}" && \
+  curl -fsSLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/SHA256SUMS" && \
+  ENTRY="$(awk -v f="${ASSET}" '$2 == f || $2 == "*" f { print }' SHA256SUMS)" && \
   test "$(printf '%s\n' "${ENTRY}" | grep -c .)" -eq 1 && \
-  printf '%s\n' "${ENTRY}" | shasum -a 256 -c -
-
-mkdir -p lid-awake-release && tar -xzf "${ASSET}" -C lid-awake-release
-chmod +x ./lid-awake-release/lid-awake
-
-# 若从浏览器下载被 Gatekeeper 加上了隔离属性，先解除隔离
-xattr -d com.apple.quarantine ./lid-awake-release/lid-awake 2>/dev/null || true
-
-sudo mkdir -p /usr/local/bin
-sudo mv ./lid-awake-release/lid-awake /usr/local/bin/lid-awake
-sudo lid-awake install
-
-lid-awake version
+  printf '%s\n' "${ENTRY}" | shasum -a 256 -c - && \
+  mkdir -p lid-awake-release && \
+  tar -xzf "${ASSET}" -C lid-awake-release && \
+  chmod +x ./lid-awake-release/lid-awake && \
+  (xattr -d com.apple.quarantine ./lid-awake-release/lid-awake 2>/dev/null || true) && \
+  sudo mkdir -p /usr/local/bin && \
+  sudo mv ./lid-awake-release/lid-awake /usr/local/bin/lid-awake && \
+  sudo lid-awake install && \
+  lid-awake version
 ```
 
 说明：Release 产物未做 Apple Developer ID 签名与公证，仅为 ad-hoc 签名，首次运行可能被 Gatekeeper 拦截。请仅从官方 Release 页面下载，并在 `xattr` 解除隔离**之前**完成上方按所选文件名精确匹配唯一条目的 SHA-256 校验。也可在 Finder 中右键该二进制选择「打开」，或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
@@ -73,6 +69,7 @@ lid-awake config set lock-on-lid-close off # 合盖时是否自动锁屏（on/of
 
 # 维护
 lid-awake completion zsh                  # 生成静态 shell 补全脚本（支持 bash / zsh / fish）
+sudo lid-awake install --idempotent       # 幂等安装：服务已运行时跳过重载（零写入）
 sudo lid-awake upgrade                    # 升级到最新稳定版（自动校验 SHA256SUMS，保留 .bak 备份）
 sudo lid-awake upgrade v0.1.5             # 升级/回退到指定版本
 sudo lid-awake uninstall                  # 卸载服务，先恢复 disablesleep 0 并尽力还原 displaysleep
