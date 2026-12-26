@@ -53,26 +53,42 @@ func (c *Client) SocketPath() string {
 	return c.socketPath
 }
 
-// IsDaemonUnavailable returns true when err means the daemon socket cannot be reached.
+func isConfirmedSocketAbsent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// IsDaemonUnavailable returns true ONLY when err confirms the daemon socket is absent
+// or refusing connections (ENOENT, ECONNREFUSED, or ErrDaemonUnavailable).
+// Permission denials, timeouts, and other dial/I/O errors (such as EIO) return false.
 func IsDaemonUnavailable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrDaemonUnavailable) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+	if isTimeoutOrPermError(err) {
+		return false
+	}
+	return errors.Is(err, ErrDaemonUnavailable) || isConfirmedSocketAbsent(err)
+}
+
+func isTimeoutOrPermError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
 		return true
 	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return true
-	}
-	return false
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	d := net.Dialer{Timeout: c.timeout}
 	conn, err := d.DialContext(ctx, "unix", c.socketPath)
 	if err != nil {
-		return nil, fmt.Errorf("%w (%s): %v", ErrDaemonUnavailable, c.socketPath, err)
+		if isConfirmedSocketAbsent(err) {
+			return nil, fmt.Errorf("%w (%s): %w", ErrDaemonUnavailable, c.socketPath, err)
+		}
+		return nil, fmt.Errorf("dial %s: %w", c.socketPath, err)
 	}
 	return conn, nil
 }

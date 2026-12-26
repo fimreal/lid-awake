@@ -319,7 +319,12 @@ _lid_awake() {
       return 0
       ;;
 
-    install|uninstall|version|upgrade|update)
+    install)
+      COMPREPLY=( $(compgen -W "--idempotent -h --help" -- "$cur") )
+      return 0
+      ;;
+
+    uninstall|version|upgrade|update)
       COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
       return 0
       ;;
@@ -529,7 +534,9 @@ _lid-awake() {
           _lid-awake_config
           ;;
         install)
-          _arguments '(-h --help)'{-h,--help}'[Show help information]'
+          _arguments \
+            '--idempotent[Skip reload if the background service is already running]' \
+            '(-h --help)'{-h,--help}'[Show help information]'
           ;;
         uninstall)
           _arguments '(-h --help)'{-h,--help}'[Show help information]'
@@ -703,6 +710,7 @@ complete -c lid-awake -n '__lid_awake_config_set_value min-battery' -a '10 15 20
 complete -c lid-awake -n '__lid_awake_config_set_value display-sleep' -a '0 1 2 5 10'
 
 # install / uninstall / version / upgrade / update
+complete -c lid-awake -n '__lid_awake_using_subcommand install' -l idempotent -d 'Skip reload if the background service is already running'
 complete -c lid-awake -n '__lid_awake_using_subcommand install' -s h -l help -d 'Show help information'
 complete -c lid-awake -n '__lid_awake_using_subcommand uninstall' -s h -l help -d 'Show help information'
 complete -c lid-awake -n '__lid_awake_using_subcommand version' -s h -l help -d 'Show help information'

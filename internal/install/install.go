@@ -20,6 +20,7 @@ import (
 	"git.epurs.com/agentteams/lid-awake/internal/ipc"
 	"git.epurs.com/agentteams/lid-awake/internal/store"
 	"git.epurs.com/agentteams/lid-awake/internal/sys"
+	"git.epurs.com/agentteams/lid-awake/internal/version"
 )
 
 const (
@@ -49,8 +50,9 @@ type AdminUser struct {
 	HomeDir  string
 }
 
-// Launchctl abstracts launchctl bootout/bootstrap for unit testing.
+// Launchctl abstracts launchctl read-only check and bootout/bootstrap for unit testing.
 type Launchctl interface {
+	IsLoaded(ctx context.Context, serviceTarget string) (bool, error)
 	Bootout(ctx context.Context, serviceTarget string) error
 	Bootstrap(ctx context.Context, domainTarget, plistPath string) error
 }
@@ -129,6 +131,29 @@ type ExecLaunchctl struct {
 	Runner sys.CommandRunner
 }
 
+func (l ExecLaunchctl) IsLoaded(ctx context.Context, serviceTarget string) (bool, error) {
+	r := l.Runner
+	if r == nil {
+		r = sys.ExecRunner{}
+	}
+	out, err := r.Output(ctx, "launchctl", "print", serviceTarget)
+	if err == nil {
+		return true, nil
+	}
+	if ctx.Err() != nil {
+		return false, fmt.Errorf("launchctl print %s: %w", serviceTarget, ctx.Err())
+	}
+	trimmed := strings.TrimSpace(string(out))
+	wrapped := fmt.Errorf("launchctl print %s failed: %w (output: %s)", serviceTarget, err, trimmed)
+	if IsServiceNotLoaded(wrapped) {
+		return false, fmt.Errorf("%w: %v", ErrServiceNotLoaded, wrapped)
+	}
+	if IsProbePermissionDenied(wrapped) {
+		return false, fmt.Errorf("%w: %v", ErrProbePermissionDenied, wrapped)
+	}
+	return false, wrapped
+}
+
 func (l ExecLaunchctl) Bootout(ctx context.Context, serviceTarget string) error {
 	r := l.Runner
 	if r == nil {
@@ -158,31 +183,39 @@ func (l ExecLaunchctl) Bootstrap(ctx context.Context, domainTarget, plistPath st
 	return nil
 }
 
-// Deps holds injectable dependencies for Install and Uninstall.
+// Deps holds injectable dependencies for Install, InstallIdempotent, and Uninstall.
 type Deps struct {
-	GOOS          string
-	GOARCH        string
-	EUID          func() int
-	Power         core.PowerController
-	Display       core.DisplayController
-	Launchctl     Launchctl
-	PlistPath     string
-	SocketPath    string
-	BootstrapPath string
-	LogPath       string
-	BinaryPath    func() (string, error)
-	ResolveAdmin  func() (AdminUser, error)
-	PingDaemon    func(ctx context.Context) error
-	PauseDaemon   func(ctx context.Context) error
-	Chown         func(path string, uid, gid int) error
-	Remove        func(path string) error
-	WriteFile     func(path string, data []byte, perm os.FileMode) error
-	Now           func() time.Time
-	Sleep         func(ctx context.Context, d time.Duration) error
-	Stderr        io.Writer
-	ReadyTimeout  time.Duration
-	PollInterval  time.Duration
-	BootoutWait   time.Duration
+	GOOS             string
+	GOARCH           string
+	EUID             func() int
+	Power            core.PowerController
+	Display          core.DisplayController
+	Launchctl        Launchctl
+	PlistPath        string
+	DaemonBinaryPath string
+	DaemonDirRoot    string
+	SocketPath       string
+	BootstrapPath    string
+	LogPath          string
+	CurrentVersion   string
+	BinaryPath       func() (string, error)
+	ResolveAdmin     func() (AdminUser, error)
+	PingDaemon       func(ctx context.Context) error
+	PingDaemonInfo   func(ctx context.Context) (ipc.PingResponse, error)
+	PauseDaemon      func(ctx context.Context) error
+	Chown            func(path string, uid, gid int) error
+	StatOwner        func(fi os.FileInfo) (uid, gid int, ok bool)
+	Remove           func(path string) error
+	ReadFile         func(path string) ([]byte, error)
+	WriteFile        func(path string, data []byte, perm os.FileMode) error
+	Getenv           func(key string) string
+	Now              func() time.Time
+	Sleep            func(ctx context.Context, d time.Duration) error
+	Stderr           io.Writer
+	ProbeTimeout     time.Duration
+	ReadyTimeout     time.Duration
+	PollInterval     time.Duration
+	BootoutWait      time.Duration
 }
 
 func (d *Deps) fillDefaults() {
@@ -207,6 +240,9 @@ func (d *Deps) fillDefaults() {
 	if d.PlistPath == "" {
 		d.PlistPath = DefaultPlistPath
 	}
+	if d.DaemonBinaryPath == "" {
+		d.DaemonBinaryPath = DefaultDaemonBinaryPath
+	}
 	if d.SocketPath == "" {
 		d.SocketPath = ipc.DefaultSocketPath
 	}
@@ -216,16 +252,33 @@ func (d *Deps) fillDefaults() {
 	if d.LogPath == "" {
 		d.LogPath = DefaultLogPath
 	}
+	if d.CurrentVersion == "" {
+		d.CurrentVersion = version.Version
+	}
 	if d.BinaryPath == nil {
 		d.BinaryPath = resolveExecutablePath
 	}
 	if d.ResolveAdmin == nil {
 		d.ResolveAdmin = ResolveAdminUserFromEnv
 	}
+	if d.PingDaemonInfo == nil {
+		if d.PingDaemon != nil {
+			pingFn := d.PingDaemon
+			d.PingDaemonInfo = func(ctx context.Context) (ipc.PingResponse, error) {
+				if err := pingFn(ctx); err != nil {
+					return ipc.PingResponse{}, err
+				}
+				return ipc.PingResponse{Status: "ok"}, nil
+			}
+		} else {
+			client := ipc.NewClient(d.SocketPath)
+			d.PingDaemonInfo = client.Ping
+		}
+	}
 	if d.PingDaemon == nil {
-		client := ipc.NewClient(d.SocketPath)
+		pingInfoFn := d.PingDaemonInfo
 		d.PingDaemon = func(ctx context.Context) error {
-			_, err := client.Ping(ctx)
+			_, err := pingInfoFn(ctx)
 			return err
 		}
 	}
@@ -249,11 +302,20 @@ func (d *Deps) fillDefaults() {
 	if d.Chown == nil {
 		d.Chown = os.Chown
 	}
+	if d.StatOwner == nil {
+		d.StatOwner = defaultStatOwner
+	}
 	if d.Remove == nil {
 		d.Remove = os.Remove
 	}
+	if d.ReadFile == nil {
+		d.ReadFile = os.ReadFile
+	}
 	if d.WriteFile == nil {
 		d.WriteFile = os.WriteFile
+	}
+	if d.Getenv == nil {
+		d.Getenv = os.Getenv
 	}
 	if d.Now == nil {
 		d.Now = time.Now
@@ -263,6 +325,9 @@ func (d *Deps) fillDefaults() {
 	}
 	if d.Stderr == nil {
 		d.Stderr = os.Stderr
+	}
+	if d.ProbeTimeout <= 0 {
+		d.ProbeTimeout = DefaultProbeTimeout
 	}
 	if d.ReadyTimeout <= 0 {
 		d.ReadyTimeout = DefaultReadyWait
@@ -413,6 +478,17 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	stateDir := filepath.Join(admin.HomeDir, store.StateDirName)
 	statePath := filepath.Join(stateDir, store.StateFileName)
 
+	// 3b. Preflight-validate source binary and root-managed deployment target chain
+	//     BEFORE creating ~/.lid-awake or modifying daemon.json so a rejected deploy
+	//     target never mutates existing configuration (spec §13.3).
+	srcBinPath, err := deps.BinaryPath()
+	if err != nil {
+		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("解析可执行文件路径失败: %w", err)}
+	}
+	if err := validateDaemonDeployTarget(deps, srcBinPath, deps.DaemonBinaryPath); err != nil {
+		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("部署后台服务二进制失败: %w", err)}
+	}
+
 	// 4. Capture pre-install displaysleep snapshot with reinstall protection (spec section 3.3.6).
 	// Independently preserve original_display_sleep and any in-progress override state (active / pre_override),
 	// and NEVER sample current pmset as original_display_sleep while an override is active.
@@ -475,12 +551,13 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	}
 	_ = deps.Chown(deps.BootstrapPath, 0, 0)
 
-	// 7. Write LaunchDaemon plist (0644, root:wheel).
-	binPath, err := deps.BinaryPath()
-	if err != nil {
-		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("解析可执行文件路径失败: %w", err)}
+	// 7. Atomically deploy the admin-approved binary to the root-managed fixed path
+	//    (/Library/Application Support/lid-awake/lid-awake) and write LaunchDaemon plist
+	//    pointing strictly to that fixed path (spec sections 2.2, 3.3.6, and 13.3).
+	if err := deployDaemonBinary(deps, srcBinPath, deps.DaemonBinaryPath); err != nil {
+		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("部署后台服务二进制失败: %w", err)}
 	}
-	plistContent := GeneratePlist(binPath, deps.LogPath)
+	plistContent := GeneratePlist(deps.DaemonBinaryPath, deps.LogPath)
 	if err := os.MkdirAll(filepath.Dir(deps.PlistPath), 0o755); err != nil {
 		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("准备 plist 目录失败: %w", err)}
 	}
@@ -633,7 +710,8 @@ func Uninstall(ctx context.Context, deps Deps) (UninstallResult, error) {
 		}
 	}
 
-	// Step 4: Remove plist, socket, bootstrap config, and state.json (plus empty ~/.lid-awake).
+	// Step 4: Remove plist, root-managed daemon binary, socket, bootstrap config, and state.json
+	// (plus empty parent directories) per spec sections 3.3.6 and 13.3.
 	removeIgnoreNotExist := func(path string) error {
 		if path == "" {
 			return nil
@@ -647,6 +725,13 @@ func Uninstall(ctx context.Context, deps Deps) (UninstallResult, error) {
 	var errs []string
 	if err := removeIgnoreNotExist(deps.PlistPath); err != nil {
 		errs = append(errs, fmt.Sprintf("删除 %s 失败: %v", deps.PlistPath, err))
+	}
+	if err := removeIgnoreNotExist(deps.DaemonBinaryPath); err != nil {
+		errs = append(errs, fmt.Sprintf("删除 %s 失败: %v", deps.DaemonBinaryPath, err))
+	}
+	if deps.DaemonBinaryPath != "" {
+		// Remove empty root-managed daemon parent directory best-effort.
+		_ = deps.Remove(filepath.Dir(deps.DaemonBinaryPath))
 	}
 	if err := removeIgnoreNotExist(deps.SocketPath); err != nil {
 		errs = append(errs, fmt.Sprintf("删除 %s 失败: %v", deps.SocketPath, err))

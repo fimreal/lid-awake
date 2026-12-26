@@ -152,7 +152,7 @@ func (a *App) printUpgradeResult(res upgrade.Result, explicitTag bool) {
 		_, _ = fmt.Fprintln(a.Stdout, "")
 		_, _ = fmt.Fprintln(a.Stdout, m.MsgUpgradeDaemonNoticeLine1)
 		_, _ = fmt.Fprintln(a.Stdout, m.MsgUpgradeDaemonNoticeLine2)
-		_, _ = fmt.Fprintln(a.Stdout, "  sudo launchctl kickstart -k system/com.lid-awake.daemon")
+		_, _ = fmt.Fprintln(a.Stdout, "  sudo lid-awake install")
 		_, _ = fmt.Fprintln(a.Stdout, m.MsgUpgradeDaemonAltInstall)
 	}
 

@@ -194,18 +194,22 @@ Flags:
   - 修改 min-battery / display-sleep / lock-on-lid-close 不会解除已触发的温度护栏锁定态（需待设备降温后运行 lid-awake enable）。
   - 将 thermal-guardrail 设为 off 会清除既有内存锁定态但不自动 enable；关闭强制护栏后需自行保证物理散热。
 `,
-		install: `sudo lid-awake install
+		install: `sudo lid-awake install [--idempotent]
 
-  安装并启动 root LaunchDaemon（com.lid-awake.daemon），快照安装前 displaysleep 并使日常命令免密运行。
+  安装并启动 root LaunchDaemon（com.lid-awake.daemon），将后台服务二进制原子部署至
+  /Library/Application Support/lid-awake/lid-awake，快照安装前 displaysleep 并使日常命令免密运行。
 
 Flags:
+  --idempotent  幂等安装模式：若后台服务已在运行则安全跳过重载（零写入）；仅确认未加载时才执行安装
   -h, --help    显示帮助信息
 
 示例:
   sudo lid-awake install
+  sudo lid-awake install --idempotent
 
 说明:
   - 仅支持 Apple Silicon macOS，需管理员权限（sudo），默认处于关闭状态（enabled=false；display-sleep=1、lock-on-lid-close=on）。
+  - 重复执行 sudo lid-awake install 会保留既有 original_display_sleep 与 ~/.lid-awake/state.json。
   - 内置温度护栏（热压力达到 trapping 及以上自动关闭防睡、还原 displaysleep 并锁定，不自动恢复）。
 `,
 		uninstall: `sudo lid-awake uninstall
@@ -460,18 +464,22 @@ Flags:
   - 修改 min-battery / display-sleep / lock-on-lid-close 不會解除已觸發的溫度護欄鎖定態（需待裝置降溫後執行 lid-awake enable）。
   - 將 thermal-guardrail 設為 off 會清除既有記憶體鎖定態但不自動 enable；關閉強制護欄後需自行保證物理散熱。
 `,
-		install: `sudo lid-awake install
+		install: `sudo lid-awake install [--idempotent]
 
-  安裝並啟動 root LaunchDaemon（com.lid-awake.daemon），快照安裝前 displaysleep 並使日常命令免密碼執行。
+  安裝並啟動 root LaunchDaemon（com.lid-awake.daemon），將背景服務二進位檔原子部署至
+  /Library/Application Support/lid-awake/lid-awake，快照安裝前 displaysleep 並使日常命令免密碼執行。
 
 Flags:
+  --idempotent  冪等安裝模式：若背景服務已在執行則安全略過重載（零寫入）；僅確認未載入時才執行安裝
   -h, --help    顯示說明資訊
 
 範例:
   sudo lid-awake install
+  sudo lid-awake install --idempotent
 
 說明:
   - 僅支援 Apple Silicon macOS，需管理員權限（sudo），預設處於關閉狀態（enabled=false；display-sleep=1、lock-on-lid-close=on）。
+  - 重複執行 sudo lid-awake install 會保留既有 original_display_sleep 與 ~/.lid-awake/state.json。
   - 內建溫度護欄（熱壓力達到 trapping 及以上自動關閉防睡、還原 displaysleep 並鎖定，不自動恢復）。
 `,
 		uninstall: `sudo lid-awake uninstall
@@ -728,19 +736,23 @@ Notes:
   - Updating min-battery / display-sleep / lock-on-lid-close does not clear a triggered thermal guardrail lock (wait for the device to cool down and run lid-awake enable).
   - Setting thermal-guardrail to off clears any existing in-memory thermal lock without auto-enabling; ensure adequate physical cooling when disabled.
 `,
-		install: `sudo lid-awake install
+		install: `sudo lid-awake install [--idempotent]
 
-  Install and start the root LaunchDaemon (com.lid-awake.daemon), snapshot pre-install displaysleep,
+  Install and start the root LaunchDaemon (com.lid-awake.daemon), atomically deploy the daemon binary
+  to /Library/Application Support/lid-awake/lid-awake, snapshot pre-install displaysleep,
   and allow daily commands to run without sudo.
 
 Flags:
+  --idempotent  Idempotent mode: skip reload with zero writes if the daemon is already running; install only when confirmed not loaded
   -h, --help    Show help information
 
 Examples:
   sudo lid-awake install
+  sudo lid-awake install --idempotent
 
 Notes:
   - Supports Apple Silicon macOS only, requires administrator privileges (sudo), and starts disabled by default (enabled=false; display-sleep=1, lock-on-lid-close=on).
+  - Re-running sudo lid-awake install preserves existing original_display_sleep and ~/.lid-awake/state.json.
   - Built-in thermal guardrail (automatically disables keep-awake, restores displaysleep, and locks off at trapping or above with no auto-recovery).
 `,
 		uninstall: `sudo lid-awake uninstall
@@ -997,18 +1009,22 @@ Examples:
   - min-battery / display-sleep / lock-on-lid-close の変更では作動済みの温度ガードレールロックは解除されません（冷却後に lid-awake enable を実行してください）。
   - thermal-guardrail を off にすると既存のメモリ上ロックは解除されますが自動で enable にはなりません。無効時は物理的な放熱環境を確保してください。
 `,
-		install: `sudo lid-awake install
+		install: `sudo lid-awake install [--idempotent]
 
-  root LaunchDaemon（com.lid-awake.daemon）をインストールして起動し、インストール前の displaysleep を記録して日常コマンドを sudo 不要で実行可能にします。
+  root LaunchDaemon（com.lid-awake.daemon）をインストールして起動し、バックグラウンドバイナリを
+  /Library/Application Support/lid-awake/lid-awake へアトミック配備して、インストール前の displaysleep を記録します。
 
 フラグ:
+  --idempotent  冪等モード: サービス稼働中は書き込み・再読み込みを行わず安全にスキップし、未ロード確認時のみインストール
   -h, --help    ヘルプを表示
 
 例:
   sudo lid-awake install
+  sudo lid-awake install --idempotent
 
 説明:
   - Apple Silicon macOS のみ対応し、管理者権限（sudo）が必要です。初期状態は無効（enabled=false、display-sleep=1、lock-on-lid-close=on）です。
+  - sudo lid-awake install を再実行しても既存の original_display_sleep と ~/.lid-awake/state.json は保持されます。
   - 温度ガードレール内蔵（熱負荷が trapping 以上でスリープ防止を自動無効化・displaysleep 復元・ロックし、自動再開しません）。
 `,
 		uninstall: `sudo lid-awake uninstall
@@ -1264,18 +1280,22 @@ Examples:
   - min-battery / display-sleep / lock-on-lid-close 변경으로는 작동된 온도 가드레일 잠금 상태가 해제되지 않습니다(냉각 후 lid-awake enable 실행 필요).
   - thermal-guardrail 을 off 로 설정하면 기존 메모리 잠금이 해제되지만 자동 enable 되지는 않으며, 물리적 방열을 직접 확보해야 합니다.
 `,
-		install: `sudo lid-awake install
+		install: `sudo lid-awake install [--idempotent]
 
-  root LaunchDaemon(com.lid-awake.daemon)을 설치하고 시작하며, 설치 전 displaysleep 을 스냅샷해 일상 명령을 sudo 없이 실행할 수 있게 합니다.
+  root LaunchDaemon(com.lid-awake.daemon)을 설치하고 시작하며, 백그라운드 바이너리를
+  /Library/Application Support/lid-awake/lid-awake 에 원자적으로 배포하고 설치 전 displaysleep 을 스냅샷합니다.
 
 플래그:
+  --idempotent  멱등 모드: 서비스가 이미 실행 중이면 쓰기/재로드 없이 안전하게 건너뛰고 미로드 확인 시에만 설치
   -h, --help    도움말 표시
 
 예시:
   sudo lid-awake install
+  sudo lid-awake install --idempotent
 
 설명:
   - Apple Silicon macOS만 지원하며 관리자 권한(sudo)이 필요합니다. 초기 상태는 비활성화(enabled=false, display-sleep=1, lock-on-lid-close=on)입니다.
+  - sudo lid-awake install 을 다시 실행해도 기존 original_display_sleep 과 ~/.lid-awake/state.json 이 유지됩니다.
   - 내장 온도 가드레일 포함(발열 압력이 trapping 이상이면 잠자기 방지를 자동 해제하고 displaysleep 복원 후 잠금, 자동 복구 안 함).
 `,
 		uninstall: `sudo lid-awake uninstall
