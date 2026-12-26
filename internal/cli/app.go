@@ -136,6 +136,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdInstall(ctx, rest)
 	case "uninstall":
 		return a.cmdUninstall(ctx, rest)
+	case "completion":
+		return a.cmdCompletion(rest)
 	case "version":
 		return a.cmdVersion(rest)
 	case "upgrade", "update":
