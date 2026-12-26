@@ -300,6 +300,12 @@ type cliCatalog struct {
 	ErrUpgradeNoAssetFmt          string
 	ErrUpgradeChecksumFmt         string
 	ErrUpgradeExtractFmt          string
+
+	// Completion
+	ErrCompletionUnknownShellFmt   string
+	ErrCompletionUnsupportedArgFmt string
+	ErrCompletionTooManyArgs       string
+	ErrCompletionWriteFailedFmt    string
 }
 
 var cliCatalogs = map[Language]*cliCatalog{
@@ -589,6 +595,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrUpgradeNoAssetFmt:          "Release %s 缺少适配产物 %s 或 SHA256SUMS，请检查 https://github.com/fimreal/lid-awake/releases 确认发布资产。\n",
 		ErrUpgradeChecksumFmt:         "校验失败：%s（已中止替换，当前二进制未修改）。请重新尝试或手动核验 Release 页面。\n",
 		ErrUpgradeExtractFmt:          "解包产物失败：%s（已中止替换，当前二进制未修改）。\n",
+
+		ErrCompletionUnknownShellFmt:   "参数错误：不支持的 shell %q（仅支持 bash、zsh、fish，严格小写）。例：lid-awake completion zsh\n",
+		ErrCompletionUnsupportedArgFmt: "参数错误：completion 不支持参数 %q。用法：lid-awake completion <bash|zsh|fish>（例：lid-awake completion zsh）\n",
+		ErrCompletionTooManyArgs:       "参数错误：completion 仅接受一个 shell 参数（bash、zsh 或 fish）。例：lid-awake completion zsh",
+		ErrCompletionWriteFailedFmt:    "输出补全脚本失败：%v\n",
 	},
 
 	LanguageTraditionalChinese: {
@@ -877,6 +888,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrUpgradeNoAssetFmt:          "Release %s 缺少適配產物 %s 或 SHA256SUMS，請檢查 https://github.com/fimreal/lid-awake/releases 確認發佈資產。\n",
 		ErrUpgradeChecksumFmt:         "驗證失敗：%s（已中止替換，目前二進位檔未修改）。請重新嘗試或手動核對 Release 頁面。\n",
 		ErrUpgradeExtractFmt:          "解包產物失敗：%s（已中止替換，目前二進位檔未修改）。\n",
+
+		ErrCompletionUnknownShellFmt:   "參數錯誤：不支援的 shell %q（僅支援 bash、zsh、fish，嚴格小寫）。例：lid-awake completion zsh\n",
+		ErrCompletionUnsupportedArgFmt: "參數錯誤：completion 不支援參數 %q。用法：lid-awake completion <bash|zsh|fish>（例：lid-awake completion zsh）\n",
+		ErrCompletionTooManyArgs:       "參數錯誤：completion 僅接受一個 shell 參數（bash、zsh 或 fish）。例：lid-awake completion zsh",
+		ErrCompletionWriteFailedFmt:    "輸出補全腳本失敗：%v\n",
 	},
 
 	LanguageEnglish: {
@@ -1165,6 +1181,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrUpgradeNoAssetFmt:          "Release %s is missing asset %s or SHA256SUMS; check https://github.com/fimreal/lid-awake/releases .\n",
 		ErrUpgradeChecksumFmt:         "Checksum verification failed: %s (aborted; current binary untouched). Retry or verify on the Release page.\n",
 		ErrUpgradeExtractFmt:          "Failed to extract archive: %s (aborted; current binary untouched).\n",
+
+		ErrCompletionUnknownShellFmt:   "Invalid argument: unsupported shell %q (supported: bash, zsh, fish; lowercase only). Example: lid-awake completion zsh\n",
+		ErrCompletionUnsupportedArgFmt: "Invalid argument: completion does not support %q. Usage: lid-awake completion <bash|zsh|fish> (example: lid-awake completion zsh)\n",
+		ErrCompletionTooManyArgs:       "Invalid argument: completion accepts exactly one shell (bash, zsh, or fish). Example: lid-awake completion zsh",
+		ErrCompletionWriteFailedFmt:    "Failed to write completion script: %v\n",
 	},
 
 	LanguageJapanese: {
@@ -1453,6 +1474,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrUpgradeNoAssetFmt:          "Release %s に対象アセット %s または SHA256SUMS が見つかりません。https://github.com/fimreal/lid-awake/releases を確認してください。\n",
 		ErrUpgradeChecksumFmt:         "検証失敗: %s（置換を中止したため現在のバイナリは未変更です）。再試行するか Release ページで手動確認してください。\n",
 		ErrUpgradeExtractFmt:          "アーカイブ展開に失敗しました: %s（置換を中止したため現在のバイナリは未変更です）。\n",
+
+		ErrCompletionUnknownShellFmt:   "引数エラー: 未対応のシェル %q です（対応: bash、zsh、fish、小文字のみ）。例: lid-awake completion zsh\n",
+		ErrCompletionUnsupportedArgFmt: "引数エラー: completion は %q に対応していません。使い方: lid-awake completion <bash|zsh|fish>（例: lid-awake completion zsh）\n",
+		ErrCompletionTooManyArgs:       "引数エラー: completion にはシェルを 1 つだけ指定してください（bash、zsh、fish）。例: lid-awake completion zsh",
+		ErrCompletionWriteFailedFmt:    "補完スクリプトの出力に失敗しました: %v\n",
 	},
 
 	LanguageKorean: {
@@ -1741,5 +1767,10 @@ var cliCatalogs = map[Language]*cliCatalog{
 		ErrUpgradeNoAssetFmt:          "Release %s 에 아티팩트 %s 또는 SHA256SUMS 가 없습니다. https://github.com/fimreal/lid-awake/releases 를 확인하세요.\n",
 		ErrUpgradeChecksumFmt:         "체크섬 검증 실패: %s (교체를 중단해 현재 바이너리는 변경되지 않았습니다). 다시 시도하거나 Release 페이지에서 수동 확인하세요.\n",
 		ErrUpgradeExtractFmt:          "아카이브 압축 해제 실패: %s (교체를 중단해 현재 바이너리는 변경되지 않았습니다).\n",
+
+		ErrCompletionUnknownShellFmt:   "인수 오류: 지원하지 않는 셸 %q 입니다 (지원: bash, zsh, fish; 소문자만 허용). 예: lid-awake completion zsh\n",
+		ErrCompletionUnsupportedArgFmt: "인수 오류: completion 은 %q 를 지원하지 않습니다. 사용법: lid-awake completion <bash|zsh|fish> (예: lid-awake completion zsh)\n",
+		ErrCompletionTooManyArgs:       "인수 오류: completion 은 하나의 셸 인수만 받습니다 (bash, zsh, fish). 예: lid-awake completion zsh",
+		ErrCompletionWriteFailedFmt:    "자동 완성 스크립트 출력 실패: %v\n",
 	},
 }

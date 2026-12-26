@@ -72,12 +72,32 @@ lid-awake config set display-sleep 2      # 合盖后几分钟熄屏（0..180，
 lid-awake config set lock-on-lid-close off # 合盖时是否自动锁屏（on/off，默认 on）
 
 # 维护
+lid-awake completion zsh                  # 生成静态 shell 补全脚本（支持 bash / zsh / fish）
 sudo lid-awake upgrade                    # 升级到最新稳定版（自动校验 SHA256SUMS，保留 .bak 备份）
 sudo lid-awake upgrade v0.1.5             # 升级/回退到指定版本
 sudo lid-awake uninstall                  # 卸载服务，先恢复 disablesleep 0 并尽力还原 displaysleep
 ```
 
 说明：`lease stop` 示例中的 `lease-1` 请替换为 `lid-awake lease list` 返回的真实租约 ID；若目标二进制目录可写，`upgrade` 可省略 `sudo`。
+
+## 命令行补全（bash / zsh / fish）
+
+`lid-awake completion <bash|zsh|fish>` 仅向标准输出打印纯静态补全脚本（不查询系统状态、无需 `sudo`、不自动修改 dotfiles）：
+
+```bash
+# zsh（推荐：写入 fpath 目录持久化；确保 ~/.zshrc 已配置 fpath 与 compinit）
+mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
+# 或仅当前会话生效：
+eval "$(lid-awake completion zsh)"
+
+# bash（写入 bash-completion 目录，或当前会话临时加载）
+source <(lid-awake completion bash)
+
+# fish（写入 completions 目录持久化）
+mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fish/completions/lid-awake.fish
+```
+
+卸载时直接删除对应的补全文件或移除 shell 配置文件中的加载行即可。
 
 <details>
 <summary>安全与手动恢复说明（点击展开）</summary>

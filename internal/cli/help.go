@@ -14,9 +14,10 @@ type helpBundle struct {
 	lease     string
 	status    string
 	config    string
-	install   string
-	uninstall string
-	version   string
+	install    string
+	uninstall  string
+	completion string
+	version    string
 	upgrade   string
 	daemon    string
 	reset     string
@@ -38,6 +39,7 @@ var helpBundles = map[Language]helpBundle{
   config     查看或修改持久配置（min-battery / display-sleep / lock-on-lid-close / thermal-guardrail）
   install    安装并启动后台服务（需要 sudo）
   uninstall  恢复默认合盖睡眠与原始 displaysleep 并卸载后台服务（需要 sudo）
+  completion 生成 bash / zsh / fish 静态命令行补全脚本（不修改用户配置文件）
   version    显示版本与构建信息
   upgrade    从 GitHub Release 自更新或回退至指定版本（别名：update）
   help       显示命令帮助
@@ -216,6 +218,32 @@ Flags:
 示例:
   sudo lid-awake uninstall
 `,
+		completion: `lid-awake completion <bash|zsh|fish>
+
+  生成静态 shell 命令行补全脚本并输出到标准输出（不查询系统状态、不需要 root、不自动修改用户配置文件）。
+
+参数:
+  <bash|zsh|fish>  目标 shell（严格小写：bash、zsh 或 fish）
+
+Flags:
+  -h, --help       显示帮助信息
+
+示例:
+  # zsh（写入 fpath 持久化）
+  mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
+  # zsh（当前会话临时生效）
+  eval "$(lid-awake completion zsh)"
+
+  # bash（当前会话临时生效）
+  source <(lid-awake completion bash)
+
+  # fish（写入 completions 目录持久化）
+  mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fish/completions/lid-awake.fish
+
+说明:
+  - 脚本内容为纯静态生成、与语言环境变量无关；按 Tab 补全不会连接 daemon 或执行系统探测。
+  - 手动卸载时直接删除对应补全文件或移除 shell 配置文件中的加载行即可。
+`,
 		version: `lid-awake version
 
   输出版本号、Git Commit、构建日期及目标平台。
@@ -277,6 +305,7 @@ Flags:
   config     查看或修改持久設定（min-battery / display-sleep / lock-on-lid-close / thermal-guardrail）
   install    安裝並啟動背景服務（需要 sudo）
   uninstall  恢復預設合蓋睡眠與原始 displaysleep 並解除安裝背景服務（需要 sudo）
+  completion 產生 bash / zsh / fish 靜態命令列補全腳本（不修改使用者設定檔）
   version    顯示版本與建置資訊
   upgrade    從 GitHub Release 自行更新或回退至指定版本（別名：update）
   help       顯示命令說明
@@ -455,6 +484,32 @@ Flags:
 範例:
   sudo lid-awake uninstall
 `,
+		completion: `lid-awake completion <bash|zsh|fish>
+
+  產生靜態 shell 命令列補全腳本並輸出至標準輸出（不查詢系統狀態、不需要 root、不自動修改使用者設定檔）。
+
+參數:
+  <bash|zsh|fish>  目標 shell（嚴格小寫：bash、zsh 或 fish）
+
+Flags:
+  -h, --help       顯示說明資訊
+
+範例:
+  # zsh（寫入 fpath 持久化）
+  mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
+  # zsh（目前工作階段暫時生效）
+  eval "$(lid-awake completion zsh)"
+
+  # bash（目前工作階段暫時生效）
+  source <(lid-awake completion bash)
+
+  # fish（寫入 completions 目錄持久化）
+  mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fish/completions/lid-awake.fish
+
+說明:
+  - 腳本內容為純靜態產生且與語系環境變數無關；按 Tab 補全不會連線 daemon 或執行系統探測。
+  - 手動移除時直接刪除對應補全檔或移除 shell 設定檔中的載入行即可。
+`,
 		version: `lid-awake version
 
   輸出版本號、Git Commit、建置日期及目標平台。
@@ -516,6 +571,7 @@ Commands:
   config     View or update persistent settings (min-battery / display-sleep / lock-on-lid-close / thermal-guardrail)
   install    Install and start the background LaunchDaemon (requires sudo)
   uninstall  Restore default lid-close sleep and original displaysleep, then uninstall the service (requires sudo)
+  completion Generate static shell completion script for bash, zsh, or fish (stdout only)
   version    Show version and build information
   upgrade    Self-update or roll back to a specified GitHub Release version (alias: update)
   help       Show command help
@@ -698,6 +754,32 @@ Flags:
 Examples:
   sudo lid-awake uninstall
 `,
+		completion: `lid-awake completion <bash|zsh|fish>
+
+  Generate a static shell completion script to stdout (no system probes, no root required, never modifies dotfiles).
+
+Arguments:
+  <bash|zsh|fish>  Target shell (lowercase only: bash, zsh, or fish)
+
+Flags:
+  -h, --help       Show help information
+
+Examples:
+  # zsh (persist in fpath)
+  mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
+  # zsh (current session)
+  eval "$(lid-awake completion zsh)"
+
+  # bash (current session)
+  source <(lid-awake completion bash)
+
+  # fish (persist in completions directory)
+  mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fish/completions/lid-awake.fish
+
+Notes:
+  - Output is deterministic and locale-independent; pressing Tab never connects to the daemon or probes system state.
+  - To uninstall manually, remove the generated completion file or the line added to your shell config.
+`,
 		version: `lid-awake version
 
   Print version, Git commit, build date, and target platform.
@@ -759,6 +841,7 @@ Examples:
   config     永続設定の確認・変更（min-battery / display-sleep / lock-on-lid-close / thermal-guardrail）
   install    バックグラウンドサービスをインストールして起動（sudo が必要）
   uninstall  既定の蓋閉じスリープと元の displaysleep を復元し、サービスをアンインストール（sudo が必要）
+  completion bash / zsh / fish 用の静的シェル補完スクリプトを標準出力へ生成
   version    バージョンとビルド情報を表示
   upgrade    GitHub Release から自動更新または指定バージョンへロールバック（別名: update）
   help       コマンドのヘルプを表示
@@ -938,6 +1021,32 @@ Examples:
 例:
   sudo lid-awake uninstall
 `,
+		completion: `lid-awake completion <bash|zsh|fish>
+
+  静的シェル補完スクリプトを標準出力へ生成します（システム状態照会なし、root 不要、dotfiles 未変更）。
+
+引数:
+  <bash|zsh|fish>  対象シェル（小文字のみ: bash、zsh、fish）
+
+フラグ:
+  -h, --help       ヘルプを表示
+
+例:
+  # zsh（fpath に保存して永続化）
+  mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
+  # zsh（現在のセッションのみ有効化）
+  eval "$(lid-awake completion zsh)"
+
+  # bash（現在のセッションのみ有効化）
+  source <(lid-awake completion bash)
+
+  # fish（completions ディレクトリへ保存）
+  mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fish/completions/lid-awake.fish
+
+説明:
+  - 出力スクリプトはロケールに依存しない決定論的な静的テキストです。Tab 補完時に daemon 接続やシステム探査は行いません。
+  - 手動アンインストール時は補完ファイルまたはシェル設定ファイルの読み込み行を削除してください。
+`,
 		version: `lid-awake version
 
   バージョン、Git コミット、ビルド日時、ターゲットプラットフォームを表示します。
@@ -999,6 +1108,7 @@ Examples:
   config     영구 설정 조회 또는 변경 (min-battery / display-sleep / lock-on-lid-close / thermal-guardrail)
   install    백그라운드 서비스 설치 및 시작 (sudo 필요)
   uninstall  기본 덮개 잠자기 및 원래 displaysleep 복원 후 백그라운드 서비스 제거 (sudo 필요)
+  completion bash / zsh / fish 용 정적 셸 자동 완성 스크립트를 표준 출력으로 생성
   version    버전 및 빌드 정보 출력
   upgrade    GitHub Release에서 자체 업데이트 또는 지정 버전으로 롤백 (별칭: update)
   help       명령 도움말 표시
@@ -1178,6 +1288,32 @@ Examples:
 예시:
   sudo lid-awake uninstall
 `,
+		completion: `lid-awake completion <bash|zsh|fish>
+
+  정적 셸 자동 완성 스크립트를 표준 출력으로 생성합니다 (시스템 상태 조회 없음, root 불필요, 사용자 설정 파일 미수정).
+
+인수:
+  <bash|zsh|fish>  대상 셸 (소문자만 허용: bash, zsh, fish)
+
+플래그:
+  -h, --help       도움말 표시
+
+예시:
+  # zsh (fpath 에 저장하여 영구 적용)
+  mkdir -p ~/.zsh/completions && lid-awake completion zsh > ~/.zsh/completions/_lid-awake
+  # zsh (현재 세션에만 적용)
+  eval "$(lid-awake completion zsh)"
+
+  # bash (현재 세션에만 적용)
+  source <(lid-awake completion bash)
+
+  # fish (completions 디렉터리에 저장)
+  mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fish/completions/lid-awake.fish
+
+설명:
+  - 출력 스크립트는 로케일에 무관한 결정적 정적 텍스트이며, Tab 완성 시 daemon 연결이나 시스템 조회를 수행하지 않습니다.
+  - 수동 제거 시 생성한 완성 파일 또는 셸 설정 파일의 로드 구문을 삭제하세요.
+`,
 		version: `lid-awake version
 
   버전, Git 커밋, 빌드 날짜 및 대상 플랫폼을 출력합니다.
@@ -1260,6 +1396,8 @@ func CommandHelpFor(lang Language, cmd string) (string, error) {
 		return b.install, nil
 	case "uninstall":
 		return b.uninstall, nil
+	case "completion":
+		return b.completion, nil
 	case "version":
 		return b.version, nil
 	case "upgrade", "update":
