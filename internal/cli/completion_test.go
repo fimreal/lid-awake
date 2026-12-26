@@ -72,7 +72,7 @@ func TestCompletionScriptsCoverageAndSecurity(t *testing.T) {
 		"update",
 	}
 	flagNames := []string{
-		"on", "for", "detach", "display-sleep", "lock-on-lid-close", "json", "help",
+		"on", "for", "detach", "display-sleep", "lock-on-lid-close", "json", "idempotent", "help",
 	}
 	forbiddenTokens := []string{
 		// Hidden/internal/unreleased commands & flags
@@ -81,7 +81,6 @@ func TestCompletionScriptsCoverageAndSecurity(t *testing.T) {
 		"__detach-stage1",
 		"__detach-wrapper",
 		"--from-brew",
-		"--idempotent",
 		"reset",
 		// Runtime probes, UDS, state files, network commands
 		"pmset",
@@ -339,7 +338,7 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 	}
 	hiddenTokens := []string{
 		"daemon", "__lock-screen", "__detach-stage1", "__detach-wrapper",
-		"--from-brew", "--idempotent", "reset",
+		"--from-brew", "reset",
 	}
 	runFlags := []string{"--detach", "--on", "--display-sleep", "--lock-on-lid-close"}
 
@@ -542,11 +541,11 @@ func TestBashCompletionSyntaxAndCandidates(t *testing.T) {
 			wantNone: append(slices.Clone(runFlags), "-h", "--help"),
 		},
 		{
-			name:      "install_no_idempotent_yet",
+			name:      "install_idempotent_flag_included_from_brew_hidden",
 			words:     []string{"lid-awake", "install", ""},
 			cword:     2,
-			wantAll:   []string{"-h", "--help"},
-			wantNone:  []string{"--idempotent", "--from-brew"},
+			wantAll:   []string{"--idempotent", "-h", "--help"},
+			wantNone:  []string{"--from-brew"},
 			wantExact: true,
 		},
 		{
@@ -714,7 +713,7 @@ fi
 	}
 	hiddenTokens := []string{
 		"daemon", "__lock-screen", "__detach-stage1", "__detach-wrapper",
-		"--from-brew", "--idempotent", "reset",
+		"--from-brew", "reset",
 	}
 	runFlags := []string{"--detach", "--on", "--display-sleep", "--lock-on-lid-close"}
 
@@ -837,10 +836,10 @@ fi
 			nonEmpty: true,
 		},
 		{
-			name:      "install_no_idempotent_yet",
+			name:      "install_idempotent_flag_included_from_brew_hidden",
 			input:     "lid-awake install -",
-			wantAll:   []string{"-h", "--help"},
-			wantNone:  []string{"--idempotent", "--from-brew"},
+			wantAll:   []string{"--idempotent", "-h", "--help"},
+			wantNone:  []string{"--from-brew"},
 			wantExact: true,
 		},
 		{
@@ -1168,10 +1167,10 @@ func TestFishCompletionSyntaxWhenAvailable(t *testing.T) {
 			wantNone: append(slices.Clone(runFlags), "-h", "--help", "docs/My", "Report.txt"),
 		},
 		{
-			name:     "install_no_idempotent_yet",
+			name:     "install_idempotent_flag_included_from_brew_hidden",
 			cmdLine:  "lid-awake install -",
-			wantAll:  []string{"-h", "--help"},
-			wantNone: []string{"--idempotent", "--from-brew"},
+			wantAll:  []string{"--idempotent", "-h", "--help"},
+			wantNone: []string{"--from-brew"},
 		},
 	}
 

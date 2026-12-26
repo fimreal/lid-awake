@@ -612,14 +612,22 @@ func (a *App) offlineStatus(ctx context.Context) core.StatusReport {
 func (a *App) cmdInstall(ctx context.Context, args []string) int {
 	lang := CurrentLanguage()
 	m := catalogFor(lang)
+	idempotent := false
+	fromBrew := false
 	for _, arg := range args {
-		if arg == "-h" || arg == "--help" {
+		switch arg {
+		case "-h", "--help":
 			txt, _ := CommandHelpFor(lang, "install")
 			_, _ = io.WriteString(a.Stdout, txt)
 			return ExitOK
+		case "--idempotent":
+			idempotent = true
+		case "--from-brew":
+			fromBrew = true
+		default:
+			_, _ = fmt.Fprintf(a.Stderr, m.ErrInstallUnsupportedArgFmt, arg)
+			return ExitInvalidArg
 		}
-		_, _ = fmt.Fprintf(a.Stderr, m.ErrInstallUnsupportedArgFmt, arg)
-		return ExitInvalidArg
 	}
 
 	var deps install.Deps
@@ -634,8 +642,35 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 			Stderr:        a.Stderr,
 		}
 	}
+	if deps.CurrentVersion == "" {
+		deps.CurrentVersion = version.Version
+	}
 
-	admin, err := install.Install(ctx, deps)
+	if !idempotent && !fromBrew {
+		admin, err := install.Install(ctx, deps)
+		if err != nil {
+			_, _ = fmt.Fprintln(a.Stderr, err.Error())
+			var exitErr *install.ExitError
+			if errors.As(err, &exitErr) {
+				return exitErr.Code
+			}
+			return ExitRuntime
+		}
+
+		_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallSuccessLine1Fmt, admin.Username, admin.HomeDir)
+		if readInstalledEnabled(admin.HomeDir) {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessEnabledLine2)
+		} else {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessLine2)
+		}
+		return ExitOK
+	}
+
+	mode := install.ModeIdempotent
+	if fromBrew {
+		mode = install.ModeFromBrew
+	}
+	res, err := install.InstallIdempotent(ctx, deps, mode)
 	if err != nil {
 		_, _ = fmt.Fprintln(a.Stderr, err.Error())
 		var exitErr *install.ExitError
@@ -645,11 +680,38 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 		return ExitRuntime
 	}
 
-	_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallSuccessLine1Fmt, admin.Username, admin.HomeDir)
-	if readInstalledEnabled(admin.HomeDir) {
-		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessEnabledLine2)
-	} else {
-		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessLine2)
+	switch res.Outcome {
+	case install.OutcomeSkippedEnv:
+		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSkippedEnv)
+	case install.OutcomeAlreadyRunning:
+		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallAlreadyRunning)
+		if res.VersionLag {
+			_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallAdvVersionLagFmt, res.DaemonVersion, res.CLIVersion)
+		}
+		if res.PlistMissing {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallAdvPlistMissing)
+		}
+		if res.PlistLegacyPath {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallAdvPlistLegacyPath)
+		}
+		if res.ProbeConflict {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallAdvProbeConflict)
+		}
+	case install.OutcomeUnknownDegraded:
+		_, _ = fmt.Fprintf(a.Stderr, m.WarnInstallUnknownDegradedFmt, res.ProbeErrSummary)
+	case install.OutcomeNeedsSudo:
+		_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallFromBrewNeedsSudo)
+	case install.OutcomeUnsupportedPlatform:
+		_, _ = fmt.Fprintln(a.Stderr, m.WarnInstallFromBrewUnsupported)
+	case install.OutcomeInstallFailedDegraded:
+		_, _ = fmt.Fprintf(a.Stderr, m.WarnInstallFromBrewFailedFmt, res.InstallErr)
+	case install.OutcomeInstalled:
+		_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallSuccessLine1Fmt, res.Admin.Username, res.Admin.HomeDir)
+		if readInstalledEnabled(res.Admin.HomeDir) {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessEnabledLine2)
+		} else {
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessLine2)
+		}
 	}
 	return ExitOK
 }

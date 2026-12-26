@@ -681,8 +681,14 @@ func TestCLIRunForegroundExitCodesAndLeaseRelease(t *testing.T) {
 	}
 }
 
-type noopLaunchctl struct{}
+type noopLaunchctl struct {
+	loaded      bool
+	isLoadedErr error
+}
 
+func (n noopLaunchctl) IsLoaded(_ context.Context, _ string) (bool, error) {
+	return n.loaded, n.isLoadedErr
+}
 func (noopLaunchctl) Bootout(_ context.Context, _ string) error      { return nil }
 func (noopLaunchctl) Bootstrap(_ context.Context, _, _ string) error { return nil }
 
@@ -1161,11 +1167,15 @@ func TestCLIUpgradeCommand(t *testing.T) {
 		"/usr/local/bin/lid-awake.bak",
 		"~/.lid-awake 配置与状态未修改",
 		"检测到后台服务正在运行",
+		"sudo lid-awake install",
 		"xattr -d com.apple.quarantine /usr/local/bin/lid-awake",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("upgrade output missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "sudo launchctl kickstart") {
+		t.Fatalf("upgrade output must not recommend launchctl kickstart instead of sudo lid-awake install:\n%s", out)
 	}
 	if !strings.Contains(stderr, "Gatekeeper") {
 		t.Fatalf("upgrade Gatekeeper advisory must be routed to stderr: %q", stderr)
@@ -1404,25 +1414,39 @@ func TestCLIInstallSuccessMessageMatchesPersistedEnabledState(t *testing.T) {
 	newInstallApp := func(t *testing.T, adminHome string) *App {
 		t.Helper()
 		tmp := t.TempDir()
+		srcBin := filepath.Join(tmp, "opt", "homebrew", "bin", "lid-awake")
+		if err := os.MkdirAll(filepath.Dir(srcBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcBin, []byte("fake-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		daemonRoot := filepath.Join(tmp, "root-managed")
+		if err := os.MkdirAll(daemonRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		var stderrBuf bytes.Buffer
 		return &App{
 			InstallDeps: &install.Deps{
-				GOOS:          "darwin",
-				GOARCH:        "arm64",
-				EUID:          func() int { return 0 },
-				Power:         &stubPower{},
-				Display:       &stubDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
-				Launchctl:     noopLaunchctl{},
-				PlistPath:     filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist"),
-				SocketPath:    filepath.Join(tmp, "lid-awake.sock"),
-				BootstrapPath: filepath.Join(tmp, "db", "daemon.json"),
-				LogPath:       "/var/log/lid-awake.log",
-				BinaryPath:    func() (string, error) { return "/opt/homebrew/bin/lid-awake", nil },
+				GOOS:             "darwin",
+				GOARCH:           "arm64",
+				EUID:             func() int { return 0 },
+				Power:            &stubPower{},
+				Display:          &stubDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
+				Launchctl:        noopLaunchctl{},
+				PlistPath:        filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist"),
+				DaemonBinaryPath: filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake"),
+				DaemonDirRoot:    daemonRoot,
+				SocketPath:       filepath.Join(tmp, "lid-awake.sock"),
+				BootstrapPath:    filepath.Join(tmp, "db", "daemon.json"),
+				LogPath:          "/var/log/lid-awake.log",
+				BinaryPath:       func() (string, error) { return srcBin, nil },
 				ResolveAdmin: func() (install.AdminUser, error) {
 					return install.AdminUser{Username: "alice", UID: 501, GID: 20, HomeDir: adminHome}, nil
 				},
 				PingDaemon:   func(_ context.Context) error { return nil },
 				Chown:        func(_ string, _, _ int) error { return nil },
+				StatOwner:    func(os.FileInfo) (int, int, bool) { return 0, 0, true },
 				Sleep:        func(_ context.Context, _ time.Duration) error { return nil },
 				Stderr:       &stderrBuf,
 				ReadyTimeout: time.Second,
@@ -1604,4 +1628,139 @@ func TestCLIThermalGuardrailOffEndToEndAndJSONPurity(t *testing.T) {
 	if rep.Guardrails.Thermal.Active || rep.Desired.Enabled || rep.Effective.Awake {
 		t.Fatalf("expected lock cleared without auto-enable after on->off: %+v", rep)
 	}
+}
+
+func TestCLIInstallIdempotentAndFromBrew(t *testing.T) {
+	t.Run("unknown_flag_exits_2", func(t *testing.T) {
+		t.Setenv("LID_AWAKE_LANG", "en")
+		code, stdout, stderr := runCLI(&App{}, "install", "--unknown-flag")
+		if code != ExitInvalidArg || stdout != "" || !strings.Contains(stderr, "--unknown-flag") {
+			t.Fatalf("got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("all_languages_and_privacy_boundary", func(t *testing.T) {
+		secretToken := "ghp_SECRET_SHOULD_NEVER_LEAK_12345"
+		secretSudoUser := "secret-sudo-user-marker"
+		t.Setenv("GITHUB_TOKEN", secretToken)
+		t.Setenv("SUDO_USER", secretSudoUser)
+
+		for _, lang := range SupportedLanguages {
+			t.Run(string(lang), func(t *testing.T) {
+				t.Setenv("LID_AWAKE_LANG", string(lang))
+
+				// P0: --from-brew skipped via HOMEBREW_LID_AWAKE_SKIP_INSTALL=1
+				appSkip := &App{
+					InstallDeps: &install.Deps{
+						GOOS:   "darwin",
+						GOARCH: "arm64",
+						Getenv: func(k string) string {
+							if k == install.EnvHomebrewSkipInstall {
+								return "1"
+							}
+							return ""
+						},
+					},
+				}
+				code, out, errOut := runCLI(appSkip, "install", "--from-brew")
+				if code != ExitOK || errOut != "" || strings.TrimSpace(out) == "" {
+					t.Fatalf("[%s] P0 skip: code=%d out=%q err=%q", lang, code, out, errOut)
+				}
+				if strings.Contains(out+errOut, secretToken) || strings.Contains(out+errOut, secretSudoUser) || strings.Contains(out+errOut, "HOMEBREW_LID_AWAKE_SKIP_INSTALL") {
+					t.Fatalf("[%s] P0 leaked sensitive info: out=%q err=%q", lang, out, errOut)
+				}
+
+				// P1: already running with version lag + legacy plist + probe conflict
+				tmp := t.TempDir()
+				legacyPlist := filepath.Join(tmp, "com.lid-awake.daemon.plist")
+				_ = os.WriteFile(legacyPlist, []byte(install.GeneratePlist("/opt/homebrew/Cellar/lid-awake/0.1.6/bin/lid-awake", install.DefaultLogPath)), 0o644)
+				appP1 := &App{
+					InstallDeps: &install.Deps{
+						GOOS:             "darwin",
+						GOARCH:           "arm64",
+						EUID:             func() int { return 501 },
+						Launchctl:        noopLaunchctl{isLoadedErr: install.ErrServiceNotLoaded},
+						PlistPath:        legacyPlist,
+						DaemonBinaryPath: install.DefaultDaemonBinaryPath,
+						CurrentVersion:   "v0.2.0",
+						PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+							return ipc.PingResponse{Status: "ok", Version: "v0.1.6"}, nil
+						},
+					},
+				}
+				code, out, errOut = runCLI(appP1, "install", "--from-brew")
+				if code != ExitOK || errOut != "" {
+					t.Fatalf("[%s] P1 from-brew: code=%d out=%q err=%q", lang, code, out, errOut)
+				}
+				if !strings.Contains(out, "sudo lid-awake install") || !strings.Contains(out, "v0.1.6") || !strings.Contains(out, "v0.2.0") {
+					t.Fatalf("[%s] P1 missing expected advisories:\n%s", lang, out)
+				}
+				if strings.Contains(strings.ToLower(out), "kickstart") {
+					t.Fatalf("[%s] P1 must not suggest launchctl kickstart:\n%s", lang, out)
+				}
+
+				// P2: unknown state (timeout) -> --from-brew exits 0 with warning, --idempotent exits 1
+				appP2Timeout := &App{
+					InstallDeps: &install.Deps{
+						GOOS:      "darwin",
+						GOARCH:    "arm64",
+						EUID:      func() int { return 501 },
+						Launchctl: noopLaunchctl{isLoadedErr: context.DeadlineExceeded},
+						PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+							return ipc.PingResponse{}, ipc.ErrDaemonUnavailable
+						},
+					},
+				}
+				code, _, errOut = runCLI(appP2Timeout, "install", "--from-brew")
+				if code != ExitOK || !strings.Contains(errOut, "sudo lid-awake install") {
+					t.Fatalf("[%s] P2 from-brew timeout: code=%d err=%q", lang, code, errOut)
+				}
+				code, _, errOut = runCLI(appP2Timeout, "install", "--idempotent")
+				if code != ExitRuntime || !strings.Contains(errOut, "sudo lid-awake install") {
+					t.Fatalf("[%s] P2 idempotent timeout: code=%d err=%q", lang, code, errOut)
+				}
+
+				// P2: unknown state (permission denied) -> --idempotent exits 3
+				appP2Perm := &App{
+					InstallDeps: &install.Deps{
+						GOOS:      "darwin",
+						GOARCH:    "arm64",
+						EUID:      func() int { return 501 },
+						Launchctl: noopLaunchctl{isLoadedErr: install.ErrServiceNotLoaded},
+						PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+							return ipc.PingResponse{}, &ipc.RemoteError{Code: ipc.ErrCodeUnauthorized, Message: "unauthorized"}
+						},
+					},
+				}
+				code, _, _ = runCLI(appP2Perm, "install", "--idempotent")
+				if code != ExitEnvOrPerm {
+					t.Fatalf("[%s] P2 idempotent unauthorized: code=%d, want %d", lang, code, ExitEnvOrPerm)
+				}
+
+				// P3: both inactive, non-root -> --from-brew exits 0 with guidance, --idempotent exits 3
+				appP3NonRoot := &App{
+					InstallDeps: &install.Deps{
+						GOOS:      "darwin",
+						GOARCH:    "arm64",
+						EUID:      func() int { return 501 },
+						Launchctl: noopLaunchctl{isLoadedErr: install.ErrServiceNotLoaded},
+						PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+							return ipc.PingResponse{}, ipc.ErrDaemonUnavailable
+						},
+					},
+				}
+				code, out, errOut = runCLI(appP3NonRoot, "install", "--from-brew")
+				if code != ExitOK || errOut != "" || !strings.Contains(out, "sudo lid-awake install") {
+					t.Fatalf("[%s] P3 from-brew non-root: code=%d out=%q err=%q", lang, code, out, errOut)
+				}
+				if strings.Contains(out+errOut, secretToken) || strings.Contains(out+errOut, secretSudoUser) {
+					t.Fatalf("[%s] P3 leaked sensitive info: out=%q err=%q", lang, out, errOut)
+				}
+				code, _, errOut = runCLI(appP3NonRoot, "install", "--idempotent")
+				if code != ExitEnvOrPerm || !strings.Contains(errOut, "sudo lid-awake install") {
+					t.Fatalf("[%s] P3 idempotent non-root: code=%d err=%q", lang, code, errOut)
+				}
+			})
+		}
+	})
 }
