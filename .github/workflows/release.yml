@@ -42,20 +42,32 @@ jobs:
             VERSION="${VERSION}" \
             COMMIT="${commit_short}" \
             BUILD_DATE="${build_date}"
-          file bin/lid-awake
+          make build-menubar \
+            VERSION="${VERSION}" \
+            COMMIT="${commit_short}" \
+            BUILD_DATE="${build_date}"
+          file bin/lid-awake bin/lid-awake-menubar
           otool -L bin/lid-awake
+          otool -L bin/lid-awake-menubar
           vtool -show-build bin/lid-awake || true
+          vtool -show-build bin/lid-awake-menubar || true
 
       - name: Package
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          archive="lid-awake_${TAG}_darwin_arm64.tar.gz"
+          cli_archive="lid-awake_${TAG}_darwin_arm64.tar.gz"
+          gui_archive="LidAwake_${TAG}_darwin_arm64.zip"
           mkdir -p package/lid-awake dist
           cp bin/lid-awake package/lid-awake/
           cp README.md LICENSE package/lid-awake/
-          COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C package/lid-awake .
-          (cd dist && shasum -a 256 "${archive}" > SHA256SUMS)
+          COPYFILE_DISABLE=1 tar -czf "dist/${cli_archive}" -C package/lid-awake .
+          bash scripts/package-menubar-app.sh \
+            --bin bin/lid-awake-menubar \
+            --version "${TAG}" \
+            --out-app "package/Lid Awake.app" \
+            --out-zip "dist/${gui_archive}"
+          (cd dist && shasum -a 256 "${cli_archive}" "${gui_archive}" > SHA256SUMS)
           printf 'macos-native\n' > dist/BUILD_MODE
           cat dist/SHA256SUMS
 
@@ -65,6 +77,7 @@ jobs:
           name: release-artifacts
           path: |
             dist/lid-awake_${{ github.ref_name }}_darwin_arm64.tar.gz
+            dist/LidAwake_${{ github.ref_name }}_darwin_arm64.zip
             dist/SHA256SUMS
             dist/BUILD_MODE
           if-no-files-found: error
@@ -150,67 +163,42 @@ jobs:
           path: dist
 
       - name: Verify artifacts
+        id: verify
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          archive="lid-awake_${TAG}_darwin_arm64.tar.gz"
-          test -f "dist/${archive}"
+          cli_archive="lid-awake_${TAG}_darwin_arm64.tar.gz"
+          gui_archive="LidAwake_${TAG}_darwin_arm64.zip"
+          test -f "dist/${cli_archive}"
           test -f "dist/SHA256SUMS"
           test -f "dist/BUILD_MODE"
+          build_mode="$(tr -d '\r\n' < dist/BUILD_MODE)"
+          if [ "${build_mode}" = "macos-native" ]; then
+            test -f "dist/${gui_archive}"
+          else
+            test ! -f "dist/${gui_archive}"
+          fi
           (cd dist && sha256sum -c SHA256SUMS)
           cat dist/BUILD_MODE
+          {
+            echo "files<<EOF"
+            echo "dist/${cli_archive}"
+            if [ "${build_mode}" = "macos-native" ]; then
+              echo "dist/${gui_archive}"
+            fi
+            echo "dist/SHA256SUMS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         env:
           TAG: ${{ github.ref_name }}
         run: |
           build_mode="$(tr -d '\r\n' < dist/BUILD_MODE)"
-          prev_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
-          {
-            echo "## 构建方式"
-            case "${build_mode}" in
-              macos-native)
-                echo "- **构建方式**：macOS 原生构建（\`macos-14\` arm64，\`CGO_ENABLED=1\`，\`MACOSX_DEPLOYMENT_TARGET=12.0\`）"
-                echo "- **功能说明**：已编入 cgo 主路径，合盖锁屏优先使用 \`SACLockScreenImmediate\`（失败仍自动回退 \`pmset displaysleepnow\`），合盖与电源事件启用 IOKit 实时监听。"
-                ;;
-              ubuntu-fallback)
-                echo "- **构建方式**：Ubuntu 交叉编译（\`ubuntu-24.04\` fallback，\`CGO_ENABLED=0\`）"
-                echo "- **降级说明**：本次因 macOS runner 不可用、超时或构建失败自动回退为无 cgo 交叉编译；合盖锁屏自动回退至 \`pmset displaysleepnow\`（建议在「系统设置 → 锁定屏幕」将密码锁定设为**立即**），合盖与电源事件监听由定时轮询兜底；\`pmset -a disablesleep 1/0\` 核心防睡保活与低电量护栏不受影响。"
-                ;;
-              *)
-                echo "Unexpected build mode: ${build_mode}" >&2
-                exit 1
-                ;;
-            esac
-            echo
-            echo "## 变更"
-            if [ -n "${prev_tag}" ]; then
-              echo "From ${prev_tag} to ${TAG}:"
-              git log --no-merges --pretty='- %h %s' "${prev_tag}..${TAG}"
-            else
-              git log --no-merges --pretty='- %h %s' -n 20 "${TAG}"
-            fi
-            echo
-            echo "## 安装与校验"
-            echo '```sh'
-            echo "shasum -a 256 -c SHA256SUMS"
-            echo "mkdir -p lid-awake && tar -xzf \"lid-awake_${TAG}_darwin_arm64.tar.gz\" -C lid-awake"
-            echo "cd lid-awake"
-            echo "./lid-awake version"
-            echo '```'
-            echo
-            echo "## Homebrew formula synchronization"
-            echo "Update \`Formula/lid-awake.rb\` in both this repository and \`fimreal/homebrew-tap\` after the release assets are published:"
-            echo "- \`version\`: \`${TAG#v}\`"
-            echo "- \`url\`: \`https://github.com/fimreal/lid-awake/releases/download/${TAG}/lid-awake_${TAG}_darwin_arm64.tar.gz\`"
-            echo "- \`sha256\`: copy the 64-char hex digest for \`lid-awake_${TAG}_darwin_arm64.tar.gz\` from \`SHA256SUMS\`"
-            echo
-            echo "## 签名说明"
-            echo "本构建未做 Apple Developer ID 签名与公证（仅含 ad-hoc 签名），首次运行需右键打开，或在终端执行："
-            echo '```sh'
-            echo 'xattr -d com.apple.quarantine ./lid-awake'
-            echo '```'
-          } > RELEASE_NOTES.md
+          bash scripts/generate-release-notes.sh \
+            --tag "${TAG}" \
+            --build-mode "${build_mode}" \
+            --out RELEASE_NOTES.md
           cat RELEASE_NOTES.md
 
       - name: Create GitHub Release
@@ -221,7 +209,5 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
-          files: |
-            dist/lid-awake_${{ github.ref_name }}_darwin_arm64.tar.gz
-            dist/SHA256SUMS
+          files: ${{ steps.verify.outputs.files }}
           fail_on_unmatched_files: true
