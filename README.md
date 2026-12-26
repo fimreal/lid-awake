@@ -97,6 +97,29 @@ mkdir -p ~/.config/fish/completions && lid-awake completion fish > ~/.config/fis
 
 卸载时直接删除对应的补全文件或移除 shell 配置文件中的加载行即可。
 
+## macOS 菜单栏 GUI（可选）
+
+`Lid Awake.app` 是独立的非特权 macOS 菜单栏客户端（`LSUIElement=true`，仅驻留右上角菜单栏，不在 Dock 出现），通过 `/var/run/lid-awake.sock` 复用同一个 root LaunchDaemon：
+
+- **5 态单色模板图标**：`thermal-locked` / `degraded` / `warning` / `enabled` / `disabled`，自动适配浅色与深色菜单栏，并支持 VoiceOver 无障碍描述与五语自动切换；
+- **权限与隐私边界**：零辅助功能/屏幕录制权限、不弹窗提权；活跃 `run` 租约仅展示数量、`lease_id` 与前/后台标记（不展示命令、参数或路径）；切换桌面用户时自动停刷并清空缓存；退出菜单栏图标不影响后台保活或正在运行的 `run` 租约；
+- **分发与校验**：macOS 原生 GitHub Release 附带独立资产 `LidAwake_<tag>_darwin_arm64.zip`（Ubuntu fallback 构建自动跳过 GUI 产物，不影响 CLI 发布）。下载后先按单条目精确校验 `SHA256SUMS`，再解压并解除隔离：
+
+```bash
+TAG="v0.1.7"
+ASSET="LidAwake_${TAG}_darwin_arm64.zip"
+curl -fsSLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/${ASSET}" && \
+  curl -fsSLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/SHA256SUMS" && \
+  ENTRY="$(awk -v f="${ASSET}" '$2 == f || $2 == "*" f { print }' SHA256SUMS)" && \
+  test "$(printf '%s\n' "${ENTRY}" | grep -c .)" -eq 1 && \
+  printf '%s\n' "${ENTRY}" | shasum -a 256 -c - && \
+  ditto -x -k "${ASSET}" ./lid-awake-gui && \
+  (xattr -dr com.apple.quarantine "./lid-awake-gui/Lid Awake.app" 2>/dev/null || true) && \
+  open "./lid-awake-gui/Lid Awake.app"
+```
+
+本地源码构建（需 Apple Silicon macOS + Xcode CLT）：`make package-menubar-app`。
+
 <details>
 <summary>安全与手动恢复说明（点击展开）</summary>
 
