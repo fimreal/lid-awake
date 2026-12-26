@@ -124,7 +124,7 @@ go test -race ./...           # 纯 Go 单元测试（Linux / macOS 均可）
 go test -v -tags=integration ./...   # macOS 集成测试
 ```
 
-更多细节（状态机、安全护栏、退出码、IPC、配置项与完整恢复流程）见 [docs/spec.md](docs/spec.md)。许可证见 [LICENSE](LICENSE)。
+更多细节（状态机、安全护栏、退出码、IPC、配置项与完整恢复流程）见 [docs/spec.md](docs/spec.md)。
 
 ## 多语言支持（自动检测系统语言）
 
@@ -135,3 +135,7 @@ CLI 会根据进程 locale 自动切换帮助、状态输出、命令回显与�
 - **回退策略**：未设置、`C` / `POSIX` 或不支持的语言安全回退至 **English**
 - **临时覆盖示例**：`LID_AWAKE_LANG=ja_JP lid-awake status` 或 `LID_AWAKE_LANG=en lid-awake --help`
 - **契约与隐私**：`--json` 输出、退出码与后台服务行为不受语言影响；locale 仅在当前进程读取，不写入日志、状态文件或 IPC。
+
+## License
+
+本项目采用 [MITNC-1.0](LICENSE)（`MIT + NO CLAUDE`）协议发布；非 OSI 开源协议，除 Anthropic 及其关联方外可自由使用、修改、分发、商用。
