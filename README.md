@@ -17,15 +17,15 @@ brew install lid-awake
 sudo lid-awake install
 ```
 
-说明：自 **v0.1.7**（当前已发布版本为 `v0.1.6`，上述能力随下一版 Release 同步生效）起，`brew install` / `brew upgrade` 会自动安装 shell 补全并执行非特权、非阻断的幂等服务检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1 brew upgrade lid-awake` 跳过）；首次注册后台服务或升级后将新版二进制原子部署到 root 托管固定路径 `/Library/Application Support/lid-awake/lid-awake`（及迁移旧 plist）仍需显式运行 `sudo lid-awake install`。`v0.1.6` 公式在兼容版本发布前会自动跳过这两项调用，不影响安装与升级。
+说明：自 **v0.1.7** 起，`brew install` / `brew upgrade` 会自动安装 shell 补全并执行非特权、非阻断的幂等服务检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1 brew upgrade lid-awake` 跳过）；首次注册后台服务或升级后将新版二进制原子部署到 root 托管固定路径 `/Library/Application Support/lid-awake/lid-awake`（及迁移旧 plist）仍需显式运行 `sudo lid-awake install`。公式按版本与能力门控，在兼容版本发布前会自动跳过这两项调用，不影响安装与升级。
 
 <details>
 <summary>或从 GitHub Releases 手动下载安装（含 SHA-256 校验）</summary>
 
-从 [GitHub Releases](https://github.com/fimreal/lid-awake/releases) 下载同一版本的压缩包与 `SHA256SUMS`（示例 `v0.1.6`，替换为最新 Release tag；以下已串为失败即停的命令组，校验失败会自动中止）：
+从 [GitHub Releases](https://github.com/fimreal/lid-awake/releases) 下载同一版本的压缩包与 `SHA256SUMS`（示例 `v0.1.7`，替换为最新 Release tag；以下已串为失败即停的命令组，校验失败会自动中止）：
 
 ```bash
-TAG="v0.1.6"
+TAG="v0.1.7"
 ASSET="lid-awake_${TAG}_darwin_arm64.tar.gz"
 curl -fsSLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/${ASSET}" && \
   curl -fsSLO "https://github.com/fimreal/lid-awake/releases/download/${TAG}/SHA256SUMS" && \
@@ -71,7 +71,7 @@ lid-awake config set lock-on-lid-close off # 合盖时是否自动锁屏（on/of
 lid-awake completion zsh                  # 生成静态 shell 补全脚本（支持 bash / zsh / fish）
 sudo lid-awake install --idempotent       # 幂等安装：服务已运行时跳过重载（零写入）
 sudo lid-awake upgrade                    # 升级到最新稳定版（自动校验 SHA256SUMS，保留 .bak 备份）
-sudo lid-awake upgrade v0.1.5             # 升级/回退到指定版本
+sudo lid-awake upgrade v0.1.7             # 升级/回退到指定版本
 sudo lid-awake uninstall                  # 卸载服务，先恢复 disablesleep 0 并尽力还原 displaysleep
 ```
 
