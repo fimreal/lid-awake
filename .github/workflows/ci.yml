@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -33,7 +35,7 @@ jobs:
             SUDO="sudo"
           fi
           $SUDO apt-get update
-          $SUDO apt-get install -y zsh fish python3
+          $SUDO apt-get install -y zsh fish python3 ruby
 
       - name: Vet
         run: go vet ./...

@@ -544,4 +544,23 @@ func TestIsDaemonUnavailableExcludesPermAndTimeout(t *testing.T) {
 	if IsDaemonUnavailable(&net.OpError{Op: "dial", Err: syscall.EACCES}) {
 		t.Fatal("net.OpError wrapping EACCES must NOT be treated as daemon unavailable")
 	}
+	if IsDaemonUnavailable(syscall.EIO) {
+		t.Fatal("EIO must NOT be treated as daemon unavailable")
+	}
+	if IsDaemonUnavailable(&net.OpError{Op: "dial", Err: syscall.EIO}) {
+		t.Fatal("net.OpError wrapping EIO must NOT be treated as daemon unavailable")
+	}
+
+	// Dialing a regular file (ENOTSOCK / non-socket error) must NOT be misclassified as daemon unavailable.
+	notASocket := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(notASocket, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewClient(notASocket).Ping(context.Background())
+	if err == nil {
+		t.Fatal("expected ping error for non-socket file")
+	}
+	if IsDaemonUnavailable(err) {
+		t.Fatalf("non-socket dial error must NOT be classified as IsDaemonUnavailable: %v", err)
+	}
 }

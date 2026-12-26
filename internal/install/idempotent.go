@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,18 +58,19 @@ const (
 // IdempotentResult summarizes the outcome and non-blocking advisories of
 // `lid-awake install --idempotent` / `lid-awake install --from-brew`.
 type IdempotentResult struct {
-	Outcome         IdempotentOutcome
-	LaunchdState    ProbeState
-	PingState       ProbeState
-	DaemonVersion   string
-	CLIVersion      string
-	VersionLag      bool
-	PlistMissing    bool
-	PlistLegacyPath bool
-	ProbeConflict   bool
-	ProbeErrSummary string
-	InstallErr      error
-	Admin           AdminUser
+	Outcome           IdempotentOutcome
+	LaunchdState      ProbeState
+	PingState         ProbeState
+	DaemonVersion     string
+	CLIVersion        string
+	VersionLag        bool
+	PlistMissing      bool
+	PlistLegacyPath   bool
+	ProbeConflict     bool
+	ProbeErrSummary   string
+	InstallErr        error
+	HadInstallWarning bool
+	Admin             AdminUser
 }
 
 // ErrProbePermissionDenied indicates a read-only probe failed due to permission denial.
@@ -197,7 +199,17 @@ func InstallIdempotent(ctx context.Context, deps Deps, mode InstallMode) (Idempo
 	}
 
 	// EUID == 0 && darwin/arm64 && confirmed not loaded -> run standard §3.3.6 install.
-	admin, err := Install(ctx, deps)
+	// Under --from-brew, capture internal stderr warnings so raw underlying errors/paths
+	// are never printed directly to the terminal (spec §13.6).
+	installDeps := deps
+	var warnBuf bytes.Buffer
+	if mode == ModeFromBrew {
+		installDeps.Stderr = &warnBuf
+	}
+	admin, err := Install(ctx, installDeps)
+	if mode == ModeFromBrew && warnBuf.Len() > 0 {
+		res.HadInstallWarning = true
+	}
 	if err != nil {
 		if mode == ModeFromBrew {
 			res.Outcome = OutcomeInstallFailedDegraded
@@ -240,7 +252,7 @@ func probePing(ctx context.Context, deps Deps) (ProbeState, string, bool, error)
 
 	resp, err := deps.PingDaemonInfo(probeCtx)
 	if err == nil {
-		if resp.Status == "" || strings.EqualFold(resp.Status, "ok") {
+		if strings.EqualFold(strings.TrimSpace(resp.Status), "ok") {
 			return ProbeActive, strings.TrimSpace(resp.Version), false, nil
 		}
 		return ProbeUnknown, "", false, fmt.Errorf("unexpected ping status %q", resp.Status)

@@ -256,6 +256,100 @@ func TestDeployDaemonBinarySecurityAndBrewCleanupLifecycle(t *testing.T) {
 			t.Fatalf("expected non-wheel leaf group rejection, got: %v", err)
 		}
 	})
+
+	t.Run("normalizes_stricter_0700_root_wheel_leaf_dir_to_0755", func(t *testing.T) {
+		tmp := t.TempDir()
+		daemonRoot := filepath.Join(tmp, "root")
+		leafDir := filepath.Join(daemonRoot, "lid-awake")
+		_ = os.MkdirAll(leafDir, 0o755)
+		if err := os.Chmod(leafDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		srcBin := writeFakeBinary(t, tmp, "src/lid-awake", "bin-v0.2.0")
+		dstPath := filepath.Join(leafDir, "lid-awake")
+		err := deployDaemonBinary(Deps{
+			DaemonDirRoot: daemonRoot,
+			Chown:         func(string, int, int) error { return nil },
+			StatOwner:     rootOwner,
+		}, srcBin, dstPath)
+		if err != nil {
+			t.Fatalf("deployDaemonBinary on 0700 root:wheel leaf dir failed: %v", err)
+		}
+		fi, err := os.Lstat(leafDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != DaemonDirPerm {
+			t.Fatalf("leaf dir mode = %04o, want normalized %04o", fi.Mode().Perm(), DaemonDirPerm)
+		}
+	})
+
+	t.Run("preflight_rejection_never_modifies_existing_daemon_json", func(t *testing.T) {
+		tmp := t.TempDir()
+		adminHome := filepath.Join(tmp, "Users", "alice")
+		_ = os.MkdirAll(adminHome, 0o755)
+		bootPath := filepath.Join(tmp, "db", "daemon.json")
+		origCfg := core.BootstrapConfig{
+			SchemaVersion: 1,
+			StatePath:     filepath.Join(adminHome, ".lid-awake", "state.json"),
+			OwnerUID:      501,
+			OwnerGID:      20,
+			OwnerHome:     adminHome,
+			OwnerUser:     "alice",
+			OriginalDisplaySleep: &core.CapturedDisplaySleepProfile{
+				AC:      12,
+				Battery: 4,
+			},
+		}
+		if err := store.SaveBootstrap(bootPath, origCfg); err != nil {
+			t.Fatal(err)
+		}
+		beforeBytes, err := os.ReadFile(bootPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Create a symlink in the deploy target directory chain to force rejection.
+		daemonRoot := filepath.Join(tmp, "Library")
+		_ = os.MkdirAll(daemonRoot, 0o755)
+		realDir := filepath.Join(tmp, "elsewhere")
+		_ = os.MkdirAll(realDir, 0o755)
+		if err := os.Symlink(realDir, filepath.Join(daemonRoot, "Application Support")); err != nil {
+			t.Fatal(err)
+		}
+		srcBin := writeFakeBinary(t, tmp, "src/lid-awake", "bin-v0.2.0")
+
+		_, err = Install(context.Background(), Deps{
+			GOOS:             "darwin",
+			GOARCH:           "arm64",
+			EUID:             func() int { return 0 },
+			Display:          &spyDisplay{profile: core.DisplaySleepProfile{AC: 99, Battery: 99}},
+			Launchctl:        &spyLaunchctl{},
+			PlistPath:        filepath.Join(tmp, "LaunchDaemons", "com.lid-awake.daemon.plist"),
+			DaemonBinaryPath: filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake"),
+			DaemonDirRoot:    daemonRoot,
+			BootstrapPath:    bootPath,
+			BinaryPath:       func() (string, error) { return srcBin, nil },
+			ResolveAdmin: func() (AdminUser, error) {
+				return AdminUser{Username: "bob", UID: 502, GID: 20, HomeDir: filepath.Join(tmp, "Users", "bob")}, nil
+			},
+			Chown:     func(string, int, int) error { return nil },
+			StatOwner: rootOwner,
+		})
+		if err == nil || !strings.Contains(err.Error(), "符号链接") {
+			t.Fatalf("expected symlink rejection error, got: %v", err)
+		}
+		afterBytes, err := os.ReadFile(bootPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("preflight deploy rejection must not modify daemon.json:\nbefore=%s\nafter=%s", string(beforeBytes), string(afterBytes))
+		}
+		if _, statErr := os.Stat(filepath.Join(tmp, "Users", "bob", ".lid-awake")); !os.IsNotExist(statErr) {
+			t.Fatalf("preflight deploy rejection must not create new state dir")
+		}
+	})
 }
 
 func TestParsePlistProgramArgument0(t *testing.T) {
@@ -600,10 +694,11 @@ func TestInstallIdempotentPriorityMatrix(t *testing.T) {
 
 	t.Run("P2_unknown_state_fails_safe_with_zero_writes", func(t *testing.T) {
 		cases := []struct {
-			name            string
-			launchdErr      error
-			pingErr         error
-			wantIdempCode   int
+			name          string
+			launchdErr    error
+			pingResp      ipc.PingResponse
+			pingErr       error
+			wantIdempCode int
 		}{
 			{
 				name:          "launchd_timeout_ping_inactive",
@@ -615,6 +710,26 @@ func TestInstallIdempotentPriorityMatrix(t *testing.T) {
 				name:          "launchd_inactive_ping_timeout",
 				launchdErr:    ErrServiceNotLoaded,
 				pingErr:       context.DeadlineExceeded,
+				wantIdempCode: 1,
+			},
+			{
+				name:          "launchd_inactive_ping_dial_eio",
+				launchdErr:    ErrServiceNotLoaded,
+				pingErr:       fmt.Errorf("dial /var/run/lid-awake.sock: %w", syscall.EIO),
+				wantIdempCode: 1,
+			},
+			{
+				name:          "launchd_inactive_ping_empty_status",
+				launchdErr:    ErrServiceNotLoaded,
+				pingResp:      ipc.PingResponse{Status: ""},
+				pingErr:       nil,
+				wantIdempCode: 1,
+			},
+			{
+				name:          "launchd_inactive_ping_non_ok_status",
+				launchdErr:    ErrServiceNotLoaded,
+				pingResp:      ipc.PingResponse{Status: "degraded"},
+				pingErr:       nil,
 				wantIdempCode: 1,
 			},
 			{
@@ -654,7 +769,7 @@ func TestInstallIdempotentPriorityMatrix(t *testing.T) {
 					BootstrapPath:    bootPath,
 					BinaryPath:       func() (string, error) { return srcBin, nil },
 					PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
-						return ipc.PingResponse{}, tc.pingErr
+						return tc.pingResp, tc.pingErr
 					},
 					WriteFile: func(p string, data []byte, perm os.FileMode) error {
 						*writes++
@@ -668,7 +783,7 @@ func TestInstallIdempotentPriorityMatrix(t *testing.T) {
 				if err != nil || res.Outcome != OutcomeUnknownDegraded {
 					t.Fatalf("--from-brew got outcome=%q err=%v, want unknown-degraded nil", res.Outcome, err)
 				}
-				// --idempotent returns exact exit code (3 for perm, 1 for timeout/runtime).
+				// --idempotent returns exact exit code (3 for perm, 1 for timeout/runtime/dial EIO/empty status).
 				_, err = InstallIdempotent(context.Background(), deps, ModeIdempotent)
 				var exitErr *ExitError
 				if !errors.As(err, &exitErr) || exitErr.Code != tc.wantIdempCode {
@@ -681,6 +796,12 @@ func TestInstallIdempotentPriorityMatrix(t *testing.T) {
 					if strings.HasPrefix(ev, "bootout:") || strings.HasPrefix(ev, "bootstrap:") {
 						t.Fatalf("P2 must never bootout/bootstrap, got %v", *events)
 					}
+				}
+				if _, statErr := os.Stat(daemonBin); !os.IsNotExist(statErr) {
+					t.Fatalf("P2 must not create daemon binary")
+				}
+				if _, statErr := os.Stat(bootPath); !os.IsNotExist(statErr) {
+					t.Fatalf("P2 must not create daemon.json")
 				}
 			})
 		}

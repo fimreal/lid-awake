@@ -261,9 +261,11 @@ type cliCatalog struct {
 	MsgInstallAdvPlistLegacyPath  string
 	MsgInstallAdvProbeConflict    string
 	WarnInstallUnknownDegradedFmt string
-	MsgInstallFromBrewNeedsSudo   string
-	WarnInstallFromBrewUnsupported string
-	WarnInstallFromBrewFailedFmt  string
+	MsgInstallFromBrewNeedsSudo      string
+	MsgInstallFromBrewInstalled      string
+	WarnInstallFromBrewDisplayNotice string
+	WarnInstallFromBrewUnsupported   string
+	WarnInstallFromBrewFailed        string
 	ErrUninstallUnsupportedArgFmt string
 	MsgUninstallRestored          string
 	MsgUninstallSkipped           string
@@ -567,9 +569,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgInstallAdvPlistLegacyPath:  "提示：当前 LaunchDaemon plist 仍指向旧路径（非 /Library/Application Support/lid-awake/lid-awake）；如需迁移请运行：sudo lid-awake install",
 		MsgInstallAdvProbeConflict:    "提示：launchd 与后台服务 socket 状态不一致；如需修复请运行：sudo lid-awake install",
 		WarnInstallUnknownDegradedFmt: "警告：无法确认后台服务状态（%s），为避免误覆写已跳过（不会阻断 brew 安装/升级）；如需安装或修复请手动运行：sudo lid-awake install\n",
-		MsgInstallFromBrewNeedsSudo:   "提示：尚未注册后台服务；请在终端运行 sudo lid-awake install 完成一次性安装（不会阻断 brew 安装/升级）。",
-		WarnInstallFromBrewUnsupported: "警告：当前平台不支持后台服务（仅支持 Apple Silicon macOS darwin/arm64），已跳过（不会阻断 brew 安装/升级）。",
-		WarnInstallFromBrewFailedFmt:  "警告：自动安装后台服务失败（%v），已降级跳过（不会阻断 brew 安装/升级）；请手动运行：sudo lid-awake install\n",
+		MsgInstallFromBrewNeedsSudo:      "提示：尚未注册后台服务；请在终端运行 sudo lid-awake install 完成一次性安装（不会阻断 brew 安装/升级）。",
+		MsgInstallFromBrewInstalled:      "✓ 后台服务已完成安装并启动。",
+		WarnInstallFromBrewDisplayNotice: "警告：安装前未能完整记录 displaysleep 原值，已继续完成安装；卸载时请按需手动调整 displaysleep。",
+		WarnInstallFromBrewUnsupported:   "警告：当前平台不支持后台服务（仅支持 Apple Silicon macOS darwin/arm64），已跳过（不会阻断 brew 安装/升级）。",
+		WarnInstallFromBrewFailed:        "警告：自动安装后台服务未完成，已降级跳过（不会阻断 brew 安装/升级）；请手动运行：sudo lid-awake install",
 		ErrUninstallUnsupportedArgFmt: "参数错误：uninstall 不支持参数 %q。\n",
 		MsgUninstallRestored:          "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）已还原，并清理后台服务与状态文件。",
 		MsgUninstallSkipped:           "卸载完成：已恢复默认合盖睡眠，显示睡眠（displaysleep）无快照，已跳过，并清理后台服务与状态文件。",
@@ -870,9 +874,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgInstallAdvPlistLegacyPath:  "提示：目前 LaunchDaemon plist 仍指向舊路徑（非 /Library/Application Support/lid-awake/lid-awake）；如需遷移請執行：sudo lid-awake install",
 		MsgInstallAdvProbeConflict:    "提示：launchd 與背景服務 socket 狀態不一致；如需修復請執行：sudo lid-awake install",
 		WarnInstallUnknownDegradedFmt: "警告：無法確認背景服務狀態（%s），為避免誤覆寫已略過（不會阻斷 brew 安裝/升級）；如需安裝或修復請手動執行：sudo lid-awake install\n",
-		MsgInstallFromBrewNeedsSudo:   "提示：尚未註冊背景服務；請在終端機執行 sudo lid-awake install 完成一次性安裝（不會阻斷 brew 安裝/升級）。",
-		WarnInstallFromBrewUnsupported: "警告：目前平台不支援背景服務（僅支援 Apple Silicon macOS darwin/arm64），已略過（不會阻斷 brew 安裝/升級）。",
-		WarnInstallFromBrewFailedFmt:  "警告：自動安裝背景服務失敗（%v），已降級略過（不會阻斷 brew 安裝/升級）；請手動執行：sudo lid-awake install\n",
+		MsgInstallFromBrewNeedsSudo:      "提示：尚未註冊背景服務；請在終端機執行 sudo lid-awake install 完成一次性安裝（不會阻斷 brew 安裝/升級）。",
+		MsgInstallFromBrewInstalled:      "✓ 背景服務已完成安裝並啟動。",
+		WarnInstallFromBrewDisplayNotice: "警告：安裝前未能完整記錄 displaysleep 原值，已繼續完成安裝；解除安裝時請依需要手動調整 displaysleep。",
+		WarnInstallFromBrewUnsupported:   "警告：目前平台不支援背景服務（僅支援 Apple Silicon macOS darwin/arm64），已略過（不會阻斷 brew 安裝/升級）。",
+		WarnInstallFromBrewFailed:        "警告：自動安裝背景服務未完成，已降級略過（不會阻斷 brew 安裝/升級）；請手動執行：sudo lid-awake install",
 		ErrUninstallUnsupportedArgFmt: "參數錯誤：uninstall 不支援參數 %q。\n",
 		MsgUninstallRestored:          "解除安裝完成：已恢復預設合蓋睡眠，顯示器睡眠（displaysleep）已還原，並清理背景服務與狀態檔。",
 		MsgUninstallSkipped:           "解除安裝完成：已恢復預設合蓋睡眠，顯示器睡眠（displaysleep）無快照，已略過，並清理背景服務與狀態檔。",
@@ -1173,9 +1179,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgInstallAdvPlistLegacyPath:  "Hint: LaunchDaemon plist points to a legacy binary path (not /Library/Application Support/lid-awake/lid-awake); run `sudo lid-awake install` to migrate.",
 		MsgInstallAdvProbeConflict:    "Hint: launchd and daemon socket state disagree; run `sudo lid-awake install` if repair is needed.",
 		WarnInstallUnknownDegradedFmt: "Warning: could not determine background service state (%s); skipped without modifying files (non-blocking for brew). Run `sudo lid-awake install` manually if needed.\n",
-		MsgInstallFromBrewNeedsSudo:   "Note: background daemon is not registered yet; run `sudo lid-awake install` in a terminal for one-time setup (non-blocking for brew).",
-		WarnInstallFromBrewUnsupported: "Warning: background daemon is only supported on Apple Silicon macOS (darwin/arm64); skipped (non-blocking for brew).",
-		WarnInstallFromBrewFailedFmt:  "Warning: automatic background daemon install failed (%v); skipped without blocking brew. Run `sudo lid-awake install` manually.\n",
+		MsgInstallFromBrewNeedsSudo:      "Note: background daemon is not registered yet; run `sudo lid-awake install` in a terminal for one-time setup (non-blocking for brew).",
+		MsgInstallFromBrewInstalled:      "✓ Background daemon installed and started.",
+		WarnInstallFromBrewDisplayNotice: "Warning: pre-install displaysleep could not be fully recorded; installation continued. Adjust displaysleep manually after uninstall if needed.",
+		WarnInstallFromBrewUnsupported:   "Warning: background daemon is only supported on Apple Silicon macOS (darwin/arm64); skipped (non-blocking for brew).",
+		WarnInstallFromBrewFailed:        "Warning: automatic background daemon install did not complete; skipped without blocking brew. Run `sudo lid-awake install` manually.",
 		ErrUninstallUnsupportedArgFmt: "Invalid argument: uninstall does not support %q.\n",
 		MsgUninstallRestored:          "Uninstall complete: default lid-close sleep and original displaysleep restored, and daemon/state files removed.",
 		MsgUninstallSkipped:           "Uninstall complete: default lid-close sleep restored, displaysleep had no snapshot (skipped), and daemon/state files removed.",
@@ -1476,9 +1484,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgInstallAdvPlistLegacyPath:  "ヒント: LaunchDaemon plist が旧パス（/Library/Application Support/lid-awake/lid-awake 以外）を参照しています。移行するには次を実行してください: sudo lid-awake install",
 		MsgInstallAdvProbeConflict:    "ヒント: launchd とバックグラウンドサービス socket の状態が一致しません。修復が必要な場合は次を実行してください: sudo lid-awake install",
 		WarnInstallUnknownDegradedFmt: "警告: バックグラウンドサービスの状態を確認できませんでした（%s）。誤上書き防止のためスキップしました（brew を中断しません）。必要に応じて手動で実行してください: sudo lid-awake install\n",
-		MsgInstallFromBrewNeedsSudo:   "ヒント: バックグラウンドサービスはまだ未登録です。初回セットアップは端末で sudo lid-awake install を実行してください（brew を中断しません）。",
-		WarnInstallFromBrewUnsupported: "警告: バックグラウンドサービスは Apple Silicon macOS（darwin/arm64）のみ対応のためスキップしました（brew を中断しません）。",
-		WarnInstallFromBrewFailedFmt:  "警告: バックグラウンドサービスの自動インストールに失敗しました（%v）。brew を中断せずスキップしました。手動で sudo lid-awake install を実行してください。\n",
+		MsgInstallFromBrewNeedsSudo:      "ヒント: バックグラウンドサービスはまだ未登録です。初回セットアップは端末で sudo lid-awake install を実行してください（brew を中断しません）。",
+		MsgInstallFromBrewInstalled:      "✓ バックグラウンドサービスをインストールして起動しました。",
+		WarnInstallFromBrewDisplayNotice: "警告: インストール前の displaysleep を完全に記録できませんでしたがインストールを継続しました。アンインストール時は必要に応じて手動で調整してください。",
+		WarnInstallFromBrewUnsupported:   "警告: バックグラウンドサービスは Apple Silicon macOS（darwin/arm64）のみ対応のためスキップしました（brew を中断しません）。",
+		WarnInstallFromBrewFailed:        "警告: バックグラウンドサービスの自動インストールを完了できませんでした（brew を中断しません）。手動で sudo lid-awake install を実行してください。",
 		ErrUninstallUnsupportedArgFmt: "引数エラー: uninstall は %q に対応していません。\n",
 		MsgUninstallRestored:          "アンインストール完了: 既定の蓋閉じスリープと元の displaysleep を復元し、バックグラウンドサービスと状態ファイルを削除しました。",
 		MsgUninstallSkipped:           "アンインストール完了: 既定の蓋閉じスリープを復元しました（displaysleep のスナップショットがないため復元をスキップ）。バックグラウンドサービスと状態ファイルを削除しました。",
@@ -1779,9 +1789,11 @@ var cliCatalogs = map[Language]*cliCatalog{
 		MsgInstallAdvPlistLegacyPath:  "안내: LaunchDaemon plist 가 이전 경로(/Library/Application Support/lid-awake/lid-awake 외)를 가리킵니다. 마이그레이션하려면 다음을 실행하세요: sudo lid-awake install",
 		MsgInstallAdvProbeConflict:    "안내: launchd 와 백그라운드 서비스 socket 상태가 일치하지 않습니다. 복구가 필요하면 다음을 실행하세요: sudo lid-awake install",
 		WarnInstallUnknownDegradedFmt: "경고: 백그라운드 서비스 상태를 확인할 수 없어(%s) 오덮어쓰기를 방지하기 위해 건너뛰었습니다 (brew 를 중단하지 않음). 필요 시 수동으로 실행하세요: sudo lid-awake install\n",
-		MsgInstallFromBrewNeedsSudo:   "안내: 백그라운드 서비스가 아직 등록되지 않았습니다. 터미널에서 sudo lid-awake install 을 실행해 일회성 설치를 완료하세요 (brew 를 중단하지 않음).",
-		WarnInstallFromBrewUnsupported: "경고: 백그라운드 서비스는 Apple Silicon macOS(darwin/arm64)만 지원하므로 건너뛰었습니다 (brew 를 중단하지 않음).",
-		WarnInstallFromBrewFailedFmt:  "경고: 백그라운드 서비스 자동 설치에 실패해(%v) 건너뛰었습니다 (brew 를 중단하지 않음). 수동으로 sudo lid-awake install 을 실행하세요.\n",
+		MsgInstallFromBrewNeedsSudo:      "안내: 백그라운드 서비스가 아직 등록되지 않았습니다. 터미널에서 sudo lid-awake install 을 실행해 일회성 설치를 완료하세요 (brew 를 중단하지 않음).",
+		MsgInstallFromBrewInstalled:      "✓ 백그라운드 서비스를 설치하고 시작했습니다.",
+		WarnInstallFromBrewDisplayNotice: "경고: 설치 전 displaysleep 원래 값을 완전히 기록하지 못했지만 설치를 계속했습니다. 제거 시 필요에 따라 수동으로 조정하세요.",
+		WarnInstallFromBrewUnsupported:   "경고: 백그라운드 서비스는 Apple Silicon macOS(darwin/arm64)만 지원하므로 건너뛰었습니다 (brew 를 중단하지 않음).",
+		WarnInstallFromBrewFailed:        "경고: 백그라운드 서비스 자동 설치를 완료하지 못해 건너뛰었습니다 (brew 를 중단하지 않음). 수동으로 sudo lid-awake install 을 실행하세요.",
 		ErrUninstallUnsupportedArgFmt: "인수 오류: uninstall 은 %q 을(를) 지원하지 않습니다.\n",
 		MsgUninstallRestored:          "제거 완료: 기본 덮개 잠자기 및 원래 displaysleep 을 복원하고 백그라운드 서비스와 상태 파일을 삭제했습니다.",
 		MsgUninstallSkipped:           "제거 완료: 기본 덮개 잠자기를 복원했으며 displaysleep 스냅샷이 없어 건너뛰었습니다. 백그라운드 서비스와 상태 파일을 삭제했습니다.",

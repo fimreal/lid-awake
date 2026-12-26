@@ -478,6 +478,17 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	stateDir := filepath.Join(admin.HomeDir, store.StateDirName)
 	statePath := filepath.Join(stateDir, store.StateFileName)
 
+	// 3b. Preflight-validate source binary and root-managed deployment target chain
+	//     BEFORE creating ~/.lid-awake or modifying daemon.json so a rejected deploy
+	//     target never mutates existing configuration (spec §13.3).
+	srcBinPath, err := deps.BinaryPath()
+	if err != nil {
+		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("解析可执行文件路径失败: %w", err)}
+	}
+	if err := validateDaemonDeployTarget(deps, srcBinPath, deps.DaemonBinaryPath); err != nil {
+		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("部署后台服务二进制失败: %w", err)}
+	}
+
 	// 4. Capture pre-install displaysleep snapshot with reinstall protection (spec section 3.3.6).
 	// Independently preserve original_display_sleep and any in-progress override state (active / pre_override),
 	// and NEVER sample current pmset as original_display_sleep while an override is active.
@@ -543,10 +554,6 @@ func Install(ctx context.Context, deps Deps) (AdminUser, error) {
 	// 7. Atomically deploy the admin-approved binary to the root-managed fixed path
 	//    (/Library/Application Support/lid-awake/lid-awake) and write LaunchDaemon plist
 	//    pointing strictly to that fixed path (spec sections 2.2, 3.3.6, and 13.3).
-	srcBinPath, err := deps.BinaryPath()
-	if err != nil {
-		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("解析可执行文件路径失败: %w", err)}
-	}
 	if err := deployDaemonBinary(deps, srcBinPath, deps.DaemonBinaryPath); err != nil {
 		return AdminUser{}, &ExitError{Code: 1, Err: fmt.Errorf("部署后台服务二进制失败: %w", err)}
 	}

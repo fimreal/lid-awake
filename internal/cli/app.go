@@ -704,9 +704,18 @@ func (a *App) cmdInstall(ctx context.Context, args []string) int {
 	case install.OutcomeUnsupportedPlatform:
 		_, _ = fmt.Fprintln(a.Stderr, m.WarnInstallFromBrewUnsupported)
 	case install.OutcomeInstallFailedDegraded:
-		_, _ = fmt.Fprintf(a.Stderr, m.WarnInstallFromBrewFailedFmt, res.InstallErr)
+		// Spec §13.6: never print raw underlying errors, user names, or private paths under --from-brew.
+		_, _ = fmt.Fprintln(a.Stderr, m.WarnInstallFromBrewFailed)
 	case install.OutcomeInstalled:
-		_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallSuccessLine1Fmt, res.Admin.Username, res.Admin.HomeDir)
+		if fromBrew {
+			// Spec §13.6: sanitized output without username, home path, or raw internal warnings.
+			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallFromBrewInstalled)
+			if res.HadInstallWarning {
+				_, _ = fmt.Fprintln(a.Stderr, m.WarnInstallFromBrewDisplayNotice)
+			}
+		} else {
+			_, _ = fmt.Fprintf(a.Stdout, m.MsgInstallSuccessLine1Fmt, res.Admin.Username, res.Admin.HomeDir)
+		}
 		if readInstalledEnabled(res.Admin.HomeDir) {
 			_, _ = fmt.Fprintln(a.Stdout, m.MsgInstallSuccessEnabledLine2)
 		} else {

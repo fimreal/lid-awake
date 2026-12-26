@@ -17,7 +17,7 @@ brew install lid-awake
 sudo lid-awake install
 ```
 
-说明：`brew install` / `brew upgrade` 会自动安装 shell 补全并执行非特权、非阻断的幂等服务检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1 brew upgrade lid-awake` 跳过）；首次注册后台服务或升级后将新版二进制原子部署到 root 托管固定路径 `/Library/Application Support/lid-awake/lid-awake`（及迁移旧 plist）仍需显式运行 `sudo lid-awake install`。
+说明：自 **v0.1.7**（当前已发布版本为 `v0.1.6`，上述能力随下一版 Release 同步生效）起，`brew install` / `brew upgrade` 会自动安装 shell 补全并执行非特权、非阻断的幂等服务检查（可用 `HOMEBREW_LID_AWAKE_SKIP_INSTALL=1 brew upgrade lid-awake` 跳过）；首次注册后台服务或升级后将新版二进制原子部署到 root 托管固定路径 `/Library/Application Support/lid-awake/lid-awake`（及迁移旧 plist）仍需显式运行 `sudo lid-awake install`。`v0.1.6` 公式在兼容版本发布前会自动跳过这两项调用，不影响安装与升级。
 
 <details>
 <summary>或从 GitHub Releases 手动下载安装（含 SHA-256 校验）</summary>

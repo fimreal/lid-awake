@@ -1760,7 +1760,140 @@ func TestCLIInstallIdempotentAndFromBrew(t *testing.T) {
 				if code != ExitEnvOrPerm || !strings.Contains(errOut, "sudo lid-awake install") {
 					t.Fatalf("[%s] P3 idempotent non-root: code=%d err=%q", lang, code, errOut)
 				}
+
+				// P3 (root direct --from-brew): sanitized stdout/stderr for success, internal warning, and failure (spec §13.6).
+				t.Run("P3_root_from_brew_sanitized_outputs", func(t *testing.T) {
+					secretUser := "alice-private-user"
+					rootTmp := t.TempDir()
+					secretHome := filepath.Join(rootTmp, "Users", secretUser)
+					_ = os.MkdirAll(secretHome, 0o755)
+					srcBin := filepath.Join(rootTmp, "opt", "homebrew", "bin", "lid-awake")
+					_ = os.MkdirAll(filepath.Dir(srcBin), 0o755)
+					_ = os.WriteFile(srcBin, []byte("bin"), 0o755)
+					daemonRoot := filepath.Join(rootTmp, "Library")
+					_ = os.MkdirAll(filepath.Join(daemonRoot, "Application Support"), 0o755)
+
+					// 1) Root success without warnings: no username, no home dir, empty stderr.
+					pingCalls := 0
+					appRootOK := &App{
+						InstallDeps: &install.Deps{
+							GOOS:             "darwin",
+							GOARCH:           "arm64",
+							EUID:             func() int { return 0 },
+							Power:            &stubPower{},
+							Display:          &stubDisplay{profile: core.DisplaySleepProfile{AC: 10, Battery: 5}},
+							Launchctl:        noopLaunchctl{isLoadedErr: install.ErrServiceNotLoaded},
+							PlistPath:        filepath.Join(rootTmp, "LaunchDaemons", "com.lid-awake.daemon.plist"),
+							DaemonBinaryPath: filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake"),
+							DaemonDirRoot:    daemonRoot,
+							BootstrapPath:    filepath.Join(rootTmp, "db", "daemon.json"),
+							BinaryPath:       func() (string, error) { return srcBin, nil },
+							ResolveAdmin: func() (install.AdminUser, error) {
+								return install.AdminUser{Username: secretUser, UID: 501, GID: 20, HomeDir: secretHome}, nil
+							},
+							PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+								pingCalls++
+								if pingCalls == 1 {
+									return ipc.PingResponse{}, ipc.ErrDaemonUnavailable
+								}
+								return ipc.PingResponse{Status: "ok", Version: "v0.2.0"}, nil
+							},
+							Chown:        func(string, int, int) error { return nil },
+							StatOwner:    func(os.FileInfo) (int, int, bool) { return 0, 0, true },
+							Sleep:        func(context.Context, time.Duration) error { return nil },
+							ReadyTimeout: time.Second,
+							PollInterval: 10 * time.Millisecond,
+						},
+					}
+					cOK, outOK, errOK := runCLI(appRootOK, "install", "--from-brew")
+					if cOK != ExitOK || errOK != "" || strings.TrimSpace(outOK) == "" {
+						t.Fatalf("[%s] P3 root success: code=%d out=%q err=%q", lang, cOK, outOK, errOK)
+					}
+					for _, leak := range []string{secretUser, secretHome, secretToken, secretSudoUser} {
+						if strings.Contains(outOK+errOK, leak) {
+							t.Fatalf("[%s] P3 root success leaked %q: out=%q err=%q", lang, leak, outOK, errOK)
+						}
+					}
+
+					// 2) Root success with internal displaysleep read error: raw error MUST be suppressed, generic warning shown.
+					rawDispErr := "pmset-raw-secret-error-/Users/alice-private-user"
+					pingCalls2 := 0
+					appRootWarn := &App{
+						InstallDeps: &install.Deps{
+							GOOS:             "darwin",
+							GOARCH:           "arm64",
+							EUID:             func() int { return 0 },
+							Power:            &stubPower{},
+							Display:          &failingProfileDisplay{stubDisplay: &stubDisplay{}, err: errors.New(rawDispErr)},
+							Launchctl:        noopLaunchctl{isLoadedErr: install.ErrServiceNotLoaded},
+							PlistPath:        filepath.Join(rootTmp, "LaunchDaemons-warn", "com.lid-awake.daemon.plist"),
+							DaemonBinaryPath: filepath.Join(daemonRoot, "Application Support", "lid-awake", "lid-awake"),
+							DaemonDirRoot:    daemonRoot,
+							BootstrapPath:    filepath.Join(rootTmp, "db-warn", "daemon.json"),
+							BinaryPath:       func() (string, error) { return srcBin, nil },
+							ResolveAdmin: func() (install.AdminUser, error) {
+								return install.AdminUser{Username: secretUser, UID: 501, GID: 20, HomeDir: secretHome}, nil
+							},
+							PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+								pingCalls2++
+								if pingCalls2 == 1 {
+									return ipc.PingResponse{}, ipc.ErrDaemonUnavailable
+								}
+								return ipc.PingResponse{Status: "ok", Version: "v0.2.0"}, nil
+							},
+							Chown:        func(string, int, int) error { return nil },
+							StatOwner:    func(os.FileInfo) (int, int, bool) { return 0, 0, true },
+							Sleep:        func(context.Context, time.Duration) error { return nil },
+							ReadyTimeout: time.Second,
+							PollInterval: 10 * time.Millisecond,
+						},
+					}
+					cW, outW, errW := runCLI(appRootWarn, "install", "--from-brew")
+					if cW != ExitOK || strings.TrimSpace(outW) == "" || strings.TrimSpace(errW) == "" {
+						t.Fatalf("[%s] P3 root warn: code=%d out=%q err=%q", lang, cW, outW, errW)
+					}
+					for _, leak := range []string{rawDispErr, secretUser, secretHome, secretToken, secretSudoUser} {
+						if strings.Contains(outW+errW, leak) {
+							t.Fatalf("[%s] P3 root warn leaked %q: out=%q err=%q", lang, leak, outW, errW)
+						}
+					}
+
+					// 3) Root install failure: raw InstallErr MUST NOT leak; sanitized non-blocking warning exits 0.
+					rawInstallErr := "raw-internal-failure-/Users/alice-private-user/secret"
+					appRootFail := &App{
+						InstallDeps: &install.Deps{
+							GOOS:      "darwin",
+							GOARCH:    "arm64",
+							EUID:      func() int { return 0 },
+							Launchctl: noopLaunchctl{isLoadedErr: install.ErrServiceNotLoaded},
+							PingDaemonInfo: func(_ context.Context) (ipc.PingResponse, error) {
+								return ipc.PingResponse{}, ipc.ErrDaemonUnavailable
+							},
+							ResolveAdmin: func() (install.AdminUser, error) {
+								return install.AdminUser{}, &install.ExitError{Code: 1, Err: errors.New(rawInstallErr)}
+							},
+						},
+					}
+					cF, outF, errF := runCLI(appRootFail, "install", "--from-brew")
+					if cF != ExitOK || outF != "" || !strings.Contains(errF, "sudo lid-awake install") {
+						t.Fatalf("[%s] P3 root fail: code=%d out=%q err=%q", lang, cF, outF, errF)
+					}
+					for _, leak := range []string{rawInstallErr, secretUser, secretHome, secretToken, secretSudoUser} {
+						if strings.Contains(outF+errF, leak) {
+							t.Fatalf("[%s] P3 root fail leaked %q: out=%q err=%q", lang, leak, outF, errF)
+						}
+					}
+				})
 			})
 		}
 	})
+}
+
+type failingProfileDisplay struct {
+	*stubDisplay
+	err error
+}
+
+func (f *failingProfileDisplay) GetDisplaySleepProfile(_ context.Context) (core.DisplaySleepProfile, error) {
+	return core.DisplaySleepProfile{}, f.err
 }
